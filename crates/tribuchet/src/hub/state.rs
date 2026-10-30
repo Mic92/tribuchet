@@ -2,9 +2,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic;
@@ -16,12 +13,13 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/nixconf.rs"]
+mod nixconf;
 #[path = "state/replay.rs"]
 mod replay;
 
@@ -102,6 +100,8 @@ pub(super) struct HubState {
     /// When set, the connected-worker set is mirrored to this nix.conf
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
+    /// Held by the one `FragmentWrite` that writes the fragment at a time.
+    nix_writers: StdMutex<()>,
     pub(super) chunks: Arc<ChunkCache>,
 }
 
@@ -142,16 +142,6 @@ fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
-}
-
 impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
@@ -187,32 +177,20 @@ impl HubState {
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
+            nix_writers: StdMutex::default(),
             chunks,
         }
     }
 
     /// Mirror the connected-worker set to the nix.conf fragment. Called
-    /// after a register/deregister mutates `worker_caps`.
-    pub(super) fn regen_nix_config(&self) {
-        let Some(cfg) = &self.nix_config else {
-            return;
-        };
-        // Render and write under the lock so concurrent register/
-        // deregister serialize and never leave stale content behind.
-        let caps = self.worker_caps.lock().unwrap();
-        let content = render_nix_config(&caps, cfg);
-        // Skip the write, and the daemon restart the watching path unit
-        // would trigger, when nothing changed (e.g. a worker reconnects
-        // with the same capabilities).
-        if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
-            return;
-        }
-        if let Err(e) = write_atomic(&cfg.path, &content) {
-            tracing::warn!(
-                error = %e,
-                path = %cfg.path.display(),
-                "failed to write nix.conf fragment"
-            );
+    /// after a register/deregister mutates `worker_caps`. A blocking
+    /// thread writes the file (see `FragmentWrite`): `worker_caps` is not
+    /// held across file I/O, and no runtime thread does any before the
+    /// hub stops.
+    pub(super) fn regen_nix_config(self: &Arc<Self>) {
+        if self.nix_config.is_some() {
+            let write = nixconf::FragmentWrite(self.clone());
+            tokio::task::spawn_blocking(move || drop(write));
         }
     }
 }
