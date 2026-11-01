@@ -72,6 +72,7 @@ pub(super) enum Servability {
 }
 
 pub(super) struct HubState {
+    /// Every job here is listed in `inflight`, so a key is queued once.
     pub(super) queue: Mutex<VecDeque<Job>>,
     pub(super) inflight: Arc<StdMutex<Inflight>>,
     pub(super) notify: Notify,
@@ -87,12 +88,14 @@ pub(super) struct HubState {
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
     pub(super) worker_grace: Duration,
-    /// Hub start time and the capabilities of workers whose session
-    /// ended: together they tell `expected_deadline` which platforms are
-    /// still worth waiting for after a restart or a worker drop.
+    /// Hub start time and the workers awaited since their session (by
+    /// id) ended: together they tell `expected_deadline` which platforms
+    /// are still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
-    pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
-    /// worker id -> dedupe keys it can resume
+    pub(super) departed: StdMutex<HashMap<u64, (WorkerCaps, Instant)>>,
+    /// worker id -> dedupe keys it can resume; for a departed worker,
+    /// those it may still run. No other worker gets these builds.
+    /// Locked before `worker_caps`, and that before `departed`.
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
@@ -218,29 +221,13 @@ impl HubState {
 }
 
 impl HubState {
-    /// Remember a departed worker's capabilities so a build for the
-    /// platform it served waits for it to reconnect rather than
-    /// declining at once.
-    pub(super) fn record_departed(&self, caps: WorkerCaps) {
-        let now = Instant::now();
-        let mut departed = self.departed.lock().unwrap();
-        // Prune here: expected_deadline() only runs for unservable
-        // submissions, so a healthy fleet would otherwise accumulate
-        // an entry per worker reconnect indefinitely.
-        departed.retain(|(_, at)| now < *at + self.worker_grace);
-        departed.push((caps, now));
-    }
-
     /// Whether a platform can be built now, once an expected worker is
     /// back, or never.
     pub(super) fn servability(&self, system: &str, features: &[String]) -> Servability {
-        if self
-            .worker_caps
-            .lock()
-            .unwrap()
-            .values()
-            .any(|c| c.serves(system, features))
-        {
+        // Held to the end: a worker that registers meanwhile would be in
+        // neither set.
+        let workers = self.worker_caps.lock().unwrap();
+        if workers.values().any(|c| c.serves(system, features)) {
             return Servability::Now;
         }
         self.expected_deadline(system, features)
@@ -256,27 +243,27 @@ impl HubState {
         if now < startup {
             return Some(startup);
         }
-        let mut departed = self.departed.lock().unwrap();
-        departed.retain(|(_, at)| now < *at + self.worker_grace);
-        departed
-            .iter()
+        self.departed
+            .lock()
+            .unwrap()
+            .values()
             .filter(|(c, _)| c.serves(system, features))
             .map(|(_, at)| *at + self.worker_grace)
+            .filter(|due| now < *due)
             .max()
     }
 
-    pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
+    /// Take a queued job for a free slot. One that a worker holds goes
+    /// to it by `take_job_by_key` alone.
+    pub(super) async fn take_job(&self, caps: &WorkerCaps) -> Option<Job> {
         loop {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
+                let is_held = |key: &str| held.values().any(|keys| keys.contains(key));
                 let pos = queue
                     .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                    .position(|j| caps.serves(&j.req.system, &j.features) && !is_held(&j.key))?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
@@ -290,15 +277,13 @@ impl HubState {
     }
 
     /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
+    /// capacity. It keeps the key: the job may come back unsent.
     pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
-        let mut held = self.held.lock().unwrap();
-        let keys = held.get_mut(&worker)?;
+        let held = self.held.lock().unwrap();
+        let keys = held.get(&worker)?;
         let pos = queue.iter().position(|j| keys.contains(&j.key))?;
-        let job = queue.remove(pos)?;
-        keys.remove(&job.key);
-        Some(job)
+        queue.remove(pos)
     }
 
     /// Put a job back in the queue after its worker session died,
@@ -416,7 +401,8 @@ mod tests {
             .lock()
             .await
             .push_back(queued("x86_64-linux", replay));
-        state.record_departed(caps("x86_64-linux", &[]));
+        let left = (caps("x86_64-linux", &[]), Instant::now());
+        state.departed.lock().unwrap().insert(1, left);
         state.fail_unservable().await;
         assert_eq!(state.queue.lock().await.len(), 1);
     }
@@ -437,8 +423,8 @@ mod tests {
             .unwrap()
             .insert(7, ["k1".to_string()].into());
         let c = caps("x86_64-linux", &[]);
-        assert!(state.take_job(&c, 8).await.is_none());
-        assert!(state.take_job(&c, 7).await.is_some());
+        assert!(state.take_job(&c).await.is_none());
+        assert!(state.take_job_by_key(7).await.is_some());
     }
 
     #[tokio::test]
@@ -490,7 +476,8 @@ mod tests {
         // Past the startup window but inside the reconnect window.
         let mut state = HubState::for_test(Duration::from_secs(30));
         state.started_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-        state.record_departed(caps("x86_64-linux", &["kvm"]));
+        let left = (caps("x86_64-linux", &["kvm"]), Instant::now());
+        state.departed.lock().unwrap().insert(1, left);
         let kvm = vec!["kvm".to_owned()];
         let kvm_bp = vec!["kvm".to_owned(), "big-parallel".to_owned()];
         // The exact platform it served is still awaited.
