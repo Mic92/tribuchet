@@ -12,12 +12,11 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::spawn_blocking;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
-use zstd::bulk::compress;
 
 use crate::chunker::{Chunk, chunk_store_path};
 use crate::chunkstore::Hash;
 use crate::errors::{Result, err_ctx, err_msg};
-use crate::hub::chunkcache::{ChunkCache, Disposition, Recipe};
+use crate::hub::chunkcache::{ChunkCache, Recipe};
 use crate::hub::relay::send;
 use crate::hub::relay::staging::Info;
 use crate::hub::state::Job;
@@ -25,7 +24,7 @@ use crate::proto::{ChunkFrame, HubMessage, hub_message};
 
 /// Each needed chunk ships once, from the first manifest holding it.
 pub(super) async fn serve_need(
-    cache: &Arc<ChunkCache>,
+    cache: &ChunkCache,
     job: &Job,
     sent: &[Arc<(Info, Recipe)>],
     needed: HashSet<Hash>,
@@ -126,13 +125,10 @@ async fn serve_cached(
     todo: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
 ) -> Result<HashSet<Hash>> {
-    let Some(frames) = cache.locate_all(&todo) else {
-        return Ok(todo);
-    };
+    let (tx, mut frames) = mpsc::channel(cores());
+    cache.send_all(todo.clone(), tx);
     let mut rest = todo;
-    for (hash, fref) in frames {
-        // Evicted between locate and read: the repack picks it up.
-        let Ok(frame) = fref.read() else { break };
+    while let Some((hash, frame)) = frames.recv().await {
         send_frame(out_tx, build_id, &hash, frame).await?;
         rest.remove(&hash);
     }
@@ -142,7 +138,7 @@ async fn serve_cached(
 /// Re-pack the path and send its needed chunks in recipe order,
 /// compressing up to one chunk per core in parallel.
 async fn stream_path_chunks(
-    cache: &Arc<ChunkCache>,
+    cache: &ChunkCache,
     job: &Job,
     store_path: &str,
     todo: HashSet<Hash>,
@@ -159,41 +155,19 @@ async fn stream_path_chunks(
         })
     });
     let mut frames = ReceiverStream::new(rx)
-        .map(|chunk| {
-            let cache = cache.clone();
-            spawn_blocking(move || frame_for(&cache, &chunk).map(|f| (chunk.hash, f)))
-        })
+        .map(|chunk| cache.frame_for(chunk))
         .buffered(cores());
     while let Some(frame) = frames.next().await {
-        let (hash, frame) = frame.map_err(err_ctx("compress task panicked"))??;
+        let (hash, frame) = frame?;
         send_frame(out_tx, &job.id, &hash, frame).await?;
     }
     packer.await.map_err(err_ctx("pack task panicked"))?
 }
 
-/// The cached frame if there is one, else compress, admitting to the
-/// cache on second sighting.
-fn frame_for(cache: &ChunkCache, chunk: &Chunk) -> Result<Vec<u8>> {
-    let admit = match cache.classify(&chunk.hash) {
-        Disposition::Cached(fref) => match fref.read() {
-            Ok(frame) => return Ok(frame),
-            Err(_) => false,
-        },
-        Disposition::FirstSeen => false,
-        Disposition::Admit => true,
-    };
-    let frame = compress(&chunk.data, 3).map_err(err_ctx("compressing chunk"))?;
-    if admit {
-        // only loses future hits
-        if let Err(e) = cache.admit(chunk.hash, &frame) {
-            tracing::warn!(error = %e, "chunk cache write failed");
-        }
-    }
-    Ok(frame)
-}
-
 #[cfg(test)]
 mod tests {
+    use zstd::bulk::compress;
+
     use super::*;
 
     #[tokio::test]
@@ -202,7 +176,9 @@ mod tests {
         let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
         let a: Hash = [1; 32];
         let b: Hash = [2; 32];
-        cache.admit(a, &compress(b"hello", 3).unwrap()).unwrap();
+        let frame = compress(b"hello", 3).unwrap();
+        let admit = cache.on_pool(move |c| c.insert(a, &frame));
+        admit.await.unwrap().unwrap();
 
         let (tx, mut rx) = mpsc::channel(8);
 

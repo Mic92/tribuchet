@@ -8,11 +8,11 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::extras::{ExtraImport, start_extra};
-use super::{msg_name, recv, send};
+use super::{msg_name, send};
 use crate::chunker::{Recipe, decode_chunk, parse_recipe};
 use crate::chunkstore::{Hash, PinGuard};
 use crate::errors::{Result, err_ctx, err_msg};
-use crate::hub::chunkcache::ChunkCache;
+use crate::hub::chunkcache::Chunks;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
     HubMessage, Manifest, Need, OutputNar, attach_event, hub_message, worker_message,
@@ -70,30 +70,49 @@ pub(super) fn parse_extras(reported: Vec<Manifest>) -> Result<Vec<(Announced, Ma
 
 /// Chunks arrive in the order `send_chunks` on the worker emits them:
 /// recipe order across outputs then extras, each needed hash once.
-struct ChunkSource<'a> {
-    cache: &'a ChunkCache,
+/// Runs on a thread of its own. Its waits end with the build: `run_job`'s
+/// return drops the frames' receiver and the worker's sender.
+struct ChunkSource {
     needed: HashSet<Hash>,
     _pin: PinGuard,
-    in_rx: &'a mut mpsc::Receiver<worker_message::Msg>,
+    in_rx: mpsc::Receiver<worker_message::Msg>,
 }
 
-impl ChunkSource<'_> {
+impl ChunkSource {
+    fn relay(
+        mut self,
+        chunks: &Chunks,
+        recipe: &[(Hash, usize)],
+        tx: &mpsc::Sender<Vec<u8>>,
+    ) -> Result<()> {
+        for (hash, size) in recipe {
+            let frame = self.get(chunks, hash, *size)?;
+            tx.blocking_send(frame)
+                .map_err(|_| err_msg("output delivery ended early"))?;
+        }
+        match self.recv()? {
+            worker_message::Msg::Chunk(c) if c.eof => Ok(()),
+            other => Err(err_msg(format!(
+                "expected end of output chunks, got {}",
+                msg_name(&other)
+            ))),
+        }
+    }
+
     /// The chunk's zstd frame, plaintext verified against the recipe.
     /// The delivery's hashes are pinned, so repeats read back from the
     /// cache.
-    async fn get(&mut self, hash: &Hash, size: usize) -> Result<Vec<u8>> {
+    fn get(&mut self, chunks: &Chunks, hash: &Hash, size: usize) -> Result<Vec<u8>> {
         let frame = if self.needed.remove(hash) {
-            let frame = self.receive(hash).await?;
+            let frame = self.receive(hash)?;
             decode_chunk(&frame, hash, size).map_err(err_ctx("output chunk"))?;
-            self.cache
-                .admit(*hash, &frame)
+            chunks
+                .insert(*hash, &frame)
                 .map_err(|e| err_msg(format!("caching output chunk: {e}")))?;
             frame
         } else {
-            let frame = self
-                .cache
-                .locate(hash)
-                .and_then(|f| f.read().ok())
+            let frame = chunks
+                .read(hash)
                 .ok_or_else(|| err_msg("pinned output chunk missing from the cache"))?;
             decode_chunk(&frame, hash, size).map_err(err_ctx("cached output chunk"))?;
             frame
@@ -101,8 +120,14 @@ impl ChunkSource<'_> {
         Ok(frame)
     }
 
-    async fn receive(&mut self, hash: &Hash) -> Result<Vec<u8>> {
-        let c = match recv(self.in_rx).await? {
+    fn recv(&mut self) -> Result<worker_message::Msg> {
+        self.in_rx
+            .blocking_recv()
+            .ok_or_else(|| err_msg("worker disconnected or went silent"))
+    }
+
+    fn receive(&mut self, hash: &Hash) -> Result<Vec<u8>> {
+        let c = match self.recv()? {
             worker_message::Msg::Chunk(c) if !c.eof => c,
             other => {
                 return Err(err_msg(format!(
@@ -116,65 +141,51 @@ impl ChunkSource<'_> {
         }
         Ok(c.zstd)
     }
-
-    async fn finish(self) -> Result<()> {
-        match recv(self.in_rx).await? {
-            worker_message::Msg::Chunk(c) if c.eof => Ok(()),
-            other => Err(err_msg(format!(
-                "expected end of output chunks, got {}",
-                msg_name(&other)
-            ))),
-        }
-    }
 }
 
 pub(super) async fn deliver_outputs(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
+    in_rx: mpsc::Receiver<worker_message::Msg>,
     outputs: Vec<Announced>,
     extras: Vec<(Announced, Manifest)>,
 ) -> Result<()> {
     let cache = &*state.chunks;
-    let all = || {
-        outputs
-            .iter()
-            .chain(extras.iter().map(|(a, _)| a))
-            .flat_map(|a| &a.recipe)
-    };
-    let pin = cache.pin(all().map(|(h, _)| *h));
-    let mut needed = HashSet::new();
-    let mut hashes = Vec::new();
-    for (h, _) in all() {
-        if !needed.contains(h) && cache.locate(h).is_none() {
-            needed.insert(*h);
-            hashes.extend_from_slice(h);
-        }
-    }
+    let all: Recipe = outputs
+        .iter()
+        .chain(extras.iter().map(|(a, _)| a))
+        .flat_map(|a| a.recipe.iter().copied())
+        .collect();
+    let (pin, missing) = cache
+        .pin_missing(all.iter().map(|(h, _)| *h).collect())
+        .await?;
     tracing::debug!(
         id = job.id,
-        needed = needed.len(),
+        needed = missing.len(),
         "requesting output chunks"
     );
     send(
         out_tx,
         hub_message::Msg::Need(Need {
             build_id: job.id.clone(),
-            hashes,
+            hashes: missing.concat(),
             paths: Vec::new(),
         }),
     )
     .await?;
-    let mut src = ChunkSource {
-        cache,
-        needed,
+    let src = ChunkSource {
+        needed: missing.into_iter().collect(),
         _pin: pin,
         in_rx,
     };
+    let (tx, mut frames) = mpsc::channel(8);
+    let relay = cache.on_thread("trib-deliver", move |chunks| src.relay(chunks, &all, &tx))?;
     for a in &outputs {
-        for (hash, size) in &a.recipe {
-            let frame = src.get(hash, *size).await?;
+        for _ in &a.recipe {
+            let Some(frame) = frames.recv().await else {
+                return relay.await?;
+            };
             job.replay
                 .publish(attach_event::Event::Output(OutputNar {
                     store_path: a.store_path.clone(),
@@ -193,8 +204,10 @@ pub(super) async fn deliver_outputs(
     }
     for (a, e) in extras {
         let ExtraImport { tx, task } = start_extra(state, e)?;
-        for (hash, size) in &a.recipe {
-            let frame = src.get(hash, *size).await?;
+        for _ in &a.recipe {
+            let Some(frame) = frames.recv().await else {
+                return relay.await?;
+            };
             if tx.send(frame.into()).await.is_err() {
                 break;
             }
@@ -206,5 +219,6 @@ pub(super) async fn deliver_outputs(
             .publish(attach_event::Event::AddedPath(a.store_path))
             .await;
     }
-    src.finish().await
+    drop(frames);
+    relay.await?
 }
