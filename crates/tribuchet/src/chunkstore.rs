@@ -131,10 +131,21 @@ impl ChunkStore {
         let mut ids: Vec<u64> = Vec::new();
         for e in fs::read_dir(&self.dir)? {
             let name = e?.file_name();
-            if let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".pack"))
+            // Only names the store itself writes.
+            if let Some(name) = name.to_str()
+                && let Some((hex, ext)) = name.split_once('.')
                 && let Ok(id) = u64::from_str_radix(hex, 16)
+                && name == format!("{id:016x}.{ext}")
+                && matches!(ext, "pack" | "idx" | "idx.tmp")
             {
-                ids.push(id);
+                // A crash can leave an index without its pack. A new
+                // pack of that id would be read through it.
+                self.next_id = self.next_id.max(id + 1);
+                if ext == "pack" {
+                    ids.push(id);
+                } else if !pack::pack_path(&self.dir, id).exists() {
+                    let _ = fs::remove_file(self.dir.join(name));
+                }
             }
         }
         ids.sort_unstable();
@@ -159,7 +170,6 @@ impl ChunkStore {
             self.packs.insert(id, size);
             self.main.push_back(id);
             self.main_bytes += size;
-            self.next_id = self.next_id.max(id + 1);
         }
         Ok(())
     }
