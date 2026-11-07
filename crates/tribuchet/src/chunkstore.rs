@@ -316,8 +316,6 @@ impl ChunkStore {
     fn retire(&mut self, id: u64, queue: Queue) -> io::Result<()> {
         let entries = pack::load_index(&self.dir, id)?;
         let mut promoted = false;
-        let pins = self.pins.clone();
-        let pins = pins.lock().unwrap();
         for (hash, ..) in entries {
             // Promotion rewrites entry.pack. Only current owners count.
             let Some(entry) = self.map.get(&hash) else {
@@ -326,7 +324,8 @@ impl ChunkStore {
             if entry.pack != id {
                 continue;
             }
-            if entry.freq == 0 && !pins.contains_key(&hash) {
+            // PinGuard::drop waits for this lock, so no I/O under it.
+            if entry.freq == 0 && !self.pins.lock().unwrap().contains_key(&hash) {
                 self.map.remove(&hash);
                 if queue == Queue::Small {
                     self.ghost_push(hash);
