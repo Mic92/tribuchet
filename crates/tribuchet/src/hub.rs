@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ pub use serve::run;
 use crate::errors::{Result, chain};
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
-use state::{HubState, Job, WorkerCaps};
+use state::{Admission, HubState, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
@@ -141,7 +141,6 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
 async fn route_loop(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
-    capacity: Arc<AtomicU32>,
     state: Arc<HubState>,
     worker: u64,
 ) {
@@ -162,7 +161,7 @@ async fn route_loop(
             .metrics
             .count_msg(relay::msg_name(&m), m.encoded_len());
         if let worker_message::Msg::RequestJob(r) = &m {
-            capacity.store(r.capacity, Ordering::SeqCst);
+            state.admission(worker, |a| a.declare(r));
             state.notify.notify_waiters();
             continue;
         }
@@ -266,8 +265,9 @@ async fn worker_loop(
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
+        admission: Admission::default(),
     };
-    let caps_guard = CapsGuard::new(state.clone(), caps.clone());
+    let caps_guard = CapsGuard::new(state.clone(), caps);
     let router = Router::default();
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -278,16 +278,7 @@ async fn worker_loop(
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
-    // The worker's last declared free capacity, decremented per
-    // dispatch until its next declaration replaces it.
-    let capacity = Arc::new(AtomicU32::new(0));
-    let mut route = tokio::spawn(route_loop(
-        in_rx,
-        router.clone(),
-        capacity.clone(),
-        state.clone(),
-        worker_id,
-    ));
+    let mut route = tokio::spawn(route_loop(in_rx, router.clone(), state.clone(), worker_id));
     let sess = Arc::new(WorkerSession::new());
 
     'outer: loop {
@@ -299,10 +290,7 @@ async fn worker_loop(
             if let Some(job) = state.take_job_by_key(worker_id).await {
                 break job;
             }
-            if capacity.load(Ordering::SeqCst) > 0
-                && let Some(job) = state.take_job(&caps, worker_id).await
-            {
-                capacity.fetch_sub(1, Ordering::SeqCst);
+            if let Some(job) = state.take_job(worker_id).await {
                 break job;
             }
             // notify_waiters() wakes only current waiters; the timeout
@@ -330,6 +318,7 @@ async fn worker_loop(
         let in_rx = router.register(&job.id);
         tokio::spawn(supervise_job(
             state.clone(),
+            worker_id,
             job,
             router.clone(),
             out_tx.clone(),
@@ -348,6 +337,7 @@ async fn worker_loop(
 /// Run one dispatched job and settle it: finish, requeue or fail.
 async fn supervise_job(
     state: Arc<HubState>,
+    worker: u64,
     job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
@@ -358,6 +348,9 @@ async fn supervise_job(
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
+    if !dispatched {
+        state.admission(worker, Admission::untake);
+    }
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
     let Err(err) = res else {

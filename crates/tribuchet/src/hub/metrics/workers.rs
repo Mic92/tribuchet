@@ -46,7 +46,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::hub::state::WorkerCaps;
+    use crate::hub::state::{Admission, WorkerCaps};
 
     #[test]
     fn only_a_get_of_workers_lists_the_workers() {
@@ -76,6 +76,7 @@ mod tests {
                     )]
                     .into(),
                     max_jobs,
+                    admission: Admission::default(),
                 },
             );
         }

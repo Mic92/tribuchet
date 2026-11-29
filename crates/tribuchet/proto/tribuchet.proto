@@ -20,6 +20,7 @@ message WorkerMessage {
     ChunkFrame chunk = 5;
     // Worker-side admission: how many more assignments the worker
     // accepts right now. Level-triggered: each one replaces the last.
+    // Assignments still on their way count against it.
     RequestJob request_job = 6;
     // Answer to a BuildAssignment whose dedupe_key matches a build the
     // worker already runs (or has finished but not delivered): the hub
@@ -39,6 +40,9 @@ message Resumed {
 
 message RequestJob {
   uint32 capacity = 1;
+  // Assignments received in this session when `capacity` was counted.
+  // Unset by workers predating the field.
+  optional uint64 assignments = 2;
 }
 
 message HubMessage {

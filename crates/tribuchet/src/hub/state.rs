@@ -20,11 +20,14 @@ use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/dispatch.rs"]
+mod dispatch;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
 
+pub(super) use dispatch::Admission;
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
 
@@ -115,6 +118,8 @@ pub(super) struct WorkerCaps {
     /// Advisory concurrent-build capacity, summed to size the
     /// generated nix.conf max-jobs.
     pub(super) max_jobs: u32,
+    /// What its session may still be sent.
+    pub(super) admission: Admission,
 }
 
 /// nix.conf fragment for the connected workers: external-builders over
@@ -265,42 +270,6 @@ impl HubState {
             .max()
     }
 
-    pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
-        loop {
-            let job = {
-                let mut queue = self.queue.lock().await;
-                let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
-                queue.remove(pos)?
-            };
-            // Abandoned while queued (every attach client gone): drop it
-            // here, at the moment it would have occupied a build slot.
-            if job.replay.has_subscribers().await {
-                return Some(job);
-            }
-            tracing::info!(id = job.id, "dropping queued build: no client attached");
-            self.finish(&job).await;
-        }
-    }
-
-    /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
-    pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
-        let mut queue = self.queue.lock().await;
-        let mut held = self.held.lock().unwrap();
-        let keys = held.get_mut(&worker)?;
-        let pos = queue.iter().position(|j| keys.contains(&j.key))?;
-        let job = queue.remove(pos)?;
-        keys.remove(&job.key);
-        Some(job)
-    }
-
     /// Put a job back in the queue after its worker session died,
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
@@ -387,7 +356,7 @@ mod tests {
         }
     }
 
-    fn queued(system: &str, replay: Arc<Replay>) -> Job {
+    pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         Job {
             id: "j1".into(),
             key: "k1".into(),
@@ -422,26 +391,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn take_job_leaves_held_keys_to_their_holder() {
-        let state = HubState::for_test(Duration::ZERO);
-        let replay = Arc::new(Replay::default());
-        let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
-        state
-            .held
-            .lock()
-            .unwrap()
-            .insert(7, ["k1".to_string()].into());
-        let c = caps("x86_64-linux", &[]);
-        assert!(state.take_job(&c, 8).await.is_none());
-        assert!(state.take_job(&c, 7).await.is_some());
-    }
-
-    #[tokio::test]
     async fn queued_job_fails_when_last_capable_worker_leaves() {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let replay = Arc::new(Replay::default());
@@ -461,7 +410,7 @@ mod tests {
         }
     }
 
-    fn caps(system: &str, features: &[&str]) -> WorkerCaps {
+    pub(super) fn caps(system: &str, features: &[&str]) -> WorkerCaps {
         WorkerCaps {
             name: "w".into(),
             connected_at: Instant::now(),
@@ -471,6 +420,7 @@ mod tests {
             )]
             .into(),
             max_jobs: 1,
+            admission: Admission::default(),
         }
     }
 
@@ -577,6 +527,7 @@ mod tests {
             ]
             .into(),
             max_jobs: 1,
+            admission: Admission::default(),
         };
         assert!(caps.serves("x86_64-linux", &[]));
         assert!(caps.serves("x86_64-linux", &["kvm".into()]));
