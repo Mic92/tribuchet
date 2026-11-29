@@ -10,11 +10,14 @@ use std::net::TcpListener;
 use std::os::fd::{BorrowedFd, FromRawFd as _, RawFd};
 use std::os::unix::net::UnixListener;
 use std::time::Duration;
-use std::{env, future, process};
+use std::{env, future, process, thread};
 #[cfg(target_os = "macos")]
 use std::{ptr, slice};
 
 use rustix::net::{AddressFamily, getsockname};
+use tokio::runtime::Handle;
+
+use crate::rt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -215,11 +218,38 @@ pub fn spawn_watchdog() {
     else {
         return;
     };
-    tokio::spawn(async move {
+    feed(timeout, || {
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+    });
+}
+
+/// Call `ping` from a timer task on the current runtime twice per
+/// `timeout`, and keep that timer attended while a worker is idle.
+/// Returns the thread that does the latter; it ends once the runtime
+/// has dropped the timer task.
+fn feed(timeout: Duration, ping: impl Fn() + Send + 'static) -> thread::JoinHandle<()> {
+    let pinger = tokio::spawn(async move {
         let mut tick = tokio::time::interval(timeout / 2);
         loop {
             tick.tick().await;
-            let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+            ping();
         }
     });
+    let rt = Handle::current();
+    // tokio polls its timers only from a worker that parks, and the
+    // worker an event wakes runs the woken task itself: while that
+    // task blocks, no timer fires though the other workers idle. A
+    // task queued from outside wakes an idle worker, which parks on
+    // the free driver. One every quarter of `timeout` keeps two pings
+    // at most three quarters of it apart.
+    thread::spawn(move || {
+        rt::name_current_thread("trib-watchdog");
+        while !pinger.is_finished() {
+            thread::sleep(timeout / 4);
+            rt.spawn(async {});
+        }
+    })
 }
+
+#[cfg(test)]
+mod tests;
