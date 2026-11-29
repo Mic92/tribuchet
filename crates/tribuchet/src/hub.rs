@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
+use tracing::Instrument as _;
 
 use crate::proto::worker_hub_server::WorkerHub;
 use crate::tailscale;
@@ -313,11 +314,15 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
-        tracing::info!(
+        // Names the build in the lines of its task. At error level: a filter
+        // that shows only warnings must not hide the name.
+        let span = tracing::error_span!(
+            "build",
             id = job.id,
+            out_path = job.req.outputs.values().next(),
             worker = register.worker_name,
-            "dispatching build"
         );
+        tracing::info!(parent: &span, "dispatching build");
         // Tell the attach client where its build runs.
         job.replay
             .publish(attach_event::Event::Dispatched(
@@ -328,14 +333,17 @@ async fn worker_loop(
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
-        tokio::spawn(supervise_job(
-            state.clone(),
-            job,
-            router.clone(),
-            out_tx.clone(),
-            in_rx,
-            sess.clone(),
-        ));
+        tokio::spawn(
+            supervise_job(
+                state.clone(),
+                job,
+                router.clone(),
+                out_tx.clone(),
+                in_rx,
+                sess.clone(),
+            )
+            .instrument(span),
+        );
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
@@ -370,11 +378,13 @@ async fn supervise_job(
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
     if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
-        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+        tracing::warn!("dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
-        state.requeue(job).await;
+        // A task of its own, outside the span: a requeue also fails other
+        // queued builds.
+        tokio::spawn(async move { state.requeue(job).await });
     } else {
-        tracing::warn!(id = job.id, "build failed: {err}");
+        tracing::warn!("build failed: {err}");
         Metrics::inc(&state.metrics.failed);
         // The session is still up and may hold a half-staged or
         // running build for this id. Cancel frees that slot.

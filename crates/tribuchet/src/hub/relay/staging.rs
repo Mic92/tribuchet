@@ -200,7 +200,6 @@ impl<'a> Staging<'a> {
         self.first_need = false;
         if first {
             tracing::info!(
-                id = self.job.id,
                 total = self.offered.len(),
                 missing = n.paths.len(),
                 "input path negotiation done"
