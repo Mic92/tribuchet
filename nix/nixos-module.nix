@@ -107,7 +107,7 @@ in
       nixConfigPath = lib.mkOption {
         type = lib.types.path;
         default = "/run/tribuchet/nix.conf";
-        description = "Path of the hub-generated nix.conf fragment (dynamic mode).";
+        description = "Path of the hub-generated nix.conf fragment (dynamic mode). The hub also keeps `<path>.machines.json`: the connected workers as machines with their job slots.";
       };
       oversubscribePercent = lib.mkOption {
         type = lib.types.ints.positive;
