@@ -3,7 +3,9 @@
 //! and of those with a free slot the one whose builds, by the cores
 //! builds of their names used, weigh least on its cores.
 
+mod speed;
 mod used;
+pub(super) use speed::quiet;
 pub(super) use used::Used;
 
 use std::cmp;
