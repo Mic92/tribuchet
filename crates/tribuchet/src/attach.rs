@@ -4,7 +4,8 @@
 //! socket, streams logs to stderr, and unpacks returned output NARs at
 //! the scratch output paths (identical on client and worker; Nix
 //! performs self-reference rewriting and registration afterwards).
-//! Exits with the builder's exit code.
+//! Exits with the builder's exit code, or with 1 for a builder that
+//! exited with the decline code.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;

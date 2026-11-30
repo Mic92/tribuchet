@@ -71,7 +71,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    checking every chunk's BLAKE3 against the manifest as it relays. The shim unpacks into a temp
    path next to each scratch path and renames into place only after the
    verified end-of-stream event, then exits 0. Builder failure ⇒ shim
-   exits with the builder's status; Nix reports a normal build failure.
+   exits with the builder's status (1 for 222, the decline code); Nix
+   reports a normal build failure.
 
 ## Sandbox
 
