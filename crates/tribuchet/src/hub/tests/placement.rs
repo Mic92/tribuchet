@@ -1,5 +1,7 @@
 use super::*;
 
+mod used;
+
 use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -39,8 +41,8 @@ fn seat(state: &Arc<HubState>, system: &str, capacity: u32, free: Option<u32>) -
 }
 
 /// A session with `slots` slots free whose worker registered `cores`
-/// and which routes `builds` builds.
-fn sized(state: &Arc<HubState>, slots: u32, cores: Option<u32>, builds: usize) -> CapsGuard {
+/// and which routes a build of each of `weights`, in milli-cores.
+fn weighing(state: &Arc<HubState>, slots: u32, cores: Option<u32>, weights: &[u64]) -> CapsGuard {
     let caps = WorkerCaps {
         name: "w".into(),
         connected_at: state.started_at,
@@ -48,12 +50,18 @@ fn sized(state: &Arc<HubState>, slots: u32, cores: Option<u32>, builds: usize) -
         max_jobs: 2,
     };
     let router = Router::default();
-    for n in 0..builds {
-        drop(router.register(&n.to_string()));
+    for (n, weight) in weights.iter().enumerate() {
+        drop(router.register(&n.to_string(), *weight));
     }
     let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
     let room = Room::new(admission, caps.clone(), &router, cores);
     CapsGuard::new(state.clone(), caps, room)
+}
+
+/// The same, routing `builds` builds of names never seen.
+fn sized(state: &Arc<HubState>, slots: u32, cores: Option<u32>, builds: usize) -> CapsGuard {
+    let unseen = state.used.expect(&BuildRequest::default());
+    weighing(state, slots, cores, &vec![unseen; builds])
 }
 
 /// Every slot busy: it declares the one build it would stage ahead.
@@ -324,12 +332,12 @@ async fn a_build_counts_while_its_session_routes_it() {
 /// Builds per core are compared in whole numbers, whatever the counts.
 #[test]
 fn fuller_is_exact() {
-    assert!(fuller((0, 2), (31, 64)).is_eq());
-    assert!(fuller((0, 64), (0, 2)).is_lt());
+    assert!(fuller((1, 2), (32, 64)).is_eq());
+    assert!(fuller((1, 64), (1, 2)).is_lt());
     // Their product is 2^64.
-    assert!(fuller(((1 << 63) - 1, 1), (0, 2)).is_gt());
+    assert!(fuller((1 << 63, 1), (1, 2)).is_gt());
     // Apart by one in 2^53, where a float has no room for it.
-    assert!(fuller((1 << 53, 1), ((1 << 53) - 1, 1)).is_gt());
+    assert!(fuller(((1 << 53) + 1, 1), (1 << 53, 1)).is_gt());
 }
 
 /// Telling a build's clients where it runs can wait on a stalled one.

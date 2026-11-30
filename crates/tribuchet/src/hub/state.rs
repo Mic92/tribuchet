@@ -15,7 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
-use super::placement::{Rooms, Scan};
+use super::placement::{Rooms, Scan, Used};
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -86,6 +86,8 @@ pub(super) struct HubState {
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
     /// What each connected session may still take, for the others' scans.
     pub(super) rooms: Rooms,
+    /// The cores finished builds used, by name.
+    pub(super) used: Used,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -183,6 +185,7 @@ impl HubState {
             ),
             worker_caps: StdMutex::default(),
             rooms: Rooms::default(),
+            used: Used::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),
@@ -274,7 +277,7 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let mut scan = Scan::new(&self.rooms, worker, held.get(&worker));
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
                 let elsewhere = |key: &str| {
                     held.iter()
                         .any(|(id, keys)| *id != worker && keys.contains(key))

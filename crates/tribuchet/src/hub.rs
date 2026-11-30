@@ -111,14 +111,22 @@ impl Drop for CapsGuard {
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
-    builds: Arc<Mutex<HashMap<String, mpsc::Sender<worker_message::Msg>>>>,
+    builds: Arc<Mutex<HashMap<String, Routed>>>,
     closed: Arc<AtomicBool>,
 }
 
+/// A build a session routes: its channel, and the milli-cores it was
+/// taken to use when the session took it.
+struct Routed {
+    tx: mpsc::Sender<worker_message::Msg>,
+    weight: u64,
+}
+
 impl Router {
-    fn register(&self, build_id: &str) -> mpsc::Receiver<worker_message::Msg> {
+    fn register(&self, build_id: &str, weight: u64) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
-        self.builds.lock().unwrap().insert(build_id.to_string(), tx);
+        let mut builds = self.builds.lock().unwrap();
+        builds.insert(build_id.to_string(), Routed { tx, weight });
         rx
     }
 
@@ -222,7 +230,7 @@ async fn route_loop(
             continue;
         };
         // clone outside the lock: a send must not block other routing
-        let tx = router.builds.lock().unwrap().get(&id).cloned();
+        let tx = router.builds.lock().unwrap().get(&id).map(|b| b.tx.clone());
         if let Some(tx) = tx {
             // send error = job already ended; drop the message
             drop(tx.send(m).await);
@@ -379,7 +387,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id);
+        let in_rx = router.register(&job.id, state.used.expect(&job.req));
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
