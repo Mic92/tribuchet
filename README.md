@@ -199,7 +199,8 @@ Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
