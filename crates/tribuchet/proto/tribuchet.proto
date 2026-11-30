@@ -44,6 +44,9 @@ message RequestJob {
   // `capacity`. The hub takes off the ones it sent since. Unset by
   // workers predating the field.
   optional uint64 assignments = 2;
+  // Build slots with no build in them, without the one lookahead that
+  // `capacity` adds. Unset by workers predating the field.
+  optional uint32 free_slots = 3;
 }
 
 message HubMessage {

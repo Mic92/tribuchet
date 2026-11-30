@@ -1,5 +1,7 @@
 use super::*;
 
+mod placement;
+
 use state::Replay;
 
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, SystemCaps};
@@ -32,6 +34,7 @@ fn request_job(capacity: u32, assignments: Option<u64>) -> WorkerMessage {
         msg: Some(worker_message::Msg::RequestJob(RequestJob {
             capacity,
             assignments,
+            free_slots: None,
         })),
     }
 }

@@ -196,11 +196,13 @@ async fn declare_capacity(
     env: &LaunchEnv<'_>,
 ) -> Result<()> {
     let lookahead = ready.is_empty() && active.values().all(|b| b.slot.is_some());
-    let capacity = env.ctx.slots.available_permits() + usize::from(lookahead);
+    let free = env.ctx.slots.available_permits();
+    let capacity = free + usize::from(lookahead);
     env.out_tx
         .send(msg(worker_message::Msg::RequestJob(RequestJob {
             capacity: u32::try_from(capacity).unwrap_or(u32::MAX),
             assignments: Some(env.assignments.load(Ordering::Relaxed)),
+            free_slots: Some(u32::try_from(free).unwrap_or(u32::MAX)),
         })))
         .await?;
     Ok(())
@@ -506,6 +508,7 @@ mod tests {
             // Two free slots and one lookahead, nothing received yet.
             let at_start = next(&mut out_rx, declared).await;
             assert_eq!((at_start.capacity, at_start.assignments), (3, Some(0)));
+            assert_eq!(at_start.free_slots, Some(2), "the lookahead told as a slot");
             // A cancel is no assignment: the counts below stay as they are.
             let cancel = hub_message::Msg::Cancel(CancelBuild::default());
             send(cancel).await.unwrap();
