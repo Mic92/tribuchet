@@ -92,7 +92,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_owned);
 
-    // The hub holds no durable state: when it restarts mid-build we
+    // The hub holds no durable state of a build (its build record is
+    // of results): when it restarts mid-build we
     // reconnect and resubmit the identical request. Its dedupe key
     // matches the build still running on the worker, which resumes
     // instead of building twice.
