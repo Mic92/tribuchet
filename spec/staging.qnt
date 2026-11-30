@@ -82,16 +82,18 @@ module staging {
     }
   }
 
-  // check_missing_inputs, one pass under the registry lock: valid paths
-  // are inputs, claimed paths are waited for, the rest is claimed.
+  // negotiated, one pass under the registry lock: valid paths are
+  // inputs, claimed paths are waited for, the rest is claimed. The daemon
+  // answered earlier, path by path: `seen` is what it called valid.
   action negotiate(b: BuildId): bool = {
-    val missing = closure.get(b).exclude(valid)
+    nondet seen = valid.powerset().oneOf()
+    val missing = closure.get(b).exclude(seen)
     val theirs = missing.filter(p => claim.get(p) != NOBODY)
     val mine = missing.exclude(theirs)
     all {
       phase.get(b) == Init,
       phase' = phase.set(b, Staging),
-      inputs' = inputs.set(b, closure.get(b).intersect(valid)),
+      inputs' = inputs.set(b, closure.get(b).intersect(seen)),
       pending' = pending.set(b, mine),
       claim' = mine.fold(claim, (c, p) => c.set(p, b)),
       waits' = waits.union(theirs.map(p => { build: b, path: p, owner: claim.get(p) })),

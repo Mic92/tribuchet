@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
-use super::build::{ActiveBuild, StagingStatus, Wake, validate_assignment};
+use super::build::{ActiveBuild, Checked, StagingStatus, Wake, validate_assignment};
 use super::caps::system_caps;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
@@ -110,6 +111,7 @@ async fn session_loop(
     let mut ready: VecDeque<String> = VecDeque::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<Wake>();
+    let mut negotiations = JoinSet::<Result<Checked>>::new();
     declare_capacity(active, &ready, &env).await?;
     loop {
         let m = tokio::select! {
@@ -137,6 +139,17 @@ async fn session_loop(
                 }
                 continue;
             }
+            Some(done) = negotiations.join_next_with_id() => {
+                let (task, checked) = done.unwrap_or_else(|e| (e.id(), Err(e.into())));
+                // None: the build was torn down meanwhile.
+                let build = active.iter_mut().find(|(_, b)| b.negotiates_in(task));
+                if let Some((id, build)) = build {
+                    let (id, res) = (id.clone(), build.negotiated(checked));
+                    advance_staging(active, &mut ready, &id, res, &env).await?;
+                    declare_capacity(active, &ready, &env).await?;
+                }
+                continue;
+            }
             m = inbound.message() => {
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
@@ -145,8 +158,7 @@ async fn session_loop(
         match m {
             hub_message::Msg::Assignment(a) => {
                 if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
-                    let res = active.get_mut(&id).unwrap().negotiate().await;
-                    advance_staging(active, &mut ready, &id, res, &env).await?;
+                    active.get_mut(&id).unwrap().negotiate(&mut negotiations);
                 }
                 declare_capacity(active, &ready, &env).await?;
             }
@@ -186,14 +198,19 @@ async fn session_loop(
 }
 
 /// Free slots, plus one lookahead build staged while every slot is
-/// busy so a finishing build hands over without a round trip.
+/// busy so a finishing build hands over without a round trip. None while
+/// a build waits for the nix-daemon: if that hangs, so would the next.
 async fn declare_capacity(
     active: &HashMap<String, ActiveBuild>,
     ready: &VecDeque<String>,
     env: &LaunchEnv<'_>,
 ) -> Result<()> {
     let lookahead = ready.is_empty() && active.values().all(|b| b.slot.is_some());
-    let capacity = env.ctx.slots.available_permits() + usize::from(lookahead);
+    let capacity = if active.values().any(ActiveBuild::negotiates) {
+        0
+    } else {
+        env.ctx.slots.available_permits() + usize::from(lookahead)
+    };
     env.out_tx
         .send(msg(worker_message::Msg::RequestJob(RequestJob {
             capacity: u32::try_from(capacity).unwrap_or(u32::MAX),

@@ -10,7 +10,7 @@ use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_path_info::ValidPathInfo;
 use harmonia_store_remote::{DaemonClient, DaemonStore};
 use tokio::sync::mpsc;
-use tokio::task::spawn_blocking;
+use tokio::task::{AbortHandle, Id, JoinSet, spawn_blocking};
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 use chunks::ChunkStaging;
@@ -36,6 +36,15 @@ pub(super) enum StagingStatus {
 
 type Unpacker = (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<Result<()>>);
 
+/// The daemon's answer about a build's inputs.
+pub(super) struct Checked {
+    /// Holds the temp roots.
+    daemon: DaemonConn,
+    /// Offered paths and whether each is valid.
+    offered: Vec<(String, bool)>,
+    reuse_outputs: bool,
+}
+
 pub(super) struct ActiveBuild {
     pub(super) assignment: BuildAssignment,
     pub(super) dir: PathBuf, // state_dir/builds/<id>
@@ -58,8 +67,10 @@ pub(super) struct ActiveBuild {
     resend_rounds: u32,
     /// Needs with hashes the hub has not answered with eof yet.
     needs_outstanding: u32,
+    /// Asks the daemon about the inputs, beside the session loop.
+    negotiation: Option<AbortHandle>,
     /// Daemon connection; carries this build's temp roots, so it must
-    /// outlive the build.
+    /// outlive the build. None until negotiated.
     daemon: Option<DaemonConn>,
     /// macOS: all outputs are already valid in the shared store.
     reuse_outputs: bool,
@@ -108,6 +119,7 @@ impl ActiveBuild {
             tmp_dir_done: false,
             resend_rounds: 0,
             needs_outstanding: 0,
+            negotiation: None,
             daemon: None,
             reuse_outputs: false,
             imports: HashMap::new(),
@@ -117,12 +129,42 @@ impl ActiveBuild {
         })
     }
 
-    /// Pin and check the inputs, take inline manifests, and answer
-    /// with the first Need listing every path this build imports.
-    pub(super) async fn negotiate(&mut self) -> Result<(Option<Need>, StagingStatus)> {
+    /// Pin and check the inputs in a task of `tasks`. Its answer goes
+    /// to `negotiated`.
+    pub(super) fn negotiate(&mut self, tasks: &mut JoinSet<Result<Checked>>) {
+        let inputs = self.assignment.inputs.iter();
+        let offered = inputs.map(|m| m.store_path.clone()).collect();
+        let outputs = self.assignment.outputs.values().cloned().collect();
+        self.negotiation = Some(tasks.spawn(Self::check_inputs(offered, outputs)));
+    }
+
+    pub(super) fn negotiates_in(&self, task: Id) -> bool {
+        self.negotiation.as_ref().is_some_and(|n| n.id() == task)
+    }
+
+    pub(super) fn negotiates(&self) -> bool {
+        self.negotiation.is_some()
+    }
+
+    /// Claim what is missing, take inline manifests, and answer with
+    /// the first Need listing every path this build imports.
+    pub(super) fn negotiated(
+        &mut self,
+        checked: Result<Checked>,
+    ) -> Result<(Option<Need>, StagingStatus)> {
+        self.negotiation = None;
+        let checked = checked?;
+        self.daemon = Some(checked.daemon);
+        self.reuse_outputs = checked.reuse_outputs;
+        let mut missing = Vec::new();
+        for (p, valid) in checked.offered {
+            if valid {
+                self.inputs.insert(p);
+            } else if self.claim(&p) {
+                missing.push(p);
+            }
+        }
         let inputs = mem::take(&mut self.assignment.inputs);
-        let offered: Vec<String> = inputs.iter().map(|m| m.store_path.clone()).collect();
-        let missing = self.check_inputs(&offered).await?;
         let mut hashes = Vec::new();
         for m in inputs {
             if m.info.is_some() {
@@ -140,7 +182,7 @@ impl ActiveBuild {
         Ok((Some(need), self.try_complete()))
     }
 
-    async fn check_inputs(&mut self, offered: &[String]) -> Result<Vec<String>> {
+    async fn check_inputs(offered: Vec<String>, outputs: Vec<String>) -> Result<Checked> {
         let store_dir = StoreDir::default();
         let mut daemon = DaemonClient::builder()
             .connect_daemon()
@@ -148,7 +190,7 @@ impl ActiveBuild {
             .map_err(err_ctx("connecting to the local nix-daemon"))?;
         let mut parsed = Vec::with_capacity(offered.len());
         let mut set = StorePathSet::new();
-        for p in offered {
+        for p in &offered {
             // Only real store paths may become bind-mount sources; a
             // compromised hub must not get the worker's own files
             // (TLS key) mounted into a sandbox.
@@ -166,7 +208,7 @@ impl ActiveBuild {
         // roots (plus paths the database doesn't know) need their own
         // AddTempRoot round trip. Without the graph, every path does.
         let plan = {
-            let offered = offered.to_owned();
+            let offered = offered.clone();
             match spawn_blocking(move || {
                 let db = pins::StoreDb::open_readonly(pins::nix_db_path())?;
                 pins::plan_pins(&db, &offered)
@@ -212,29 +254,31 @@ impl ActiveBuild {
                 .await
                 .map_err(err_ctx("re-querying valid paths"))?;
         }
-        let mut missing = Vec::new();
-        for (p, sp) in parsed {
-            if valid.contains(&sp) {
-                self.inputs.insert(p.clone());
-            } else if self.claim(p) {
-                missing.push(p.clone());
-            }
-        }
-        if cfg!(target_os = "macos") {
-            self.reuse_outputs = self.check_outputs(&mut daemon, &store_dir).await?;
-        }
-        self.daemon = Some(daemon);
-        Ok(missing)
+        let offered = parsed
+            .iter()
+            .map(|(p, sp)| ((*p).clone(), valid.contains(sp)))
+            .collect();
+        let reuse_outputs = cfg!(target_os = "macos")
+            && Self::check_outputs(&mut daemon, &store_dir, &outputs).await?;
+        Ok(Checked {
+            daemon,
+            offered,
+            reuse_outputs,
+        })
     }
 
     /// macOS builds write into the real store and cleanup deletes the
     /// outputs, so existing ones can't be built over. Another builder
     /// sharing the store may have produced them: reuse if all are
     /// valid, reject if any exists unregistered.
-    async fn check_outputs(&self, daemon: &mut DaemonConn, store_dir: &StoreDir) -> Result<bool> {
+    async fn check_outputs(
+        daemon: &mut DaemonConn,
+        store_dir: &StoreDir,
+        outputs: &[String],
+    ) -> Result<bool> {
         let mut set = StorePathSet::new();
         let mut exists = false;
-        for p in self.assignment.outputs.values() {
+        for p in outputs {
             let sp = store_dir
                 .parse(p)
                 .map_err(err_ctx(format!("output {p:?} is not a store path")))?;
@@ -374,10 +418,12 @@ impl ActiveBuild {
         Ok(None)
     }
 
-    /// Staging finishes once the tmp dir is unpacked, every pending
-    /// path is imported and every waited-on claim settled.
+    /// Staging finishes once the inputs are negotiated, the tmp dir is
+    /// unpacked, every pending path is imported and every waited-on
+    /// claim settled.
     fn try_complete(&self) -> StagingStatus {
-        let busy = !self.tmp_dir_done
+        let busy = self.daemon.is_none()
+            || !self.tmp_dir_done
             || !self.pending.is_empty()
             || !self.imports.is_empty()
             || !self.waits.is_empty();
@@ -394,11 +440,14 @@ impl ActiveBuild {
         v
     }
 
-    /// Tear down a build abandoned before execution: stop the import
-    /// and unpacker tasks and remove everything staged on disk. The
-    /// daemon connection (and with it the temp roots) drops here; a
-    /// half-imported path is the daemon's to clean up.
+    /// Tear down a build abandoned before execution: stop its
+    /// negotiation, imports and unpacker and remove everything staged
+    /// on disk. The daemon connection (and with it the temp roots)
+    /// drops here; a half-imported path is the daemon's to clean up.
     pub(super) async fn abort(mut self) {
+        if let Some(negotiation) = self.negotiation.take() {
+            negotiation.abort();
+        }
         self.settle_all(ClaimState::Failed);
         self.imports.clear();
         if let Some(pool) = self.pool.take() {
