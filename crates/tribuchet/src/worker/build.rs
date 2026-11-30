@@ -1,10 +1,14 @@
 //! One build on this worker: input staging, sandbox execution, output packing.
 
+#[cfg(test)]
+mod abort_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_path_info::ValidPathInfo;
@@ -19,6 +23,7 @@ pub(super) use claims::{Claims, Wake};
 use import_pool::{ImportHandle, ImportPool};
 
 use super::pins;
+use super::remove_build_dir;
 use super::{DaemonConn, Slot, WorkerCtx, unix_now};
 use crate::chunkio::ChannelReader;
 use crate::errors::chain;
@@ -79,6 +84,9 @@ async fn add_temp_root(daemon: &mut DaemonConn, path: &str, sp: &StorePath) -> R
         .await
         .map_err(err_ctx(format!("adding temp root for {path}")))
 }
+
+/// Numbers the names aborted builds' trees move to: each gets its own.
+static ABORTED: AtomicU64 = AtomicU64::new(0);
 
 impl ActiveBuild {
     pub(super) fn new(
@@ -397,7 +405,9 @@ impl ActiveBuild {
     /// Tear down a build abandoned before execution: stop the import
     /// and unpacker tasks and remove everything staged on disk. The
     /// daemon connection (and with it the temp roots) drops here; a
-    /// half-imported path is the daemon's to clean up.
+    /// half-imported path is the daemon's to clean up. The tree leaves
+    /// the id's path here and a blocking thread removes it afterwards;
+    /// one that cannot be moved is removed here, on the caller's thread.
     pub(super) async fn abort(mut self) {
         self.settle_all(ClaimState::Failed);
         self.imports.clear();
@@ -409,8 +419,14 @@ impl ActiveBuild {
             task.abort();
             let _ = task.await;
         }
-        if let Err(e) = fs::remove_dir_all(&self.dir) {
-            tracing::warn!("cleaning up {}: {e}", self.dir.display());
+        // The id may be assigned again while the tree is still being
+        // removed, so the tree first moves to a name of its own. One
+        // that cannot move is removed here, as before.
+        let n = ABORTED.fetch_add(1, Ordering::Relaxed);
+        let aside = self.dir.with_extension(format!("aborted-{n}"));
+        match fs::rename(&self.dir, &aside) {
+            Ok(()) => drop(spawn_blocking(move || remove_build_dir(&aside))),
+            Err(_) => remove_build_dir(&self.dir),
         }
     }
 }
