@@ -24,7 +24,8 @@ use crate::hub::state::Job;
 use crate::proto::{ChunkFrame, HubMessage, hub_message};
 
 /// Each needed chunk ships once, from the first manifest holding it,
-/// each frame when this Need has the session's send permit.
+/// each frame when this Need has the session's send permit. Returns
+/// how many chunks it sent.
 pub(super) async fn serve_need(
     cache: &Arc<ChunkCache>,
     job: &Job,
@@ -32,7 +33,7 @@ pub(super) async fn serve_need(
     needed: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     sess: &WorkerSession,
-) -> Result<()> {
+) -> Result<usize> {
     let t0 = Instant::now();
     let mut served: HashSet<Hash> = HashSet::new();
     for e in sent {
@@ -60,7 +61,7 @@ pub(super) async fn serve_need(
         elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
         "need served"
     );
-    Ok(())
+    Ok(served.len())
 }
 
 fn cores() -> usize {

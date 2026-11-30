@@ -10,6 +10,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::tests::{info, test_job};
 use super::*;
+use crate::hub::testlog;
 
 fn job_with_id(id: &str) -> Job {
     Job {
@@ -134,6 +135,52 @@ async fn a_small_need_does_not_wait_for_a_large_one() {
         small_end < big_end,
         "the small Need waited for the large one: it ended at frame {small_end}, the large one at {big_end}"
     );
+}
+
+/// A staging answers two Needs of five chunks each. What it served is
+/// logged in one line, with the sums, as it ends.
+#[tokio::test]
+async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let path = "/nix/store/00000000000000000000000000000000-x";
+    let mut staging = staged(&state, &job, &sess, path, 0..5).await;
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    need_all(&mut staging, &out_tx).await;
+    need_all(&mut staging, &out_tx).await;
+    while staging.busy() {
+        tokio::select! {
+            r = staging.progress(&out_tx) => r.unwrap(),
+            m = out_rx.recv() => {
+                m.unwrap().unwrap();
+            }
+        }
+    }
+    drop(staging);
+    let line = testlog::line("needs served");
+    assert!(line.contains(&format!("id={:?}", job.id)), "{line}");
+    assert!(line.contains("needs=2"), "{line}");
+    assert!(line.contains("chunks=10"), "{line}");
+}
+
+/// A Need that fails is in neither sum: the worker is gone before the
+/// Need's first frame, and the staging's INFO line carries zeros.
+#[tokio::test]
+async fn a_need_that_fails_is_not_in_the_sums() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let path = "/nix/store/00000000000000000000000000000000-x";
+    let mut staging = staged(&state, &job, &sess, path, 0..5).await;
+    let (out_tx, out_rx) = mpsc::channel(1);
+    need_all(&mut staging, &out_tx).await;
+    drop(out_rx);
+    staging.progress(&out_tx).await.unwrap_err();
+    drop(staging);
+    let line = testlog::line("needs served");
+    assert!(line.contains("needs=0 chunks=0"), "{line}");
+    assert!(line.contains(" INFO "), "{line}");
 }
 
 /// One build's relay in the shape of run_job's loop: every two seconds

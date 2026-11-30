@@ -59,7 +59,7 @@ impl WorkerSession {
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -76,7 +76,19 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
+    /// Needs that named chunks and were served whole, and the chunks sent
+    /// for them, logged once, as the staging ends: a worker sends a Need
+    /// for each late manifest.
+    needs: usize,
+    chunks: usize,
     first_need: bool,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+        tracing::info!(id, needs, chunks, "needs served");
+    }
 }
 
 impl<'a> Staging<'a> {
@@ -92,6 +104,8 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
+            needs: 0,
+            chunks: 0,
             first_need: true,
         }
     }
@@ -164,7 +178,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                self.chunks += r?;
+                self.needs += 1;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -183,7 +198,7 @@ impl<'a> Staging<'a> {
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
         self.serving = Some(Box::pin(async move {
-            serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
+            let chunks = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -193,6 +208,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| chunks)
         }));
     }
 
@@ -269,7 +285,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,
