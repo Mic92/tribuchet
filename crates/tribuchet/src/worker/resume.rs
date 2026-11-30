@@ -1,6 +1,8 @@
 //! Resumable builds: re-adopting still-running builds from their
 //! agents after a worker restart.
 
+#[cfg(test)]
+mod adopted_slot_tests;
 mod delivery;
 
 use std::fs;
@@ -95,7 +97,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             dir.clone(),
             None,
         );
-        let slot = ctx.try_slot();
+        let slot = ctx.adopted_slot();
         let task_ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let ctx = task_ctx;

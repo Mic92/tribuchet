@@ -69,7 +69,8 @@ struct WorkerCtx {
     secret_paths: Vec<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sandbox: bool,
-    /// Slots taken (Slot), at most `jobs()` as read when each was.
+    /// Slots taken (Slot): at most `jobs()` as read when each was, and
+    /// one for each build adopted past that (`adopted_slot`).
     held: Mutex<usize>,
     /// The max-jobs setting.
     max_jobs: usize,
@@ -282,6 +283,14 @@ impl WorkerCtx {
     /// from down frees before this one does.
     fn reserve(self: &Arc<Self>, socket: &Path) -> Option<Slot> {
         self.slot_after(|| self.agents.reserve(socket))
+    }
+
+    /// A slot for a build found running at startup, free or not: the
+    /// build runs either way, and uncounted it would leave a slot free
+    /// while the worker runs as many builds as it may.
+    fn adopted_slot(self: &Arc<Self>) -> Slot {
+        *self.held.lock().unwrap() += 1;
+        Slot { ctx: self.clone() }
     }
 
     /// `first`, then a free slot, under `held`'s lock.
