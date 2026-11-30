@@ -476,15 +476,29 @@ fn lifecycle() {
     succeed(Node::Hub, &format!("grep -q cancel-done {}", out.trim()));
 
     // --- concurrent builds share one worker session (quiet slot) ----------
+    // Each build writes its start and end on the worker's clock: the two
+    // overlapped iff each began before the other ended, however long the
+    // machine took (a failure names the wall time, which decides nothing).
     let t0 = Instant::now();
-    succeed(
+    let spans = succeed(
         Node::Hub,
-        "nix-build /etc/tt/par.nix --no-out-link --max-jobs 2",
+        "outs=$(nix-build /etc/tt/par.nix --no-out-link --max-jobs 2); cat $outs",
     );
     let elapsed = t0.elapsed().as_secs();
+    let span = |l: &str| {
+        let t: Vec<f64> = l
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        (t.len() == 2).then(|| (t[0], t[1]))
+    };
+    let spans: Vec<_> = spans.lines().map(span).collect();
+    let [Some((a0, a1)), Some((b0, b1))] = spans[..] else {
+        panic!("not two builds' spans: {spans:?}");
+    };
     assert!(
-        elapsed < 27,
-        "builds did not overlap: {elapsed}s (serial would be >=30s)"
+        a0 < b1 && b0 < a1,
+        "builds did not overlap in {elapsed}s: {spans:?}"
     );
 
     // --- finished builds leave no leased cgroup behind ---------------------
