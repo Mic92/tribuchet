@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,7 +39,7 @@ type Unpacker = (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<Result<()>>);
 
 pub(super) struct ActiveBuild {
     pub(super) assignment: BuildAssignment,
-    pub(super) dir: PathBuf, // state_dir/builds/<id>
+    pub(super) dir: PathBuf, // state_dir/builds/<id>.<n>, one per run
     pub(super) ctx: Arc<WorkerCtx>,
     /// None while staged as lookahead beyond the free slots.
     pub(super) slot: Option<Slot>,
@@ -86,10 +87,19 @@ impl ActiveBuild {
         ctx: Arc<WorkerCtx>,
         wake: mpsc::UnboundedSender<Wake>,
     ) -> Result<Self> {
-        let dir = ctx.state_dir.join("builds").join(&assignment.build_id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(io_ctx("removing", &dir))?;
-        }
+        // A dir of this run's own: the hub can assign a requeued id
+        // again while an earlier run's dir is still being removed.
+        let builds = ctx.state_dir.join("builds");
+        fs::create_dir_all(&builds).map_err(io_ctx("creating", &builds))?;
+        let mut n = 0;
+        let dir = loop {
+            let dir = builds.join(format!("{}.{n}", assignment.build_id));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(io_ctx("creating", &dir)(e).into()),
+            }
+        };
         fs::create_dir_all(dir.join("top/build"))
             .map_err(io_ctx("creating", &dir.join("top/build")))?;
         let chunks = ChunkStaging::new(ctx.chunks.clone());
@@ -427,6 +437,8 @@ pub(super) use validate::validate_assignment;
 #[path = "build/import_pool.rs"]
 mod import_pool;
 mod outputs;
+#[cfg(test)]
+mod run_dir_tests;
 pub(super) use agent_exec::supervise_agent;
 pub(super) use outputs::pack_outputs_and_extras;
 
