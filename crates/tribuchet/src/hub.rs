@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
@@ -268,6 +269,8 @@ async fn worker_loop(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<WorkerMessage>,
 ) {
+    // Taken off the stream before route_loop, which counts the rest.
+    state.metrics.count_msg("Register", register.encoded_len());
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
