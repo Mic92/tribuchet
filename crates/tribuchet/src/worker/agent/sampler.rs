@@ -5,13 +5,13 @@
 //! processes, so a thread samples the sum and keeps the maximum. The
 //! result is a lower bound: a spike between two samples is missed.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub(super) struct PeakSampler {
-    stop: Arc<AtomicBool>,
+    /// Dropped to stop the thread, also while it waits.
+    stop: Sender<()>,
     thread: JoinHandle<u64>,
 }
 
@@ -19,12 +19,10 @@ impl PeakSampler {
     /// Call `sum` now and every `every` until `finish`. It returns the
     /// current total in bytes.
     pub(super) fn start(every: Duration, sum: impl Fn() -> u64 + Send + 'static) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
+        let (stop, stopped) = mpsc::channel();
         let thread = thread::spawn(move || {
             let mut peak = sum();
-            while !flag.load(Ordering::Acquire) {
-                thread::sleep(every);
+            while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
                 peak = peak.max(sum());
             }
             peak
@@ -35,7 +33,7 @@ impl PeakSampler {
     /// Stop sampling and return the largest total seen, or 0 if the thread
     /// panicked.
     pub(super) fn finish(self) -> u64 {
-        self.stop.store(true, Ordering::Release);
+        drop(self.stop);
         self.thread.join().unwrap_or(0)
     }
 }
@@ -43,7 +41,8 @@ impl PeakSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU64;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn keeps_the_largest_sum_not_the_last() {
