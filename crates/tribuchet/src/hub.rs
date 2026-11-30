@@ -362,6 +362,10 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
+        // Sorted and each once, so that one set of features reads one way.
+        let mut features: Vec<&str> = job.features.iter().map(String::as_str).collect();
+        features.sort_unstable();
+        features.dedup();
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
@@ -371,6 +375,7 @@ async fn worker_loop(
             assignments = admitted.assignments,
             free = admitted.free,
             sent = admitted.sent,
+            features = (!features.is_empty()).then(|| features.join(",")),
             "dispatching build"
         );
         // Tell the attach client where its build runs.
