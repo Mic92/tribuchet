@@ -358,18 +358,22 @@ async fn supervise_job(
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
+    let session_dead = router.is_closed() || out_tx.is_closed();
+    let again = (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS;
     // run_job counts the build verdict. Only session/hub-side errors
-    // reach the branches below.
-    let Err(err) = res else {
-        state.finish(&job).await;
-        return;
+    // reach the branches below, and not those of a cancelled build that
+    // will not be queued again.
+    let err = match res {
+        Err(e) if again || job.is_open() => chain(&e),
+        _ => {
+            state.finish(&job).await;
+            return;
+        }
     };
-    let err = chain(&err);
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.
-    let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    if again {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         state.requeue(job).await;

@@ -15,6 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
+use super::submit::new_id;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -49,20 +50,13 @@ pub(super) struct Job {
     /// requiredSystemFeatures; only workers advertising them get the job.
     pub(super) features: Vec<String>,
     pub(super) replay: Arc<Replay>,
-    /// Dedupe registration, dropped on cancel or with the job.
+    /// Dedupe registration, closed on cancel and dropped with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
     /// Times the job went back to the queue after its worker session
     /// died; capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
-}
-
-impl Job {
-    /// Stop deduping new submissions onto this job.
-    pub(super) fn unlist(&self) {
-        drop(self.listing.lock().unwrap().take());
-    }
 }
 
 pub(super) enum Servability {
@@ -305,8 +299,13 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
+        job.reopen();
         job.attempts += 1;
         job.queued_at = Instant::now();
+        // The worker may still be ending the last attempt, in a dir of that name.
+        let last = job.id;
+        job.id = new_id();
+        tracing::info!(id = job.id, last, "build has a new id");
         for path in job.req.outputs.values() {
             job.replay
                 .publish(attach_event::Event::OutputRestart(path.clone()))
