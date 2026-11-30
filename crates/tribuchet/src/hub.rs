@@ -29,6 +29,8 @@ use crate::proto::{
 mod chunkcache;
 mod metrics;
 mod relay;
+#[cfg(test)]
+mod route_wait_tests;
 mod serve;
 mod state;
 mod submit;
@@ -138,6 +140,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
 
 /// Demux worker messages to their builds and enforce the session-wide
 /// silence deadline; closes every build channel on the way out.
+/// A build that takes no message for that long ends the session too.
 async fn route_loop(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
@@ -177,7 +180,15 @@ async fn route_loop(
         let tx = router.builds.lock().unwrap().get(&id).cloned();
         if let Some(tx) = tx {
             // send error = job already ended; drop the message
-            drop(tx.send(m).await);
+            let sent = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, tx.send(m)).await;
+            if sent.is_err() {
+                tracing::warn!(
+                    id,
+                    "build took no worker message for {}s; ending the session",
+                    WORKER_SILENCE_TIMEOUT.as_secs()
+                );
+                break;
+            }
         } else {
             tracing::warn!(id, "dropping worker message for unknown build");
         }
