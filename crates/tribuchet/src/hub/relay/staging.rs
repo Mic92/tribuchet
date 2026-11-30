@@ -3,6 +3,7 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -77,17 +78,17 @@ pub(super) struct Staging<'a> {
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
     /// Needs that named chunks and were served whole, and the chunks sent
-    /// for them, logged once, as the staging ends: a worker sends a Need
-    /// for each late manifest.
+    /// for them, logged once, when the worker says the build starts, else
+    /// as the staging ends: a worker sends a Need for each late manifest.
     needs: usize,
     chunks: usize,
+    summed: bool,
     first_need: bool,
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-        tracing::info!(id, needs, chunks, "needs served");
+        self.summarize();
     }
 }
 
@@ -106,7 +107,16 @@ impl<'a> Staging<'a> {
             serving: None,
             needs: 0,
             chunks: 0,
+            summed: false,
             first_need: true,
+        }
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked.
+    pub(super) fn summarize(&mut self) {
+        if !mem::replace(&mut self.summed, true) {
+            let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+            tracing::info!(id, needs, chunks, "needs served");
         }
     }
 

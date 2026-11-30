@@ -1,16 +1,20 @@
 //! Chunk serving of several builds on one worker session.
 
 use std::ops::Range;
+use std::panic::catch_unwind;
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use prost::Message as _;
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::tests::{info, test_job};
 use super::*;
-use crate::hub::testlog;
+use crate::hub::relay::run_job;
+use crate::hub::{Router, route_loop, testlog};
+use crate::proto::WorkerMessage;
 
 fn job_with_id(id: &str) -> Job {
     Job {
@@ -181,6 +185,56 @@ async fn a_need_that_fails_is_not_in_the_sums() {
     let line = testlog::line("needs served");
     assert!(line.contains("needs=0 chunks=0"), "{line}");
     assert!(line.contains(" INFO "), "{line}");
+}
+
+/// A worker message as it comes off the wire with arm 9 of its oneof
+/// set to a message whose field 1 is `id`: a `Started`.
+fn started_on_the_wire(id: &str) -> WorkerMessage {
+    let len = u8::try_from(id.len()).unwrap();
+    let mut wire = vec![0x4a, len + 2, 0x0a, len];
+    wire.extend_from_slice(id.as_bytes());
+    WorkerMessage::decode(wire.as_slice()).unwrap()
+}
+
+/// The worker says the build starts: the hub logs what the staging's
+/// Needs were served then, while run_job still runs.
+#[tokio::test(start_paused = true)]
+async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
+    testlog::capture();
+    let state = Arc::new(HubState::for_test(Duration::from_secs(1)));
+    let job = test_job();
+    let router = Router::default();
+    let in_rx = router.register(&job.id);
+    let (worker_tx, worker_rx) = mpsc::channel(1);
+    worker_tx.send(started_on_the_wire(&job.id)).await.unwrap();
+    let route = route_loop(worker_rx, router, Arc::default(), state.clone(), 1);
+    tokio::spawn(route);
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let sess = Arc::new(WorkerSession::new());
+    let mut dispatched = false;
+    let run = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched);
+    // Pinned here and not dropped below: the staging has not ended.
+    tokio::pin!(run);
+    let ended = timeout(Duration::from_secs(3), &mut run).await;
+    assert!(ended.is_err(), "run_job ended");
+    let line = testlog::line("needs served");
+    assert!(line.contains(&job.id), "{line}");
+}
+
+/// A staging that logged what its Needs were served when the build
+/// started logs nothing more as it ends.
+#[test]
+fn a_staging_that_logged_at_the_start_logs_nothing_as_it_ends() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let mut staging = Staging::new(&state, &job, &sess);
+    staging.summarize();
+    testlog::line("needs served");
+    testlog::capture();
+    drop(staging);
+    let second = catch_unwind(|| testlog::line("needs served"));
+    assert!(second.is_err(), "the staging's end logged a second line");
 }
 
 /// One build's relay in the shape of run_job's loop: every two seconds
