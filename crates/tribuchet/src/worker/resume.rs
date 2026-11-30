@@ -19,7 +19,8 @@ use crate::fsutil::io_ctx;
 
 pub(super) use delivery::{
     FinishedBuild, OutChunk, PackedExtra, PackedOutput, ResumableBuild, Usage, ack_delivery,
-    execute_to_finished, record_finished, serve_chunks, spawn_resumable_reaper, try_deliver,
+    execute_to_finished, persist_finished, record_finished, serve_chunks, spawn_resumable_reaper,
+    try_deliver,
 };
 
 /// Pick up builds a previous worker instance left behind: still

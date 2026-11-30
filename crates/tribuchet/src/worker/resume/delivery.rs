@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use super::BuildState;
+use super::{BuildState, ResumeState};
 use crate::chunker::parse_hashes;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
@@ -189,17 +189,14 @@ pub(in crate::worker) struct PackedOutput {
     pub(in crate::worker) references: Vec<String>,
 }
 
-/// Record a build's result in the registry (persisted for redelivery
-/// across worker generations) and start delivering it. That of a
-/// cancelled run only tells the hub that the run is over. Shared by the
-/// normal execute path and re-adopted builds.
-pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
+/// Record a build's result in the registry and start delivering it. That
+/// of a cancelled run only tells the hub that the run is over. Shared by
+/// the normal execute path and re-adopted builds.
+pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, mut fin: FinishedBuild) {
+    // A long cleanup must not use up the time the result is kept.
+    fin.finished_at = Instant::now();
     let fin = Arc::new(fin);
-    let kept = ctx.with_run(key, &fin.dir, |e| {
-        // build_id may have changed via a resume assignment meanwhile
-        persist_finished(key, &e.build_id, &fin);
-        e.finished = Some(fin.clone());
-    });
+    let kept = ctx.with_run(key, &fin.dir, |e| e.finished = Some(fin.clone()));
     if kept.is_some() {
         try_deliver(ctx, key);
         return;
@@ -216,10 +213,10 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
 
 /// Persist for redelivery by a replacement worker; the rename
 /// atomically supersedes the running state.
-fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
+pub(in crate::worker) fn persist_finished(st: &ResumeState, fin: &FinishedBuild) -> Result<()> {
     let state = BuildState::Finished {
-        dedupe_key: key.to_string(),
-        build_id: build_id.to_string(),
+        dedupe_key: st.dedupe_key.clone(),
+        build_id: st.build_id.clone(),
         exit_code: fin.exit_code,
         usage: fin.usage,
         error: fin.error.clone(),
@@ -227,11 +224,9 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
         extras: fin.extras.clone(),
     };
     let tmp = fin.dir.join("state.json.tmp");
-    if let Ok(json) = serde_json::to_vec(&state)
-        && fs::write(&tmp, json).is_ok()
-    {
-        let _ = fs::rename(&tmp, fin.dir.join("state.json"));
-    }
+    fs::write(&tmp, serde_json::to_vec(&state)?)?;
+    fs::rename(&tmp, fin.dir.join("state.json"))?;
+    Ok(())
 }
 
 /// Run a build to a FinishedBuild, whatever happens: errors and even

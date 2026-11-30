@@ -25,7 +25,7 @@ use crate::worker::caps::requires_uid_range;
 #[cfg(target_os = "macos")]
 use crate::worker::caps::requires_uid_range;
 use crate::worker::logtail::tail_log;
-use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
+use crate::worker::resume::{FinishedBuild, ResumeState, Usage, persist_finished};
 use crate::worker::{WorkerCtx, agents, sandbox};
 
 impl ActiveBuild {
@@ -321,14 +321,7 @@ pub(in crate::worker) fn supervise_agent(
             Err(e) => (1, chain(&e), vec![], vec![]),
         }
     };
-    // The agent removes its scratch dir and the scratch outputs
-    // (packing above already read them) and forgets the build.
-    if let Err(e) = agents::cleanup(socket, &st.build_id) {
-        tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
-    } else if let Err(e) = agents::shutdown(socket) {
-        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
-    }
-    FinishedBuild {
+    let fin = FinishedBuild {
         exit_code,
         usage,
         error,
@@ -336,5 +329,18 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+    };
+    if kept.is_some()
+        && let Err(e) = persist_finished(st, &fin)
+    {
+        tracing::warn!(id = st.build_id, "persisting the result: {}", chain(&e));
     }
+    // The agent removes its scratch dir and the scratch outputs
+    // (packing above already read them) and forgets the build.
+    if let Err(e) = agents::cleanup(socket, &st.build_id) {
+        tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
+    } else if let Err(e) = agents::shutdown(socket) {
+        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
+    }
+    fin
 }
