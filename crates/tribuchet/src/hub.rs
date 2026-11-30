@@ -115,18 +115,23 @@ struct Router {
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its channel, and the milli-cores it was
-/// taken to use when the session took it.
+/// A build a session routes: its channel, and the milli-cores and
+/// the bytes it was taken to use when the session took it.
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
+    bytes: u64,
 }
 
 impl Router {
-    fn register(&self, build_id: &str, weight: u64) -> mpsc::Receiver<worker_message::Msg> {
+    fn register(
+        &self,
+        build_id: &str,
+        (weight, bytes): (u64, u64),
+    ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let mut builds = self.builds.lock().unwrap();
-        builds.insert(build_id.to_string(), Routed { tx, weight });
+        builds.insert(build_id.to_string(), Routed { tx, weight, bytes });
         rx
     }
 
@@ -327,7 +332,8 @@ async fn worker_loop(
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
-    let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
+    let (cores, memory) = (register.cores, register.build_memory);
+    let room = Room::new(admission.clone(), caps.clone(), &router, cores, memory);
     let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -387,7 +393,8 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, state.used.expect(&job.req));
+        let weight = (state.used.expect(&job.req), state.used.peak(&job.req));
+        let in_rx = router.register(&job.id, weight);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

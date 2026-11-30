@@ -1,5 +1,7 @@
 use super::*;
 
+mod memory;
+
 use crate::hub::placement::Used;
 use crate::proto::{BuildUsage, ChunkFrame, Manifest};
 
