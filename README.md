@@ -99,8 +99,8 @@ exec tribuchet attach "$1" --socket /run/tribuchet/hub.sock
 A worker needs its own nix-daemon. Inputs are imported through it and
 held by temp roots against garbage collection. The worker runs
 unprivileged and leases each build to a per-uid agent service (set up
-by the NixOS and nix-darwin modules) that owns the builder process and
-its uid block.
+by the NixOS and nix-darwin modules, on Linux with cgroup v2) that owns
+the builder process and its uid block.
 
 `/etc/tribuchet/worker.toml`:
 

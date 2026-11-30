@@ -84,6 +84,15 @@ enum Command {
         /// First uid of the agent's 65536-uid block (Linux).
         #[arg(long)]
         uid_base: Option<u32>,
+        /// Uid to drop to when started as root by a service manager (Linux).
+        /// Not a host user's: the agent kills all other processes of its uid.
+        /// Not 4294967295 either, which means to leave the uid as it is.
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u32).range(65536..0xffff_ffff),
+            requires_all = ["uid_base", "worker_uid"]
+        )]
+        uid: Option<u32>,
         /// The agent owns its uid even without socket activation.
         #[arg(long)]
         dedicated_uid: bool,
@@ -157,6 +166,7 @@ fn run() -> Result<(), Error> {
             state_dir,
             worker_uid,
             uid_base,
+            uid,
             dedicated_uid,
         } => Ok(worker::agent::run(&worker::agent::Options {
             socket,
@@ -164,6 +174,7 @@ fn run() -> Result<(), Error> {
             state_dir,
             worker_uid,
             uid_base,
+            uid,
             dedicated_uid,
         })?),
         Command::AgentGenerator {

@@ -16,7 +16,7 @@
     agentUidBase = {
       type = types.int;
       default = 1325400064;
-      description = "First uid of the agents' 65536-uid blocks.";
+      description = "First uid of the agents' 65536-uid blocks. The agents themselves run as the uids from 32768 below it.";
     };
     keyFile = {
       type = types.option types.string;

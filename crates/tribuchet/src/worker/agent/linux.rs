@@ -4,10 +4,11 @@
 //!
 //! At startup the agent creates a user namespace mapping in-ns
 //! 0..65536 to its uid block. Writing another namespace's uid_map
-//! needs CAP_SETUID in the parent namespace, so the agent unit runs
-//! with AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN; the
-//! setuid/setgid caps are dropped right after the write, CAP_CHOWN
-//! stays for handing each build cgroup to its mapped root uid.
+//! needs CAP_SETUID in the parent namespace, so the agent unit starts
+//! as root with CAP_SETUID CAP_SETGID CAP_CHOWN and `--uid` keeps those
+//! over the change of uid; the setuid/setgid caps are dropped right
+//! after the write, CAP_CHOWN stays for handing each build cgroup to
+//! its mapped root uid.
 //! Sandboxed builds join that namespace via the worker's setup
 //! stage, spawned here.
 
@@ -15,7 +16,7 @@ use std::fs;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
@@ -41,6 +42,7 @@ use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 use crate::sd;
+use crate::worker::agent_spawn::confine_to;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
 
@@ -72,6 +74,15 @@ impl Confinement {
         // Vacate the unit cgroup before forking the userns holder;
         // with the holder still in it the leaf cannot be enabled.
         let cgroup_base = cgroup::init();
+        if let (Some(uid), Some(block)) = (opts.uid, opts.uid_base) {
+            let base = cgroup_base
+                .as_deref()
+                .ok_or_else(|| msg("--uid needs a delegated cgroup v2 subtree"))?;
+            cgroup::hand_over(base, uid)?;
+            chown(&opts.state_dir, opts.worker_uid, Some(block))
+                .map_err(io_ctx("chowning", &opts.state_dir))?;
+            confine_to(uid, block).map_err(err_ctx(format!("dropping to uid {uid}")))?;
+        }
         Ok(Self {
             userns: opts.uid_base.map(Userns::create).transpose()?,
             cgroup_base,
@@ -105,8 +116,8 @@ pub(super) fn stage_tmp_dir(
     // The scratch root is agent-owned and the agent's uid is unmapped
     // in the namespace, so in-ns root could not create the build dir
     // inside it otherwise. The sticky bit keeps the uid block from
-    // deleting the agent's own files; the traverse-only state dir
-    // hides the scratch root from other users.
+    // deleting the agent's own files; the state dir keeps other users
+    // out.
     fs::set_permissions(scratch_root, fs::Permissions::from_mode(0o1777))
         .map_err(io_ctx("setting permissions on", scratch_root))?;
     let exe = env::current_exe()?;

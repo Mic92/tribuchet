@@ -191,7 +191,8 @@ in
         First uid of the agents' 65536-uid blocks (agent i maps block
         i-1). The default starts right after nix-daemon's
         auto-allocate-uids range so the two never hand out the same
-        uids on one host.
+        uids on one host. The agents themselves run as the uids from
+        32768 below it.
       '';
     };
     settings = lib.mkOption {
