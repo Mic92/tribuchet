@@ -26,7 +26,7 @@ mod inflight;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Delivery, Replay};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
