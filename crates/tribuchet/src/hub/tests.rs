@@ -4,6 +4,8 @@ use state::Replay;
 
 use crate::proto::BuildRequest;
 
+mod losses;
+
 fn caps(name: &str) -> WorkerCaps {
     WorkerCaps {
         name: name.into(),

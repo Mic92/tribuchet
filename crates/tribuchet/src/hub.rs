@@ -43,7 +43,8 @@ use state::{HubState, Job, WorkerCaps};
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-/// A worker-session loss requeues a job at most this many times.
+/// A job is requeued at most this many times, not counting a session
+/// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
@@ -398,9 +399,13 @@ async fn supervise_job(
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    // A session that died before the assignment was sent lost nothing
+    // its worker ever had: that requeue is not counted.
+    let counted = dispatched || !session_dead;
+    if !counted || ((session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS) {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
+        job.attempts += u32::from(counted);
         // A worker restart drops the session but not the build: keep
         // it for that worker until it re-registers, or the grace ends,
         // instead of running it a second time elsewhere.
