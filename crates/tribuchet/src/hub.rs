@@ -93,19 +93,30 @@ impl Drop for CapsGuard {
     }
 }
 
+/// A dispatched build's place in the session.
+struct Route {
+    tx: mpsc::Sender<worker_message::Msg>,
+    since: Instant,
+}
+
 /// Routes the single worker stream to per-build channels so multiple
 /// jobs share one session. Dropping a sender closes the job's receiver,
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
-    builds: Arc<Mutex<HashMap<String, mpsc::Sender<worker_message::Msg>>>>,
+    builds: Arc<Mutex<HashMap<String, Route>>>,
     closed: Arc<AtomicBool>,
 }
 
 impl Router {
     fn register(&self, build_id: &str) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
-        self.builds.lock().unwrap().insert(build_id.to_string(), tx);
+        let since = Instant::now();
+        let route = Route { tx, since };
+        self.builds
+            .lock()
+            .unwrap()
+            .insert(build_id.to_string(), route);
         rx
     }
 
@@ -129,6 +140,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Result(r) => Some(&r.build_id),
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
@@ -174,13 +186,23 @@ async fn route_loop(
             continue;
         };
         // clone outside the lock: a send must not block other routing
-        let tx = router.builds.lock().unwrap().get(&id).cloned();
-        if let Some(tx) = tx {
-            // send error = job already ended; drop the message
-            drop(tx.send(m).await);
-        } else {
+        let route = router
+            .builds
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|r| (r.tx.clone(), r.since));
+        let Some((tx, since)) = route else {
             tracing::warn!(id, "dropping worker message for unknown build");
+            continue;
+        };
+        if matches!(m, worker_message::Msg::Started(_)) {
+            let staging_ms = since.elapsed().as_millis();
+            tracing::info!(id, staging_ms, "build started");
+            continue;
         }
+        // send error = job already ended; drop the message
+        drop(tx.send(m).await);
     }
     router.close_all();
 }

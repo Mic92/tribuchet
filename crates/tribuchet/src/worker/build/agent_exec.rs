@@ -18,7 +18,7 @@ use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
 use crate::errors::chain;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
-use crate::proto::WorkerMessage;
+use crate::proto::{Started, WorkerMessage, worker_message};
 use crate::tmpdir::pack_zstd_dir;
 #[cfg(target_os = "linux")]
 use crate::worker::caps::requires_uid_range;
@@ -26,7 +26,7 @@ use crate::worker::caps::requires_uid_range;
 use crate::worker::caps::requires_uid_range;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
-use crate::worker::{WorkerCtx, agents, sandbox};
+use crate::worker::{WorkerCtx, agents, msg, sandbox};
 
 impl ActiveBuild {
     /// Lease a per-uid agent and run the build there. The agent
@@ -176,6 +176,11 @@ impl ActiveBuild {
             let log_done = log_done.clone();
             let dir = self.dir.clone();
             thread::spawn(move || {
+                let started = worker_message::Msg::Started(Started {
+                    build_id: build_id.clone(),
+                });
+                // send error = session gone; the build outlives it
+                let _ = tx.blocking_send(msg(started));
                 tail_log(&dir, &build_id, &tx, || log_done.load(Ordering::Relaxed));
             })
         };
