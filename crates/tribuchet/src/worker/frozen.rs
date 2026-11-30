@@ -1,10 +1,10 @@
 //! How long a build was frozen, by its cgroup's own count (`frozen_usec`
 //! in cgroup.stat.local, which Linux 6.18 added). A build's timeout and
 //! max-silent-time count its running time, so its frozen time is left
-//! out of both. The worker freezes nothing: the count is of a freeze
-//! from outside, such as an operator's of the agent's unit. Where there
-//! is no count (an older kernel, a build without a cgroup of its own,
-//! macOS) a build's frozen time is zero.
+//! out of both. The count is of the worker's own freezes (the arbiter's)
+//! and of a freeze from outside, such as an operator's of the agent's
+//! unit. Where there is no count (an older kernel, a build without a
+//! cgroup of its own, macOS) a build's frozen time is zero.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +43,7 @@ impl Tracking {
 /// The build cgroup holding `pid`, from `/proc/<pid>/cgroup` cut at
 /// `build-<build_id>` (the payload may have moved the pid into a
 /// subgroup of its own). None when builds run without a cgroup.
-fn build_cgroup(pid: i32, build_id: &str) -> Option<PathBuf> {
+pub(super) fn build_cgroup(pid: i32, build_id: &str) -> Option<PathBuf> {
     cgroup_dir(
         &fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?,
         build_id,
@@ -62,7 +62,7 @@ fn cgroup_dir(proc_cgroup: &str, build_id: &str) -> Option<PathBuf> {
 /// `frozen_usec` of a cgroup's cgroup.stat.local: the time it spent
 /// between a freeze and the thaw. None when it cannot be read (the
 /// cgroup is gone, or the kernel keeps no such count).
-fn frozen_usec(dir: &Path) -> Option<u64> {
+pub(super) fn frozen_usec(dir: &Path) -> Option<u64> {
     let stat = fs::read_to_string(dir.join("cgroup.stat.local")).ok()?;
     let n = stat.lines().find_map(|l| l.strip_prefix("frozen_usec "))?;
     n.trim().parse().ok()

@@ -217,6 +217,10 @@ pub(super) struct ResumeState {
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
+    /// When its builder started, Unix seconds, by which the arbiter's
+    /// oldest build leads; absent from a state persisted before it, 0.
+    #[serde(default)]
+    pub(super) started_unix: u64,
     pub(super) deadline_unix: u64,
     /// The client's max-silent-time (BuildAssignment's); absent from a
     /// state persisted before it, 0.
@@ -291,6 +295,7 @@ mod tests {
             build_id: "b1".into(),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
+            started_unix: 5,
             deadline_unix: 7,
             max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
@@ -304,12 +309,16 @@ mod tests {
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, 7);
         assert_eq!(back.max_silent_secs, 60);
+        assert_eq!(back.started_unix, 5);
         // A state persisted before the field existed is one without it.
         let old = json.replace(r#""max_silent_secs":60,"#, "");
         assert_ne!(old, json);
-        let BuildState::Running(back) = serde_json::from_str(&old).unwrap() else {
+        let older = old.replace(r#""started_unix":5,"#, "");
+        assert_ne!(older, old);
+        let BuildState::Running(back) = serde_json::from_str(&older).unwrap() else {
             panic!("expected Running");
         };
         assert_eq!(back.max_silent_secs, 0);
+        assert_eq!(back.started_unix, 0);
     }
 }

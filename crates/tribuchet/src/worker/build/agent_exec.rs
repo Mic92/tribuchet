@@ -181,12 +181,14 @@ impl ActiveBuild {
         };
         // From here a restarted worker can re-adopt the build from
         // its agent.
+        let started_unix = unix_now();
         let resume = ResumeState {
             dedupe_key: a.dedupe_key.clone(),
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: unix_now() + limit(timeout, a.timeout_secs).as_secs(),
+            started_unix,
+            deadline_unix: started_unix + limit(timeout, a.timeout_secs).as_secs(),
             max_silent_secs: a.max_silent_secs,
             agent_socket: socket.to_path_buf(),
         };
@@ -250,10 +252,11 @@ pub(in crate::worker) fn supervise_agent(
     st: &ResumeState,
     dir: PathBuf,
     socket: &Path,
-    build: agents::AgentBuild,
+    mut build: agents::AgentBuild,
 ) -> FinishedBuild {
     let log_path = dir.join("build.log");
     let mut tracking = frozen::track(st);
+    let _arbitrated = ctx.arbiter.track(st, build.freeze.take());
     let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.

@@ -157,6 +157,9 @@ pub(super) struct AgentBuild {
     conn: UnixStream,
     pub(super) pid: i32,
     pub(super) scratch_dir: PathBuf,
+    /// The build's cgroup.freeze, write-only, where it has a cgroup: the
+    /// arbiter's to freeze and thaw it with while the lease lasts.
+    pub(super) freeze: Option<fs::File>,
 }
 
 impl AgentBuild {
@@ -174,7 +177,7 @@ impl AgentBuild {
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
-        let (reply, _fds) = framing::recv_reply(&conn)?;
+        let (reply, fds) = framing::recv_reply(&conn)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
@@ -182,6 +185,7 @@ impl AgentBuild {
             conn,
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
+            freeze: fds.into_iter().next().map(fs::File::from),
         })
     }
 
@@ -196,7 +200,7 @@ impl AgentBuild {
             }),
             &[],
         )?;
-        let (reply, _fds) = framing::recv_reply(&conn)?;
+        let (reply, fds) = framing::recv_reply(&conn)?;
         let reply::Reply::Adopt(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
@@ -204,6 +208,7 @@ impl AgentBuild {
             conn,
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
+            freeze: fds.into_iter().next().map(fs::File::from),
         };
         Ok((build, reply.exit_code))
     }
@@ -287,6 +292,7 @@ mod tests {
     use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use std::{env, thread};
 
@@ -295,6 +301,7 @@ mod tests {
     use crate::chunkstore::ChunkStore;
     use crate::netpolicy::NetPolicy;
     use crate::tmpdir::pack_zstd_dir;
+    use crate::worker::arbiter::Arbiter;
     use crate::worker::resume::ResumeState;
     use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 
@@ -390,7 +397,8 @@ mod tests {
 
     /// A build under supervision is ended for its timeout only once the
     /// clock is past the deadline's second, never within it. The builder
-    /// ends by itself, failing, should nothing end it.
+    /// ends by itself, failing, should nothing end it. While supervised
+    /// it is the arbiter's, with the handle it came with, and not after.
     #[test]
     fn a_supervised_build_outlasts_its_deadlines_second() {
         let dir = tempfile::tempdir().unwrap();
@@ -399,13 +407,16 @@ mod tests {
         let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
         let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
         let pack = fs::File::open(&pack_path).unwrap();
-        let build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+        let mut build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+        // This agent's builds have no cgroup, so it sent no handle.
+        build.freeze = Some(log_w.try_clone().unwrap());
         let chunks = ChunkStore::open(dir.path().join("chunks"), 0).unwrap();
         let st = ResumeState {
             dedupe_key: String::new(),
             build_id: build_id.into(),
             pid: build.pid,
             spec: sandbox::SandboxSpec::default(),
+            started_unix: unix_now(),
             deadline_unix: unix_now() + 1,
             max_silent_secs: 0,
             agent_socket: socket.clone(),
@@ -426,12 +437,31 @@ mod tests {
             build_memory_max_bytes: None,
             recursive_nix: false,
             agents: AgentPool::new(vec![]),
+            arbiter: Arbiter::off(),
             cancelled: Mutex::default(),
             claims: build::Claims::default(),
             import_jobs: 1,
             chunks: Arc::new(Mutex::new(chunks)),
         };
-        let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+        // Whether the arbiter had the build and its handle at some point
+        // of its supervision; the clock only ends a watch nothing ended.
+        let done = AtomicBool::new(false);
+        let (fin, tracked) = thread::scope(|s| {
+            let watch = s.spawn(|| {
+                while !done.load(Ordering::Relaxed) && unix_now() < st.deadline_unix + 600 {
+                    if ctx.arbiter.tracks(&st.dedupe_key) == Some(true) {
+                        return true;
+                    }
+                    thread::yield_now();
+                }
+                false
+            });
+            let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+            done.store(true, Ordering::Relaxed);
+            (fin, watch.join().unwrap())
+        });
+        assert!(tracked, "the arbiter never had the build and its handle");
+        assert_eq!(ctx.arbiter.tracks(&st.dedupe_key), None);
         assert_eq!(fin.error, "build timed out");
         assert!(
             unix_now() > st.deadline_unix,
