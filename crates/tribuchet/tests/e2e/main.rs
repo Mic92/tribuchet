@@ -519,10 +519,18 @@ fn lifecycle() {
     wait_until_succeeds(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'", 60);
 
     // --- no worker: build is declined and falls back to a local build -----
+    let gone = count(Node::Hub, "tribuchet-hub", "worker disconnected worker=");
+    let fails = count(Node::Hub, "tribuchet-hub", "failing queued build");
     succeed(Node::Worker, "systemctl stop tribuchet-worker");
     succeed(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'");
-    // Let the hub observe the session tear down so it no longer counts capable.
-    succeed(Node::Hub, "sleep 3");
+    // The hub logs this once it no longer counts the session capable.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!(
+            "[ $(journalctl -u tribuchet-hub | grep -c 'worker disconnected worker=') -gt {gone} ]"
+        ),
+        60,
+    );
     write_echo_deriv(
         "/root/fallback.nix",
         "tt-fallback-build",
@@ -537,6 +545,12 @@ fn lifecycle() {
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
+    // Once the hub has failed the stopped build's job, so its client resubmits.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!("[ $(journalctl -u tribuchet-hub | grep -c 'failing queued build') -gt {fails} ]"),
+        60,
+    );
     succeed(Node::Worker, "systemctl start tribuchet-worker");
     wait_journal(Node::Hub, "tribuchet-hub", "worker registered", 60);
     wait_until_succeeds(Node::Hub, "test -f /tmp/stop.ok", 120);
