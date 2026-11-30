@@ -19,7 +19,7 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
-/// The sender of a session's bulk: chunk frames, a tmp dir.
+/// A session's bulk sender: chunk frames, a tmp dir, a build's logs and result.
 pub struct Bulk<T>(pub mpsc::Sender<T>);
 
 /// A session's channel and a bulk channel beside it, as the one stream
