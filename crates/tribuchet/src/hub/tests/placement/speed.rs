@@ -206,6 +206,72 @@ async fn a_run_that_was_not_quiet_still_times_its_name() {
     assert!(woken(&fast), "left and not woken");
 }
 
+/// The same hub after `tool` ran in 2 s on `fast`: a short build.
+fn with_a_short_name() -> Arc<HubState> {
+    let state = fast_and_slow();
+    loud(&state.used, "tool-1", "fast", 2000);
+    state
+}
+
+/// A build of under ten seconds goes to the slowest worker, though it
+/// would finish sooner on the faster one.
+#[tokio::test]
+async fn a_short_build_is_left_to_the_slowest_worker() {
+    let state = with_a_short_name();
+    let (fast, slow) = (worker(&state, "fast", &[]), worker(&state, "slow", &[]));
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert!(take(&state, &fast).await.is_none(), "kept by the faster");
+    assert!(woken(&slow), "left and not woken");
+    assert!(take(&state, &slow).await.is_some(), "left by the slowest");
+}
+
+/// Only where it fits: the worker's builds with it, which used no
+/// cores in its runs, are at most its 8 cores.
+#[tokio::test]
+async fn a_short_build_goes_where_it_fits() {
+    let state = with_a_short_name();
+    let (fast, slow) = (worker(&state, "fast", &[]), worker(&state, "slow", &[8000]));
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert!(take(&state, &fast).await.is_none(), "8 cores of builds fit");
+    assert!(woken(&slow), "left and not woken");
+    let state = with_a_short_name();
+    let (fast, _slow) = (worker(&state, "fast", &[]), worker(&state, "slow", &[8001]));
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert!(take(&state, &fast).await.is_some(), "it does not fit");
+}
+
+/// `slow` and `other` ran in 200 s what `fast` ran in 100 s: they are
+/// one tier, and of a tier the less full takes a short build.
+#[tokio::test]
+async fn of_the_slowest_tier_the_less_full_takes_a_short_build() {
+    let state = hub();
+    run(&state.used, "lib-1", "fast", 100_000);
+    run(&state.used, "lib-2", "slow", 200_000);
+    run(&state.used, "lib-3", "other", 200_000);
+    run(&state.used, "z-1", "fast", 5000);
+    loud(&state.used, "tool-1", "fast", 2000);
+    let fast = worker(&state, "fast", &[]);
+    let slow = worker(&state, "slow", &[2000]);
+    let other = worker(&state, "other", &[1000]);
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert!(take(&state, &fast).await.is_none(), "kept by the emptiest");
+    assert!(woken(&other), "not left to the less full of the tier");
+    assert!(!woken(&slow), "left to the fuller of the tier");
+}
+
+/// Short is under ten seconds at factor 1, which a worker never
+/// compared counts as.
+#[tokio::test]
+async fn a_build_of_ten_seconds_is_not_short() {
+    for (ms, short) in [(9999, true), (10_000, false)] {
+        let state = fast_and_slow();
+        loud(&state.used, "edge-1", "new", ms);
+        let (fast, _slow) = (worker(&state, "fast", &[]), worker(&state, "slow", &[]));
+        let _client = queue_named(&state, 0, "edge-2").await;
+        assert_eq!(take(&state, &fast).await.is_none(), short, "{ms} ms");
+    }
+}
+
 /// m, a real session of 8 cores named `m`, takes a build named
 /// `lib-1.1` and its worker reports a run of 20 s; another worker ran
 /// that name in 10 s. `held`: m registered holding the build. `resumed`:
