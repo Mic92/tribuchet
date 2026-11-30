@@ -42,6 +42,16 @@ in
   defaults.services.openssh.settings.LogLevel = "ERROR";
   defaults.services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "notice";
   defaults.boot.kernelParams = [ "loglevel=4" ];
+  # On both nodes: the worker's own nix-daemon builds the reference
+  # that build_syscalls compares a build through tribuchet with.
+  defaults.environment.etc."tt/syscalls.nix".text = ''
+    { variant }:
+    import ${./tests/syscalls.nix} {
+      bash = "${pkgs.bash}";
+      probe = "${syscallProbe}";
+      inherit variant;
+    }
+  '';
   defaults.systemd.services =
     lib.genAttrs [ "tribuchet-hub" "tribuchet-worker" "nix-daemon" "tribuchet-agent@" ]
       (_: {
@@ -200,12 +210,6 @@ in
             nix = "${pkgs.nixVersions.latest}";
           }
         '';
-        environment.etc."tt/syscalls.nix".text = ''
-          import ${./tests/syscalls.nix} {
-            bash = "${pkgs.bash}";
-            probe = "${syscallProbe}";
-          }
-        '';
 
         imports = [ nixosModule ];
         services.tribuchet-hub = {
@@ -250,6 +254,9 @@ in
         };
         systemd.tmpfiles.rules = [ "d /var/lib/dnsmasq-fod 0755 root root -" ];
         networking.nameservers = [ "127.0.0.1" ];
+        # The reference of build_syscalls: Nix answers the three
+        # listxattr calls ENOTSUP only since 2.35.
+        nix.package = pkgs.nixVersions.latest;
         # Private store image instead of the shared host store, so input
         # paths the worker lacks really travel over the wire.
         virtualisation.useNixStoreImage = true;
@@ -312,10 +319,50 @@ in
             worker.succeed(f"cat > /etc/tribuchet/tls/{f} << 'PEMEOF'\n{pem}PEMEOF")
         worker.succeed("chmod 600 /etc/tribuchet/tls/worker.key")
 
+    with subtest("each agent's user unit"):
+        # An agent starts after its user unit, a oneshot, has run.
+        user_unit = "tribuchet-agent-user@1.service"
+        for prop in ["Wants", "After"]:
+            ordered = worker.succeed(f"systemctl show tribuchet-agent@1.service -P {prop}")
+            assert user_unit in ordered.split(), prop
+        assert worker.succeed(f"systemctl show {user_unit} -P Type") == "oneshot\n"
+        # The unit writes userdb records that resolve by name and by id:
+        # started here for agent 2, by its agent for agent 1.
+        worker.succeed("systemctl start tribuchet-agent-user@2.service")
+        users = worker.succeed(
+            "id -un 1325400062; id -gn 1325400062; id -u tribuchet-agent-2;"
+            " getent group tribuchet-agent-2 | cut -d: -f1,3"
+        )
+        assert users.split() == [
+            "tribuchet-agent-2",
+            "tribuchet-agent-2",
+            "1325400062",
+            "tribuchet-agent-2:1325400062",
+        ], users
+
     with subtest("worker registers at hub over mTLS"):
         hub.succeed("systemctl start tribuchet-hub.socket")
         hub.succeed("systemctl start tribuchet-hub")
         worker.succeed("systemctl start tribuchet-worker")
+        # The worker's first query starts each agent as its own user.
+        worker.wait_until_succeeds(
+            "test \"$(stat -c '%U %G %u %g' /var/lib/tribuchet/a1)\" = "
+            "'tribuchet-agent-1 tribuchet-agent-1 1325400063 1325400063'"
+        )
+        # what DynamicUser implied for the agents and they keep
+        confined = worker.succeed(
+            "systemctl show tribuchet-agent@1.service -p PrivateTmp -p RemoveIPC"
+            " -p ProtectSystem -p ProtectHome -p NoNewPrivileges"
+        )
+        assert sorted(confined.split()) == [
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectHome=read-only",
+            "ProtectSystem=strict",
+            "RemoveIPC=yes",
+        ], confined
+        # the user unit ran once and is not run again for every build
+        worker.succeed(f"systemctl is-active {user_unit}")
         # agents = "auto": the generator made one agent socket per core
         worker.succeed("systemctl is-active tribuchet-agent@1.socket tribuchet-agent@2.socket")
         worker.fail("systemctl is-active tribuchet-agent@3.socket")
@@ -349,6 +396,21 @@ in
 
   ''
   + lib.optionalString (phase == "builds") ''
+    with subtest("a running build outlives a stop of its agent's user unit"):
+        hub.succeed(
+            "systemd-run --unit=userunitbuild bash -lc "
+            "'nix-build /etc/tt/drain.nix --no-out-link && touch /tmp/userunit.ok'"
+        )
+        # the builder's own process, and the agent whose cgroup holds it
+        agent = worker.wait_until_succeeds(
+            "grep -o 'tribuchet-agent@[0-9]*' /proc/$(pgrep -f 'SECONDS -lt 2[0]' | head -n1)/cgroup | head -n1"
+        ).strip()
+        stopped = worker.execute(f"systemctl stop {agent.replace('agent@', 'agent-user@')}.service")[0]
+        active = worker.execute(f"systemctl is-active {agent}.service")[0]
+        hub.wait_until_fails("systemctl is-active userunitbuild.service")
+        hub.succeed("test -e /tmp/userunit.ok")
+        assert (stopped, active) == (0, 0), (stopped, active)
+
     # Independent builds, multi-threaded. The worker/hub max-jobs
     # queues bound real build concurrency. test-threads only caps ssh
     # sessions. build_nspawn runs in the nspawn phase.

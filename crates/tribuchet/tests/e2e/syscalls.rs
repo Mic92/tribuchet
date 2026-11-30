@@ -1,16 +1,22 @@
-//! A build gets the answers of Nix's system-call filter: extended
+//! A build gets the system-call answers a build by the worker's own
+//! nix-daemon gets in the same VM: those of Nix's filter (extended
 //! attributes ENOTSUP, setuid/setgid mode changes EPERM, the i386 ABI
-//! allowed.
+//! allowed) and nothing narrower from the agent's unit.
 
 use crate::harness::{Node, succeed};
 
 #[test]
 fn build_syscalls() {
-    let answers = succeed(
-        Node::Hub,
-        // a failed build fails here, with its log, not as empty answers
-        "out=$(nix-build /etc/tt/syscalls.nix --no-out-link) && cat \"$out\"",
-    );
+    let build = |node, variant: &str| {
+        succeed(
+            node,
+            &format!(
+                // a failed build fails here, with its log, not as empty answers
+                "out=$(nix-build /etc/tt/syscalls.nix --argstr variant {variant} --option substituters '' --no-out-link) && cat \"$out\""
+            ),
+        )
+    };
+    let answers = build(Node::Hub, "tribuchet");
     for line in [
         "setxattr EOPNOTSUPP",
         "lsetxattr EOPNOTSUPP",
@@ -34,4 +40,5 @@ fn build_syscalls() {
             "{line} not in:\n{answers}"
         );
     }
+    assert_eq!(answers, build(Node::Worker, "stock"));
 }

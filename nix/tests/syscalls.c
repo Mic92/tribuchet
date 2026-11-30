@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -57,6 +58,12 @@ int main(void)
     answer("fchmodat-setgid", fchmodat(AT_FDCWD, "f", 02755, 0));
     answer("fchmodat2-setuid", syscall(SYS_fchmodat2, AT_FDCWD, "f", 04755, 0));
     answer("chmod-plain", chmod("f", 0755));
+    /* Nix's filter leaves these alone; systemd's RestrictSUIDSGID, which
+     * a build inherits from a DynamicUser unit, does not. */
+    struct open_how how = { .flags = O_RDONLY };
+    answer("openat2", syscall(SYS_openat2, AT_FDCWD, "f", &how, sizeof how));
+    answer("open-setuid", open("g", O_WRONLY | O_CREAT, 04755));
+    answer("mkdir-setgid", mkdir("d", 02755));
     answer("i386-getpid", i386_getpid());
     /* The filter judges the call before the kernel does; what the
      * kernel then answers depends on whether it has the x32 ABI. */
