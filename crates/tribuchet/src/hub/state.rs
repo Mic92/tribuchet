@@ -15,7 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
-use super::placement::{Rooms, Scan, Used};
+use super::placement::{Rooms, Scan, Used, enqueue};
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -49,13 +49,15 @@ pub(super) struct Job {
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
     /// requiredSystemFeatures; only workers advertising them get the job.
     pub(super) features: Vec<String>,
+    /// The running time learned to follow it, as it was first queued.
+    pub(super) path: Duration,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
     /// Times the job went back to the queue after its worker session
     /// died; capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
-    /// When the job last entered the queue, for the queue-wait histogram.
+    /// When the job last entered the queue: its place, and its wait.
     pub(super) queued_at: Instant,
 }
 
@@ -320,7 +322,7 @@ impl HubState {
                 .publish(attach_event::Event::OutputRestart(path.clone()))
                 .await;
         }
-        self.queue.lock().await.push_back(job);
+        enqueue(&mut *self.queue.lock().await, job);
         self.notify.notify_waiters();
         self.fail_unservable().await;
     }
@@ -405,6 +407,7 @@ mod tests {
             },
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
+            path: Duration::ZERO,
             replay,
             listing: StdMutex::default(),
             attempts: 0,

@@ -3,7 +3,10 @@
 //! and of those with a free slot the one whose builds, by the cores
 //! builds of their names used, weigh least on its cores.
 
+mod follows;
+mod order;
 mod used;
+pub(super) use order::enqueue;
 pub(super) use used::Used;
 
 use std::cmp;

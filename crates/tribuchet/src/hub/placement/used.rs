@@ -4,11 +4,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::sync::Mutex;
+use std::time::Duration;
 
+use super::follows::Follows;
 use crate::proto::{BuildRequest, BuildUsage};
 
 /// Runs kept per name.
-const WINDOW: usize = 8;
+pub(super) const WINDOW: usize = 8;
 /// What a build weighs whose name has no run: one core.
 const UNSEEN: u64 = 1000;
 
@@ -17,6 +19,8 @@ const UNSEEN: u64 = 1000;
 #[derive(Default)]
 pub(in crate::hub) struct Used {
     cores: Mutex<HashMap<String, VecDeque<u32>>>,
+    /// What the runs that succeeded taught of what follows a build.
+    follows: Mutex<Follows>,
 }
 
 /// The derivation's name, read from an output path: Nix names it
@@ -58,6 +62,10 @@ impl Used {
         let (Some(key), Some(milli)) = (key(req), milli) else {
             return;
         };
+        let outputs = req.outputs.values().cloned().collect();
+        let mut follows = self.follows.lock().unwrap();
+        follows.learn(&key, usage.wall_ms, outputs, &req.input_paths);
+        drop(follows);
         let mut cores = self.cores.lock().unwrap();
         let runs = cores.entry(key).or_default();
         if runs.len() == WINDOW {
@@ -77,5 +85,11 @@ impl Used {
         runs.sort_unstable();
         let middle = (runs[(runs.len() - 1) / 2], runs[runs.len() / 2]);
         u64::from(u32::midpoint(middle.0, middle.1))
+    }
+
+    /// The running time learned to follow a build of `req`'s name.
+    pub(in crate::hub) fn path(&self, req: &BuildRequest) -> Duration {
+        let follows = self.follows.lock().unwrap();
+        Duration::from_millis(key(req).map_or(0, |k| follows.below(&k)))
     }
 }
