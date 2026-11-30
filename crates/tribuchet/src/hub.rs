@@ -354,6 +354,7 @@ struct Loss {
     worker: String,
     /// Id of the session that died.
     session: u64,
+    /// On tokio's clock, the machine's unless a test pauses it.
     until: Instant,
 }
 
@@ -365,7 +366,7 @@ impl Loss {
         workers: &HashMap<u64, WorkerCaps>,
         holding: &HashMap<u64, HashSet<String>>,
     ) -> bool {
-        Instant::now() < self.until
+        tokio::time::Instant::now().into_std() < self.until
             && !workers.iter().any(|(id, c)| {
                 *id != self.session && c.name == self.worker && holding.contains_key(id)
             })
@@ -408,7 +409,7 @@ async fn supervise_job(
         job.loss = (session_dead && dispatched).then(|| Loss {
             worker,
             session,
-            until: Instant::now() + state.worker_grace,
+            until: tokio::time::Instant::now().into_std() + state.worker_grace,
         });
         state.requeue(job).await;
     } else {

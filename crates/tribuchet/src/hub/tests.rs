@@ -75,15 +75,19 @@ async fn restarted_worker_gets_its_build_back() {
     assert_eq!(resumed.map(|j| j.attempts), Some(1));
 }
 
-#[tokio::test]
+/// On the paused clock, moved on past the machine's before the loss: a
+/// grace not read off that clock would have ended at once, or never.
+#[tokio::test(start_paused = true)]
 async fn build_goes_elsewhere_once_the_grace_ends() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(1)));
+    let grace = Duration::from_mins(30);
+    let state = Arc::new(HubState::for_test(grace));
     let other = register(&state, "w2", &[]);
     let replay = Arc::new(Replay::default());
     let _client = replay.subscribe().await;
+    tokio::time::sleep(2 * grace).await;
     lose_session(&state, job(1, replay), register(&state, "w1", &[])).await;
     assert!(state.take_job(&caps("w2"), other.id).await.is_none());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(grace).await;
     assert!(state.take_job(&caps("w2"), other.id).await.is_some());
 }
 
