@@ -13,10 +13,13 @@ use super::claims::Wake;
 use super::import_pool::{ImportHandle, ImportJob, ImportPool};
 use super::{ActiveBuild, StagingStatus};
 use crate::chunker::{Recipe, decode_chunk, parse_recipe};
-use crate::chunkstore::{ChunkStore, Hash, PinGuard};
+use crate::chunkstore::{ChunkStore, FrameRef, Hash, PinGuard};
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::proto::{ChunkFrame, MAX_NAR_BYTES, MAX_RESEND_ROUNDS, Manifest, Need};
 use crate::store::parse_path_info;
+
+/// A recipe entry with its frame as located at dispatch, if stored then.
+pub(super) type Located = (Hash, usize, Option<FrameRef>);
 
 pub(super) struct ChunkStaging {
     store: Arc<Mutex<ChunkStore>>,
@@ -131,6 +134,14 @@ impl ChunkStaging {
             .get(path)
             .map(|(r, _)| r.clone())
             .ok_or_else(|| err_msg(format!("no recipe for ready path {path}")))
+    }
+
+    /// A recipe with its frames located now, on the session thread, so
+    /// the import's feed need not look them up behind a store write.
+    fn located(&self, recipe: Recipe) -> Vec<Located> {
+        let mut store = self.store.lock().unwrap();
+        let locate = |(hash, size): (Hash, usize)| (hash, size, store.peek(&hash));
+        recipe.into_iter().map(locate).collect()
     }
 
     pub(super) fn forget_path(&mut self, path: &str) {
@@ -307,7 +318,7 @@ impl ActiveBuild {
             .send(ImportJob {
                 info,
                 store: self.chunks.store.clone(),
-                recipe,
+                recipe: self.chunks.located(recipe),
                 result: result_tx,
                 wake: (self.wake.clone(), wake),
             })
@@ -323,12 +334,12 @@ impl ActiveBuild {
 /// in the store so a retry requests them again.
 pub(super) fn feed_import(
     store: &Mutex<ChunkStore>,
-    recipe: &[(Hash, usize)],
+    recipe: &[Located],
     tx: &mpsc::Sender<Bytes>,
 ) -> Vec<Hash> {
     let mut bad = Vec::new();
-    for (hash, size) in recipe {
-        let Some(raw) = read_verified(store, hash, *size) else {
+    for (hash, size, located) in recipe {
+        let Some(raw) = read_verified(store, located.as_ref(), hash, *size) else {
             tracing::warn!(chunk = hex::encode(hash), "stored chunk corrupt or missing");
             store.lock().unwrap().forget(hash);
             bad.push(*hash);
@@ -343,15 +354,26 @@ pub(super) fn feed_import(
     bad
 }
 
-fn read_verified(store: &Mutex<ChunkStore>, hash: &Hash, size: usize) -> Option<Vec<u8>> {
-    // A guard in the read's statement would live through the read.
-    let located = store.lock().unwrap().peek(hash)?;
-    let frame = located.read().ok()?;
-    decode_chunk(&frame, hash, size).ok()
+fn read_verified(
+    store: &Mutex<ChunkStore>,
+    located: Option<&FrameRef>,
+    hash: &Hash,
+    size: usize,
+) -> Option<Vec<u8>> {
+    let decode = |f: &FrameRef| decode_chunk(&f.read().ok()?, hash, size).ok();
+    // The dispatch's frame is stale once its chunk was forgotten and
+    // stored again, so a miss there is looked up before it counts.
+    located.and_then(decode).or_else(|| {
+        // A guard in the read's statement would live through the read.
+        let stored = store.lock().unwrap().peek(hash)?;
+        decode(&stored)
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
     use crate::chunkstore::probe;
     use zstd::bulk::compress;
@@ -370,7 +392,11 @@ mod tests {
             s.insert(liar, &compress(b"not what the hash says", 3).unwrap())
                 .unwrap();
         }
-        let recipe = [(good_hash, good.len()), (liar, 22), (missing, 1)];
+        let recipe = [
+            (good_hash, good.len(), None),
+            (liar, 22, None),
+            (missing, 1, None),
+        ];
         let (tx, mut rx) = mpsc::channel(8);
         let bad = feed_import(&store, &recipe, &tx);
         assert_eq!(bad, vec![liar, missing]);
@@ -400,12 +426,68 @@ mod tests {
         let s = store.clone();
         let lock_free_at_read = probe::record(move || s.try_lock().is_ok());
         let (tx, mut rx) = mpsc::channel(8);
-        assert!(feed_import(&store, &[(hash, data.len())], &tx).is_empty());
+        assert!(feed_import(&store, &[(hash, data.len(), None)], &tx).is_empty());
         assert_eq!(rx.try_recv().unwrap().as_ref(), data.as_slice());
         assert_eq!(
             *lock_free_at_read.borrow(),
             [true],
             "the frame was read while holding the store lock"
         );
+    }
+
+    /// A dispatched import carries its frames, so its feed takes no lock
+    /// the session holds across file I/O while it stores a chunk. A
+    /// store call that dies inside its pack write poisons what it holds.
+    #[test]
+    fn feed_import_shares_no_lock_with_the_sessions_store_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(
+            ChunkStore::open(dir.path().to_path_buf(), 1 << 20).unwrap(),
+        ));
+        let mut staging = ChunkStaging::new(store.clone());
+        let data = b"a staged chunk".to_vec();
+        let hash: Hash = *blake3::hash(&data).as_bytes();
+        let path = "/nix/store/p";
+        staging.add_recipe(path.into(), &hash, &[14]).unwrap();
+        let ready = staging.ingest(&hash, &compress(&data, 3).unwrap());
+        assert_eq!(ready.unwrap(), [path]);
+        let recipe = staging.located(staging.recipe(path).unwrap());
+        probe::record(|| panic!("dies inside a pack write"));
+        let store_call = AssertUnwindSafe(|| staging.ingest(&[1; 32], b"frame").is_ok());
+        assert!(catch_unwind(store_call).is_err());
+        probe::record(|| true);
+        let (tx, mut rx) = mpsc::channel(8);
+        let fed = catch_unwind(AssertUnwindSafe(|| feed_import(&store, &recipe, &tx)));
+        assert_eq!(
+            fed.ok(),
+            Some(Vec::new()),
+            "the feed took the lock the session held across file I/O"
+        );
+        assert_eq!(rx.try_recv().unwrap().as_ref(), data.as_slice());
+    }
+
+    /// A frame located at dispatch goes stale when another feed forgot
+    /// its corrupt chunk and the hub sent it again. The feed then reads
+    /// the stored copy and does not forget it.
+    #[test]
+    fn feed_import_reads_the_stored_copy_past_a_stale_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mutex::new(ChunkStore::open(dir.path().to_path_buf(), 1 << 20).unwrap());
+        let data = b"a staged chunk".to_vec();
+        let hash: Hash = *blake3::hash(&data).as_bytes();
+        let stale = {
+            let mut s = store.lock().unwrap();
+            s.insert(hash, &compress(b"not what the hash says", 3).unwrap())
+                .unwrap();
+            let stale = s.peek(&hash);
+            s.forget(&hash);
+            s.insert(hash, &compress(&data, 3).unwrap()).unwrap();
+            stale
+        };
+        assert!(stale.is_some());
+        let (tx, mut rx) = mpsc::channel(8);
+        assert!(feed_import(&store, &[(hash, data.len(), stale)], &tx).is_empty());
+        assert_eq!(rx.try_recv().unwrap().as_ref(), data.as_slice());
+        assert!(store.lock().unwrap().contains(&hash));
     }
 }
