@@ -233,7 +233,11 @@ impl ActiveBuild {
                         return Err(err_msg("input chunks keep going missing"));
                     }
                     self.resend_rounds += 1;
-                    tracing::warn!(chunks = hashes.len() / 32, "chunks lost, requesting again");
+                    tracing::warn!(
+                        id = self.assignment.build_id,
+                        chunks = hashes.len() / 32,
+                        "chunks lost, requesting again"
+                    );
                 }
                 for p in ready {
                     self.start_chunk_import(&p)?;
