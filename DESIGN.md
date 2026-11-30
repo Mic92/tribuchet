@@ -196,7 +196,8 @@ results. The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A
 started one is kept for its worker until that registers again or
-`worker-grace-secs` ends, so no other worker runs it a second time. The
+`worker-grace-secs` ends, so no other worker runs it a second time. One
+whose worker is lost before it starts is retried while its client waits. The
 hub knows a returning worker by its name (the hostname, or the tailscale
 node), so no two workers may share one. A full
 stop behaves the same way: builds keep running, and their results

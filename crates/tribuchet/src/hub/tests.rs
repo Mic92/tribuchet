@@ -78,6 +78,7 @@ async fn submit(state: &Arc<HubState>, key: &str) -> Arc<Replay> {
         replay: replay.clone(),
         listing: Mutex::new(Inflight::list(&state.inflight, key, vec![], &replay)),
         attempts: 0,
+        lost: false,
         queued_at: Instant::now(),
     };
     state.queue.lock().await.push_back(job);
@@ -101,4 +102,31 @@ async fn a_build_waits_for_its_worker_to_return() {
     assert_eq!(other.assigned().await, None);
     let _worker = Worker::connect(&state, "w", 0, &[]).await;
     assert!(other.assigned().await.is_some(), "its worker lost it");
+}
+
+/// The rule spans sessions: a run counts once another must replace it.
+#[tokio::test(start_paused = true)]
+async fn only_lost_runs_fail_a_build() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let mut client = submit(&state, "k").await.subscribe().await;
+    let mut worker = Worker::connect(&state, "w", 1, &[]).await;
+    for _ in 0..=MAX_JOB_ATTEMPTS {
+        assert!(worker.assigned().await.is_some(), "it never started");
+        drop(worker);
+        worker = Worker::connect(&state, "w", 1, &[]).await;
+    }
+    for _ in 0..=MAX_JOB_ATTEMPTS {
+        worker.dies_running().await;
+        worker = Worker::connect(&state, "w", 0, &["k"]).await;
+    }
+    for _ in 0..=MAX_JOB_ATTEMPTS {
+        worker.dies_running().await;
+        worker = Worker::connect(&state, "w", 1, &[]).await;
+    }
+    assert_eq!(worker.assigned().await, None);
+    let mut last = None;
+    while let Some(Ok(event)) = client.recv().await {
+        last = event.event;
+    }
+    assert!(matches!(last, Some(attach_event::Event::Error(_))));
 }

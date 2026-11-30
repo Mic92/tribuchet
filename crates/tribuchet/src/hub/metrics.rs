@@ -465,6 +465,7 @@ mod tests {
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         };
         state.queue.lock().await.push_back(job("x86_64-linux"));

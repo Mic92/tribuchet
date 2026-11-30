@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
+use super::MAX_JOB_ATTEMPTS;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
@@ -51,9 +53,11 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Started runs lost with their worker and failures to assign the
+    /// job; capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
+    /// A session ended in its run. Counted once a new run replaces it.
+    pub(super) lost: bool,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
 }
@@ -262,7 +266,7 @@ impl HubState {
     /// to it by `take_job_by_key` alone.
     pub(super) async fn take_job(&self, caps: &WorkerCaps) -> Option<Job> {
         loop {
-            let job = {
+            let mut job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
                 let is_held = |key: &str| held.values().any(|keys| keys.contains(key));
@@ -271,6 +275,21 @@ impl HubState {
                     .position(|j| caps.serves(&j.req.system, &j.features) && !is_held(&j.key))?;
                 queue.remove(pos)?
             };
+            if mem::take(&mut job.lost) {
+                job.attempts += 1;
+                tracing::warn!(
+                    id = job.id,
+                    attempts = job.attempts,
+                    "build was lost with its worker"
+                );
+            }
+            if job.attempts > MAX_JOB_ATTEMPTS {
+                let err = format!("no worker finished the build in {} attempts", job.attempts);
+                tracing::warn!(id = job.id, "build failed: {err}");
+                Metrics::inc(&self.metrics.failed);
+                job.fail(err);
+                continue;
+            }
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
@@ -295,7 +314,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -390,6 +408,7 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         }
     }

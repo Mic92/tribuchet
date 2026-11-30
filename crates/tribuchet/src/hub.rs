@@ -43,7 +43,9 @@ use state::{HubState, Job, WorkerCaps};
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-/// A worker-session loss requeues a job at most this many times.
+/// A job is requeued at most this many times after a lost run or a
+/// failure to assign it. A worker lost before the run starts says nothing
+/// about the build and is not counted.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
@@ -414,7 +416,7 @@ async fn worker_loop(
 async fn supervise_job(
     state: Arc<HubState>,
     worker: u64,
-    job: Job,
+    mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
@@ -438,16 +440,24 @@ async fn supervise_job(
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    // take_job counts the run as lost if the worker does not resume it.
+    job.lost |= session_dead && started;
+    if session_dead || (!dispatched && job.attempts < MAX_JOB_ATTEMPTS) {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         if session_dead {
             // The worker may still run it: nobody else gets it until the
             // worker is back or the grace ends (see CapsGuard).
             router.close_all();
-            if started && let Some(held) = state.held.lock().unwrap().get_mut(&worker) {
-                held.insert(job.key.clone());
+            if let Some(held) = state.held.lock().unwrap().get_mut(&worker) {
+                if started {
+                    held.insert(job.key.clone());
+                }
+                // A worker without Started only lists the build.
+                job.lost |= held.contains(&job.key);
             }
+        } else {
+            job.attempts += 1;
         }
         state.requeue(job).await;
     } else {
@@ -463,8 +473,19 @@ async fn supervise_job(
             }),
         )
         .await;
-        job.replay.publish(attach_event::Event::Error(err)).await;
-        state.finish(&job).await;
+        job.fail(err);
+    }
+}
+
+impl Job {
+    /// End the build with an error. No submission joins it any more, and
+    /// a client that stalls holds up nobody.
+    fn fail(self, error: String) {
+        self.unlist();
+        tokio::spawn(async move {
+            self.replay.publish(attach_event::Event::Error(error)).await;
+            self.replay.finish().await;
+        });
     }
 }
 

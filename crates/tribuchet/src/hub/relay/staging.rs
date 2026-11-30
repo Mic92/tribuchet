@@ -481,6 +481,7 @@ mod tests {
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         }
     }
