@@ -19,6 +19,7 @@
 
 mod memory;
 mod policy;
+mod profile;
 mod sample;
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::errors::{Result, chain};
-use crate::worker::frozen::build_cgroup;
+use crate::proto::BuildProfile;
+use crate::worker::frozen::{build_cgroup, frozen_usec};
 use crate::worker::resume::ResumeState;
 use policy::{Action, Policy};
 
@@ -71,6 +73,10 @@ struct Tracked {
     /// May be frozen: it has a handle, and no freeze of it went unreached.
     eligible: bool,
     samples: VecDeque<u32>,
+    /// Its run as sampled (profile.rs), and when it was last sampled with
+    /// its cgroup's frozen and CPU time then, in µs.
+    profile: profile::Profile,
+    last: (Instant, u64, u64),
     /// Asked to be frozen, and not thawed since.
     frozen: bool,
     /// When a freeze not yet reached was asked for.
@@ -78,6 +84,20 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// Sample it at `at`, its cgroup's frozen and CPU time `frozen` and
+    /// `cpu` µs: the running and CPU time since the last sample, and
+    /// `runnable` (None while frozen) and `memory`.
+    fn sample(&mut self, at: Instant, frozen: u64, cpu: u64, runnable: Option<u32>, memory: u64) {
+        let (was, was_frozen, was_cpu) = self.last;
+        let elapsed =
+            u64::try_from(at.saturating_duration_since(was).as_micros()).unwrap_or(u64::MAX);
+        let running = elapsed.saturating_sub(frozen.saturating_sub(was_frozen));
+        let used = cpu.saturating_sub(was_cpu);
+        self.profile
+            .push(profile::Sample::new(running, used, runnable, memory));
+        self.last = (at.max(was), frozen.max(was_frozen), cpu.max(was_cpu));
+    }
+
     /// Write `state` ("1" freezes, "0" thaws) to its cgroup.freeze; false,
     /// said, if it cannot be.
     fn ask(&self, state: &str) -> bool {
@@ -104,6 +124,26 @@ impl Tracked {
 pub(super) struct Untrack {
     arbiter: Arc<Arbiter>,
     key: String,
+}
+
+impl Untrack {
+    /// The build's profile, for its usage report once it has exited:
+    /// None unless the arbiter sampled it; else a last sample takes it to
+    /// now, so that its CPU times sum to its cgroup's.
+    pub(super) fn profile(&self) -> Option<BuildProfile> {
+        let mut state = self.arbiter.lock();
+        let t = state.builds.get_mut(&self.key)?;
+        if t.profile.is_empty() {
+            return None;
+        }
+        if let Some(cg) = t.cgroup.clone()
+            && let Some(cpu) = sample::cpu_usec(&cg)
+        {
+            let frozen = frozen_usec(&cg).unwrap_or(0);
+            t.sample(Instant::now(), frozen, cpu, None, 0);
+        }
+        t.profile.report()
+    }
 }
 
 impl Drop for Untrack {
@@ -224,6 +264,19 @@ impl Arbiter {
         state.builds.get(key).map(|t| t.freeze.is_some())
     }
 
+    /// Give the build keyed `key` a sample of `cpu` µs, as a tick would;
+    /// whether it is tracked.
+    #[cfg(test)]
+    pub(super) fn sampled(&self, key: &str, cpu: u64) -> bool {
+        let mut state = self.lock();
+        let Some(t) = state.builds.get_mut(key) else {
+            return false;
+        };
+        let at = t.last.0;
+        t.sample(at, 0, cpu, Some(1), 0);
+        true
+    }
+
     /// An adopted build an earlier worker froze was thawed by its agent as
     /// that worker's lease ended; one still frozen (as root may leave it) is
     /// thawed here, whether the arbiter is on or off.
@@ -242,6 +295,10 @@ impl Arbiter {
             freeze,
             order,
             samples: VecDeque::with_capacity(WINDOW),
+            profile: profile::Profile::default(),
+            // A cgroup counts from its creation: CPU time before the
+            // worker tracks the build lands in its first sample.
+            last: (Instant::now(), 0, 0),
             frozen: false,
             unreached: None,
         };
@@ -282,16 +339,24 @@ impl Arbiter {
             .map(|(key, cg)| {
                 let held = memory::held(&cg, &self.memory);
                 let reached = sample::frozen_reached(&cg);
-                (key, sample::runnable_threads(&cg), held, reached)
+                let times = sample::cpu_usec(&cg).map(|cpu| (frozen_usec(&cg).unwrap_or(0), cpu));
+                (key, sample::runnable_threads(&cg), held, reached, times)
             })
             .collect();
         let mut state = self.lock();
         let State { builds, policy, .. } = &mut *state;
         let mut held = HashMap::new();
-        for (key, runnable, h, reached) in counts {
+        for (key, runnable, h, reached, times) in counts {
             let Some(t) = builds.get_mut(&key) else {
                 continue;
             };
+            // Frozen since the last sample (asked then), its runnable
+            // count is the freeze, not its demand; a build whose cgroup is
+            // gone has ended.
+            if let Some((frozen, cpu)) = times {
+                let current = h.as_ref().and_then(|h| h.current).unwrap_or(0);
+                t.sample(now, frozen, cpu, (!t.frozen).then_some(runnable), current);
+            }
             if t.samples.len() == WINDOW {
                 t.samples.pop_front();
             }

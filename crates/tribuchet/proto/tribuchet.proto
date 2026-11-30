@@ -224,6 +224,35 @@ message BuildUsage {
   // censored when oom_killed.
   uint64 peak_memory_bytes = 3;
   bool oom_killed = 4;
+  // How its parallelism and memory changed over its run; unset where the
+  // worker's CPU arbiter did not sample it (off, no cgroup, an older
+  // worker). Tag 5 is left for the frozen time.
+  BuildProfile profile = 6;
+}
+
+// A build's run as the worker's CPU arbiter sampled it, about every
+// 200 ms, from when that worker began tracking it (a build adopted after
+// a worker restart has only its later part): at most 64 points, oldest
+// first, each of the same number of consecutive samples, the last
+// possibly fewer. The four lists are parallel, one entry per point.
+// The hub stores it with the result and decides nothing by it.
+message BuildProfile {
+  // Running time the point covers: the clock's advance less the build
+  // cgroup's own frozen time (cgroup.stat.local frozen_usec) over it.
+  repeated uint64 running_usec = 1;
+  // CPU time the build's cgroup used over the point (cpu.stat
+  // usage_usec). The first point also holds what the cgroup used before
+  // tracking began, so the points sum to the cgroup's count.
+  repeated uint64 cpu_usec = 2;
+  // Mean runnable threads (running or waiting for a CPU) over the
+  // point's samples taken while the build was not frozen, in
+  // thousandths; 0 where there was none (every one frozen, or only the
+  // last sample, taken after the build exited). A point of one sample
+  // is one instant, not the point's mean demand.
+  repeated uint32 runnable_milli = 3;
+  // Largest memory.current of the build's cgroup as sampled over the
+  // point, 0 where none was read: a lower bound on its peak there.
+  repeated uint64 memory_bytes = 4;
 }
 
 // Local service between `tribuchet attach` and the hub, served on a unix

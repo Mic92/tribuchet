@@ -7,6 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::errors::{Result, err_msg};
+use crate::fsutil::stat_field;
 use crate::worker::frozen::frozen_usec;
 
 /// The cgroup v2 dir a `/proc/<pid>/cgroup` text names.
@@ -88,6 +89,15 @@ pub(super) fn freeze_requested(dir: &Path) -> Option<bool> {
         "0" => Some(false),
         _ => None,
     }
+}
+
+/// `usage_usec` of a cgroup's cpu.stat: the CPU time it has used; None
+/// when it cannot be read (gone).
+pub(super) fn cpu_usec(dir: &Path) -> Option<u64> {
+    stat_field(
+        &fs::read_to_string(dir.join("cpu.stat")).ok()?,
+        "usage_usec",
+    )
 }
 
 /// Whether cgroup.events says the cgroup has reached frozen.

@@ -256,7 +256,7 @@ pub(in crate::worker) fn supervise_agent(
 ) -> FinishedBuild {
     let log_path = dir.join("build.log");
     let mut tracking = frozen::track(st);
-    let _arbitrated = ctx.arbiter.track(st, build.freeze.take());
+    let arbitrated = ctx.arbiter.track(st, build.freeze.take());
     let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
@@ -284,7 +284,7 @@ pub(in crate::worker) fn supervise_agent(
         }
         thread::sleep(Duration::from_millis(200));
     }
-    let (code, usage) = match waiter.join() {
+    let (code, mut usage): (_, Usage) = match waiter.join() {
         Ok(Ok(n)) => (n.exit_code, n.into()),
         Ok(Err(e)) => {
             aborted.get_or_insert(format!("agent connection lost: {}", chain(&e)));
@@ -295,6 +295,7 @@ pub(in crate::worker) fn supervise_agent(
             (1, Usage::default())
         }
     };
+    usage.profile = arbitrated.profile().map(Into::into);
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
     let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
         (1, reason, vec![], vec![])

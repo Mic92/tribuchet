@@ -22,6 +22,7 @@ fn ran(milli: u64) -> BuildUsage {
         cpu_usec: milli * 1000,
         peak_memory_bytes: 7 << 20,
         oom_killed: milli == 64_000,
+        profile: None,
     }
 }
 
@@ -175,6 +176,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         cpu_usec: u64::MAX,
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
+        profile: None,
     };
     record.result(&used, &named("hello-2.12"), 1, &usage);
     closed(&record);
@@ -364,4 +366,45 @@ async fn the_stop_waits_for_the_last_commit_and_for_no_more_than_its_bound() {
     record.stop().await;
     record.stop().await;
     assert_eq!(start.elapsed(), Duration::ZERO);
+}
+
+/// A result whose usage has a profile gets a `profile` row, keyed by its
+/// result row's `id`, each list a JSON array; one without gets none. A
+/// record written before the table is folded as before and gains it as
+/// this hub opens it.
+#[test]
+fn a_profile_is_a_row_by_its_results_id_and_an_older_record_gains_its_table() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(&path, &format!("{TABLE}; PRAGMA user_version = {VERSION};"));
+    run(
+        &path,
+        "INSERT INTO result VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 2000000, 0, 0)",
+    );
+    let (record, used) = opened(&path);
+    assert_eq!(used.expect(&named("hello-2.12")), 2000, "the old row folds");
+    let mut usage = ran(3000);
+    usage.profile = Some(BuildProfile {
+        running_usec: vec![200_000, 61_000],
+        cpu_usec: vec![400_000, 1_921_500],
+        runnable_milli: vec![1000, 31_500],
+        memory_bytes: vec![1 << 30, 7],
+    });
+    record.result(&used, &named("hello-2.12"), 0, &ran(1000));
+    record.result(&used, &named("hello-2.12"), 0, &usage);
+    closed(&record);
+    assert_eq!(record.dropped.load(Ordering::Relaxed), 0, "rows dropped");
+    let conn = Connection::open(&path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM profile", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "profile rows");
+    let sql = "SELECT r.id, r.cpu_usec, p.running_usec || ' ' || p.cpu_usec || ' ' || \
+               p.runnable_milli || ' ' || p.memory_bytes \
+               FROM profile p JOIN result r ON r.id = p.result";
+    let got: (i64, i64, String) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    let lists = "[200000,61000] [400000,1921500] [1000,31500] [1073741824,7]";
+    assert_eq!(got, (9, 3_000_000, lists.to_owned()));
 }

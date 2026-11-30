@@ -249,6 +249,7 @@ impl ResumeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{BuildProfile, BuildUsage};
 
     #[test]
     fn a_finished_state_written_before_usage_existed_still_loads() {
@@ -269,12 +270,21 @@ mod tests {
             cpu_usec: 2_000_000,
             peak_memory_bytes: 1 << 30,
             oom_killed: true,
+            profile: Some(
+                BuildProfile {
+                    running_usec: vec![200_000],
+                    cpu_usec: vec![450_000],
+                    runnable_milli: vec![2500],
+                    memory_bytes: vec![1 << 30],
+                }
+                .into(),
+            ),
         };
         let st = BuildState::Finished {
             dedupe_key: "k".into(),
             build_id: "b".into(),
             exit_code: 1,
-            usage: u,
+            usage: u.clone(),
             error: String::new(),
             outputs: vec![],
             extras: vec![],
@@ -284,6 +294,20 @@ mod tests {
             panic!("finished state did not round trip");
         };
         assert_eq!(usage, u);
+        // A usage persisted before profiles has none.
+        let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
+        let old: Usage = serde_json::from_str(old).unwrap();
+        assert_eq!((old.cpu_usec, old.profile), (2, None));
+        // And the usage report carries the profile to the hub.
+        let sent = BuildUsage::from(u).profile.unwrap();
+        assert_eq!(
+            (sent.running_usec, sent.cpu_usec),
+            (vec![200_000], vec![450_000])
+        );
+        assert_eq!(
+            (sent.runnable_milli, sent.memory_bytes),
+            (vec![2500], vec![1 << 30])
+        );
     }
 
     /// persist() serializes through a borrowing mirror of BuildState.

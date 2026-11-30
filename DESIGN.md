@@ -167,7 +167,10 @@ SQLite file (`[placement] record`, by default
 result that carries usage: the time, the system, the derivation's
 name, the exit code and the usage. It is appended to and never
 changed, and what the hub learned of builds' cores is its fold, taken
-at start. It is not a source of truth for scheduling: a hub whose
+at start. Where the worker's CPU arbiter sampled a build, the
+result's profile (`BuildProfile`) is a row of the table `profile`,
+by the result row's `id`: the hub stores it and reads it for
+nothing. It is not a source of truth for scheduling: a hub whose
 record is unreadable, of another schema or written by another
 process starts from nothing learned, as a hub without one, and does
 not write that file. One thread commits the rows (WAL, every commit
