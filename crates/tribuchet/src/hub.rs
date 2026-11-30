@@ -307,6 +307,10 @@ async fn worker_loop(
                 capacity.fetch_sub(1, Ordering::SeqCst);
                 break job;
             }
+            // Took nothing: whether a client's build waits here decides
+            // if this session's builds with no client are given up.
+            sess.wanted
+                .store(state.waits(&caps, worker_id).await, Ordering::Relaxed);
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
             tokio::select! {
