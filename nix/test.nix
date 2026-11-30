@@ -14,6 +14,9 @@ let
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
+  syscallProbe = pkgs.runCommandCC "tt-syscall-probe" { } ''
+    $CC -Wall -Werror -o $out ${./tests/syscalls.c}
+  '';
   # the container closure and the stdenvNoCC that builds it stay out
   # of the other phases' VM stores
   nspawnPaths = lib.optionals (phase == "nspawn") [
@@ -195,6 +198,12 @@ in
           import ${./tests/recursive.nix} {
             bash = "${pkgs.bash}";
             nix = "${pkgs.nixVersions.latest}";
+          }
+        '';
+        environment.etc."tt/syscalls.nix".text = ''
+          import ${./tests/syscalls.nix} {
+            bash = "${pkgs.bash}";
+            probe = "${syscallProbe}";
           }
         '';
 
