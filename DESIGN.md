@@ -106,7 +106,8 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   network namespace with user-mode NAT (the embedded
   [presto-pasta](https://github.com/Mic92/presto-pasta) datapath, run
   by a helper process that drops to an unprivileged uid) instead of
-  the host namespace: host abstract sockets and loopback services are
+  the host namespace: host abstract sockets, loopback services and
+  whatever else the kernel routes to the worker itself are
   unreachable. The worker's `[fod-network]` setting adds an ordered
   allow/deny rule list (destination CIDR or the `private` keyword,
   protocol, ports/port ranges; first match wins) evaluated for every

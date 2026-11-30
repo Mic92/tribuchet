@@ -1,6 +1,7 @@
 //! Flow policy for the fixed-output build network (`[fod-network]` in
 //! worker.toml): an ordered rule list matched against the destination
 //! of each new outbound flow, first match wins, plus a default action.
+//! The worker itself is refused before any rule.
 //!
 //! Only destinations are matched (the sandbox is the only source), and
 //! rules are IP-based on purpose: hostname rules would be enforced on
@@ -10,9 +11,15 @@
 //! affected by these rules.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::io;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+#[cfg(target_os = "linux")]
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socket_with,
+};
 use serde::{Deserialize, Serialize};
 
 /// `[fod-network]` section of worker.toml.
@@ -51,7 +58,7 @@ pub struct Rule {
     pub proto: Proto,
     /// Destination match: "any", "private", a single IP, or CIDR
     /// ("192.0.2.0/24", "2001:db8::/32").
-    /// Host loopback is unreachable regardless (presto-pasta default).
+    /// The worker itself is unreachable regardless.
     #[serde(default)]
     pub dst: Dst,
     /// Destination ports: single ("443") or range ("8000-8999");
@@ -62,8 +69,21 @@ pub struct Rule {
 
 impl NetPolicy {
     /// Decide a new flow to `ip:port` with IP protocol number `proto`.
+    #[cfg(target_os = "linux")]
+    pub fn permits(&self, proto: u8, ip: IpAddr, port: u16) -> io::Result<bool> {
+        let ip = ip.to_canonical();
+        // connect() takes the unspecified address for loopback, and older
+        // kernels call the route of an IPv6 multicast address unicast.
+        if ip.is_unspecified() || ip.is_multicast() || route_type(ip)? != libc::RTN_UNICAST {
+            return Ok(false);
+        }
+        Ok(self.allows(proto, ip, port))
+    }
+
+    /// What the rules and the default say, for a destination that is
+    /// not the worker.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn allows(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
+    fn allows(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
         let action = self
             .rules
             .iter()
@@ -71,6 +91,38 @@ impl NetPolicy {
             .map_or(self.default, |r| r.action);
         action == Action::Allow
     }
+}
+
+/// The type of the kernel's route to `ip` (`rtm_type`): local also where
+/// no interface has the address. Asks for the address alone, for IPv4 the
+/// kernel then asks as UDP, so a routing rule by port is not seen.
+#[cfg(target_os = "linux")]
+fn route_type(ip: IpAddr) -> io::Result<u8> {
+    // AF_INET and AF_INET6
+    let (family, size, dst) = match ip {
+        IpAddr::V4(ip) => (2, 4, ip.octets().to_vec()),
+        IpAddr::V6(ip) => (10, 16, ip.octets().to_vec()),
+    };
+    // struct nlmsghdr with NLM_F_REQUEST, struct rtmsg, RTA_DST
+    let mut request = u32::from(32u8 + size).to_ne_bytes().to_vec();
+    request.extend(libc::RTM_GETROUTE.to_ne_bytes());
+    request.extend(1u16.to_ne_bytes());
+    request.extend([0; 8]);
+    request.extend([family, 8 * size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    request.extend(u16::from(4 + size).to_ne_bytes());
+    request.extend(libc::RTA_DST.to_ne_bytes());
+    request.extend(dst);
+
+    let (family, flags) = (AddressFamily::NETLINK, SocketFlags::CLOEXEC);
+    let socket = socket_with(family, SocketType::RAW, flags, None)?;
+    send(&socket, &request, SendFlags::empty())?;
+    let mut reply = [0; 1024];
+    recv(&socket, &mut reply[..], RecvFlags::empty())?;
+    if reply[4..6] == libc::RTM_NEWROUTE.to_ne_bytes() {
+        return Ok(reply[16 + 7]);
+    }
+    let errno = i32::from_ne_bytes([reply[16], reply[17], reply[18], reply[19]]);
+    Err(io::Error::from_raw_os_error(-errno))
 }
 
 impl Rule {
@@ -267,6 +319,23 @@ mod tests {
 
     fn policy(toml: &str) -> NetPolicy {
         toml::from_str(toml).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_rule_opens_the_worker() {
+        let any = policy("rules = [{ action = 'allow', dst = 'any' }]");
+        for ip in [
+            "127.0.0.1",
+            "::ffff:127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "ff0e::1",
+        ] {
+            let permitted = any.permits(6, ip.parse().unwrap(), 443);
+            assert!(!matches!(permitted, Ok(true)), "{ip}: {permitted:?}");
+        }
     }
 
     #[test]

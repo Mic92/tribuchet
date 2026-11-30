@@ -234,8 +234,9 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services and
-abstract sockets are never reachable from there. On top of that the
+[presto-pasta] user-mode NAT. The worker's loopback services, its
+abstract sockets and its own addresses are never reachable from
+there, whatever the rules say. On top of that the
 optional `fod-network` setting filters which destinations such builds
 may connect to. It lives in the worker's freeform settings, so with
 the NixOS module it is plain Nix:
@@ -284,8 +285,9 @@ Each rule matches on the destination of a new outbound connection:
   (`"8000-8999"`). Empty or omitted means any port.
 
 Rules are evaluated in order for every new flow before a host socket
-is created. Denied connections never leave the sandbox: a TCP SYN gets
-no answer. Rules are IP-based on purpose. Hostname rules would only
+is created. Denied connections never leave the sandbox: the build gets
+an error such as "No route to host", and the agent logs the
+destination. Rules are IP-based on purpose. Hostname rules would only
 apply to whatever a name resolves to at connect time, and a build
 resolving names itself bypasses them trivially. presto-pasta forwards
 DNS lookups to the host resolver independently of these rules, so a

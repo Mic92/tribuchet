@@ -11,6 +11,7 @@
 //! Sandboxed builds join that namespace via the worker's setup
 //! stage, spawned here.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -20,7 +21,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::process::{Child, Command};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{env, slice, thread};
 
 use rustix::io::{FdFlags, fcntl_setfd};
@@ -211,9 +212,22 @@ fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
         return;
     };
     let Some(tap) = fds.next() else { return };
+    let logged = Mutex::new(HashSet::new());
     let net = presto_pasta::Config {
         allow_flow: Some(Arc::new(move |d: &presto_pasta::FlowDst| {
-            policy.allows(d.proto, d.ip, d.port)
+            let why = match policy.permits(d.proto, d.ip, d.port) {
+                Ok(true) => return true,
+                Ok(false) => "denied by the fod-network policy".to_owned(),
+                // An address family the worker has no route for.
+                Err(e) if e.kind() == io::ErrorKind::NetworkUnreachable => return false,
+                Err(e) => format!("no route lookup: {e}"),
+            };
+            // Once per destination, and bounded: the build picks them.
+            let mut logged = logged.lock().unwrap();
+            if logged.len() < 100 && logged.insert(d.ip) {
+                tracing::warn!("fixed-output build to {} port {}: {why}", d.ip, d.port);
+            }
+            false
         })),
         ..presto_pasta::Config::default()
     };

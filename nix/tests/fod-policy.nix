@@ -1,10 +1,12 @@
 # Asserts the worker's `[fod-network]` deny rule blocks the hub's
-# second port (denied SYNs are dropped, so the connect attempt times
-# out) while the allowed port still serves the fixed output.
+# second port while the allowed port still serves the fixed output, and
+# that no address of the worker is reachable.
 {
   bash,
   coreutils,
   hubIp,
+  workerIp,
+  workerIp6,
 }:
 derivation {
   name = "tt-fod-policy";
@@ -18,6 +20,12 @@ derivation {
         echo "denied port 8766 was reachable from the FOD netns" >&2
         exit 1
       fi
+      for ip in ${workerIp} ${workerIp6}; do
+        if timeout 5 bash -c "exec 3<>/dev/tcp/$ip/9998" 2>/dev/null; then
+          echo "the worker's address $ip was reachable from the FOD netns" >&2
+          exit 1
+        fi
+      done
       exec 3<>/dev/tcp/${hubIp}/8765
       while IFS= read -r l <&3; do printf '%s\n' "$l"; done > $out
     ''

@@ -139,6 +139,8 @@ in
             bash = "${pkgs.bash}";
             coreutils = "${pkgs.coreutils}";
             hubIp = "${nodes.hub.networking.primaryIPAddress}";
+            workerIp = "${nodes.worker.networking.primaryIPAddress}";
+            workerIp6 = "${nodes.worker.networking.primaryIPv6Address}";
           }
         '';
         environment.etc."tt/fod-dns.nix".text = ''
