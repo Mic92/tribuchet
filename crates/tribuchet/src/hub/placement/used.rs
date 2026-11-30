@@ -21,7 +21,7 @@ pub(in crate::hub) struct Used {
 
 /// The derivation's name, read from an output path: Nix names it
 /// `name` for the output `out` and `name-output` for any other.
-fn name_of(req: &BuildRequest) -> Option<&str> {
+pub(in crate::hub) fn name_of(req: &BuildRequest) -> Option<&str> {
     let out = req.outputs.get_key_value("out");
     let (output, path) = out.or_else(|| req.outputs.iter().next())?;
     let (_hash, name) = path.rsplit('/').next()?.split_once('-')?;
@@ -51,6 +51,11 @@ fn key(req: &BuildRequest) -> Option<String> {
 }
 
 impl Used {
+    /// Start from what `folded` holds: the build record's fold.
+    pub(in crate::hub) fn set(&self, folded: Self) {
+        *self.cores.lock().unwrap() = folded.cores.into_inner().unwrap();
+    }
+
     /// A run that succeeded: its CPU time over its wall time, in
     /// milli-cores. One without wall time measured nothing.
     pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {

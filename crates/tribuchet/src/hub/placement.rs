@@ -4,7 +4,7 @@
 //! builds of their names used, weigh least on its cores.
 
 mod used;
-pub(super) use used::Used;
+pub(super) use used::{Used, name_of};
 
 use std::cmp;
 use std::collections::{BTreeMap, HashSet};

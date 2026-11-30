@@ -30,6 +30,7 @@ use crate::proto::{
 mod chunkcache;
 mod metrics;
 mod placement;
+mod record;
 mod relay;
 mod serve;
 mod state;

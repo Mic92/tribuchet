@@ -1,5 +1,7 @@
 use super::*;
 
+mod record;
+
 use crate::hub::placement::Used;
 use crate::proto::{BuildUsage, ChunkFrame, Manifest};
 
@@ -206,7 +208,12 @@ async fn next<T>(
 /// large and with a free slot, routes two builds of names never seen.
 /// What s takes of a third build, which both could take.
 async fn s_takes_after_a_run_ended_with(exit_code: i32) -> Option<Job> {
-    let state = hub();
+    s_takes_in(&hub(), exit_code).await
+}
+
+/// The same in the hub `state`.
+async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
+    let state = state.clone();
     let register = Register {
         caps: vec![SystemCaps {
             system: "x86_64-linux".into(),

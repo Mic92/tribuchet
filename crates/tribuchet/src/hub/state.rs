@@ -16,6 +16,7 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used};
+use super::record::Record;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -86,8 +87,9 @@ pub(super) struct HubState {
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
     /// What each connected session may still take, for the others' scans.
     pub(super) rooms: Rooms,
-    /// The cores finished builds used, by name.
+    /// The cores finished builds used, by name, and their record.
     pub(super) used: Used,
+    pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -186,6 +188,7 @@ impl HubState {
             worker_caps: StdMutex::default(),
             rooms: Rooms::default(),
             used: Used::default(),
+            record: Record::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),

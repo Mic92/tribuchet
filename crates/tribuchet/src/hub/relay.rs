@@ -130,11 +130,11 @@ pub(super) async fn run_job(
                         "build usage"
                     );
                 }
+                if let Some(u) = &res.usage {
+                    state.record.result(&state.used, req, res.exit_code, u);
+                }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
-                }
-                if let Some(u) = &res.usage {
-                    state.used.learn(req, u);
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
