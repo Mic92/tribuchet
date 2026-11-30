@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod adopted_slot_tests;
 mod delivery;
+#[cfg(test)]
+mod orphan_slot_tests;
 
 use std::fs;
 use std::io;

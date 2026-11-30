@@ -194,7 +194,8 @@ dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
 results. A worker runs min(`max-jobs`, reachable agents) builds. The
 builds it adopts all count, also those past that bound: it starts no
-new build until fewer run.
+new build until fewer run. The cleanup of an orphaned agent build
+counts in the same way while it runs.
 The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full

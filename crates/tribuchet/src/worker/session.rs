@@ -483,7 +483,7 @@ mod tests {
     /// The slot an agent back from down frees goes to the orphan cleanup
     /// that reserves the agent, not to a build asking meanwhile. Were
     /// the agent reserved first and a slot asked for after, a build
-    /// asking between would take it, and the cleanup run without one.
+    /// asking between would take it, with its agent in the cleanup.
     #[test]
     fn a_reserved_agents_slot_goes_to_the_reservation() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -494,7 +494,7 @@ mod tests {
         for _ in 0..rounds {
             ctx.agents.mark_down(&socket);
             let (asking, done) = (AtomicBool::new(false), AtomicBool::new(false));
-            let (reserved, taken) = thread::scope(|s| {
+            let (_reserved, taken) = thread::scope(|s| {
                 let taker = s.spawn(|| {
                     loop {
                         asking.store(true, SeqCst);
@@ -511,7 +511,8 @@ mod tests {
                 done.store(true, SeqCst);
                 (reserved, taker.join().unwrap())
             });
-            lost += usize::from(reserved.is_none() || taken.is_some());
+            assert_eq!(ctx.agents.usable(), 1, "the reserved agent is down");
+            lost += usize::from(taken.is_some());
         }
         assert_eq!(
             lost, 0,

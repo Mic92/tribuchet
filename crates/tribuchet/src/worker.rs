@@ -70,7 +70,8 @@ struct WorkerCtx {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sandbox: bool,
     /// Slots taken (Slot): at most `jobs()` as read when each was, and
-    /// one for each build adopted past that (`adopted_slot`).
+    /// one for each build adopted past that (`adopted_slot`) or orphan
+    /// cleanup started past it (`reserve`).
     held: Mutex<usize>,
     /// The max-jobs setting.
     max_jobs: usize,
@@ -275,14 +276,22 @@ impl WorkerCtx {
     /// A free slot, checked and taken under `held`'s lock: two callers
     /// never take the same one.
     fn try_slot(self: &Arc<Self>) -> Option<Slot> {
-        self.slot_after(|| {})
+        let mut held = self.held.lock().unwrap();
+        if *held >= self.jobs() {
+            return None;
+        }
+        *held += 1;
+        Some(Slot { ctx: self.clone() })
     }
 
     /// Take agent `socket`, which runs a build already, out of the pool
-    /// with a slot, in one step: no caller takes the slot an agent back
-    /// from down frees before this one does.
-    fn reserve(self: &Arc<Self>, socket: &Path) -> Option<Slot> {
-        self.slot_after(|| self.agents.reserve(socket))
+    /// with a slot, free or not, in one step: no caller takes the slot
+    /// an agent back from down frees before this one does.
+    fn reserve(self: &Arc<Self>, socket: &Path) -> Slot {
+        let mut held = self.held.lock().unwrap();
+        self.agents.reserve(socket);
+        *held += 1;
+        Slot { ctx: self.clone() }
     }
 
     /// A slot for a build found running at startup, free or not: the
@@ -291,17 +300,6 @@ impl WorkerCtx {
     fn adopted_slot(self: &Arc<Self>) -> Slot {
         *self.held.lock().unwrap() += 1;
         Slot { ctx: self.clone() }
-    }
-
-    /// `first`, then a free slot, under `held`'s lock.
-    fn slot_after(self: &Arc<Self>, first: impl FnOnce()) -> Option<Slot> {
-        let mut held = self.held.lock().unwrap();
-        first();
-        if *held >= self.jobs() {
-            return None;
-        }
-        *held += 1;
-        Some(Slot { ctx: self.clone() })
     }
 }
 
