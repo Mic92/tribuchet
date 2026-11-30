@@ -306,17 +306,13 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
-        // Tell the attach client where its build runs.
-        job.replay
-            .publish(attach_event::Event::Dispatched(
-                register.worker_name.clone(),
-            ))
-            .await;
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
-        tokio::spawn(supervise_job(
+        let replay = job.replay.clone();
+        let dispatched = attach_event::Event::Dispatched(register.worker_name.clone());
+        let supervised = supervise_job(
             state.clone(),
             worker_id,
             job,
@@ -324,7 +320,13 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
-        ));
+        );
+        tokio::spawn(async move {
+            // Tell the attach client where its build runs. A stalled one
+            // must not hold up the worker's next build.
+            replay.publish(dispatched).await;
+            supervised.await;
+        });
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
