@@ -214,8 +214,10 @@ fn hostname() -> String {
 }
 
 /// Remove a build dir. Only worker-owned staging and packing files
-/// live here; the build's own files sit in agent scratch.
+/// live here; the build's own files sit in agent scratch. state.json
+/// goes first: a restarted worker must not adopt half a result.
 pub(super) fn remove_build_dir(dir: &Path) {
+    let _ = fs::remove_file(dir.join("state.json"));
     if let Err(e) = fs::remove_dir_all(dir) {
         tracing::warn!("cleaning up {}: {e}", dir.display());
     }
