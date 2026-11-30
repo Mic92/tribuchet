@@ -277,6 +277,11 @@ in
                 proto = "tcp";
                 ports = [ "8766" ];
               }
+              # the hub's address is private
+              {
+                action = "allow";
+                dst = "private";
+              }
             ];
             emulate.aarch64-linux = "${pkgs.pkgsStatic.qemu-user}/bin/qemu-aarch64";
           };

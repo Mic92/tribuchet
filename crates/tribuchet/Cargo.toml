@@ -27,7 +27,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 time.workspace = true
 zstd.workspace = true
-nix.workspace = true
+nix = { workspace = true, features = ["net"] }
 libc.workspace = true
 sandbox-proto = { path = "../sandbox-proto" }
 futures-util.workspace = true

@@ -1,7 +1,7 @@
 //! Flow policy for the fixed-output build network (`[fod-network]` in
 //! worker.toml): an ordered rule list matched against the destination
-//! of each new outbound flow, first match wins, plus a default action.
-//! The worker itself is refused before any rule.
+//! of each new outbound flow, first match wins, plus a default action
+//! for public destinations. The worker itself is refused before any rule.
 //!
 //! Only destinations are matched (the sandbox is the only source), and
 //! rules are IP-based on purpose: hostname rules would be enforced on
@@ -16,6 +16,8 @@ use std::io;
 use std::net::IpAddr;
 use std::str::FromStr;
 
+use nix::ifaddrs::getifaddrs;
+use nix::sys::socket::SockaddrStorage;
 #[cfg(target_os = "linux")]
 use rustix::net::{
     AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, recv, send, socket_with,
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetPolicy {
-    /// Action when no rule matches.
+    /// Action when no rule matches a public destination.
     #[serde(default)]
     pub default: Action,
     #[serde(default)]
@@ -77,19 +79,49 @@ impl NetPolicy {
         if ip.is_unspecified() || ip.is_multicast() || route_type(ip)? != libc::RTN_UNICAST {
             return Ok(false);
         }
-        Ok(self.allows(proto, ip, port))
+        Ok(self.allows(&Link::all()?, proto, ip, port))
     }
 
     /// What the rules and the default say, for a destination that is
     /// not the worker.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn allows(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
-        let action = self
-            .rules
-            .iter()
-            .find(|r| r.matches(proto, ip, port))
-            .map_or(self.default, |r| r.action);
-        action == Action::Allow
+    fn allows(&self, links: &[Link], proto: u8, ip: IpAddr, port: u16) -> bool {
+        let ip = ip.to_canonical();
+        let on_link = |l: &Link| cidr_contains(l.net, l.prefix, ip);
+        let public = is_public(ip) && !links.iter().any(on_link);
+        let mut rules = self.rules.iter();
+        match rules.find(|r| r.matches(proto, ip, public, port)) {
+            Some(rule) => rule.action == Action::Allow,
+            None => public && self.default == Action::Allow,
+        }
+    }
+}
+
+/// The network behind one address of the worker's interfaces.
+struct Link {
+    net: IpAddr,
+    prefix: u32,
+}
+
+impl Link {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn all() -> nix::Result<Vec<Self>> {
+        let ip = |s: Option<SockaddrStorage>| {
+            let s = s?;
+            let v4 = s.as_sockaddr_in().map(|a| IpAddr::V4(a.ip()));
+            v4.or_else(|| s.as_sockaddr_in6().map(|a| IpAddr::V6(a.ip())))
+        };
+        let links = getifaddrs()?.filter_map(|i| {
+            Some(Self {
+                // The peer's address on a point-to-point link.
+                net: ip(i.destination).or(ip(i.address))?,
+                prefix: match ip(i.netmask)? {
+                    IpAddr::V4(mask) => mask.to_bits().count_ones(),
+                    IpAddr::V6(mask) => mask.to_bits().count_ones(),
+                },
+            })
+        });
+        Ok(links.collect())
     }
 }
 
@@ -126,14 +158,14 @@ fn route_type(ip: IpAddr) -> io::Result<u8> {
 }
 
 impl Rule {
-    fn matches(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
+    fn matches(&self, proto: u8, ip: IpAddr, public: bool, port: u16) -> bool {
         let proto_ok = match self.proto {
             Proto::Any => true,
             Proto::Tcp => proto == 6,
             Proto::Udp => proto == 17,
         };
         proto_ok
-            && self.dst.matches(ip)
+            && self.dst.matches(ip, public)
             && (self.ports.is_empty() || self.ports.iter().any(|r| r.contains(port)))
     }
 }
@@ -144,7 +176,7 @@ pub enum Dst {
     #[default]
     Any,
     /// Non-public destinations: loopback, RFC 1918, link-local, ULA,
-    /// CGNAT, multicast, ...
+    /// CGNAT, multicast, ..., and the networks of the worker's interfaces.
     Private,
     Cidr {
         ip: IpAddr,
@@ -153,13 +185,11 @@ pub enum Dst {
 }
 
 impl Dst {
-    fn matches(self, ip: IpAddr) -> bool {
-        // ::ffff:a.b.c.d is a.b.c.d for `private` and IPv4 CIDRs.
-        let ip = ip.to_canonical();
+    fn matches(self, ip: IpAddr, public: bool) -> bool {
         match self {
             Self::Any => true,
-            Self::Private => !is_public(ip),
-            Self::Cidr { ip: net, prefix } => cidr_contains(net, prefix, ip),
+            Self::Private => !public,
+            Self::Cidr { ip: net, prefix } => cidr_contains(net, prefix.into(), ip),
         }
     }
 }
@@ -190,9 +220,9 @@ fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
-    fn masked(ip: u128, bits: u32, prefix: u8) -> u128 {
-        let shift = bits - u32::from(prefix);
+fn cidr_contains(net: IpAddr, prefix: u32, ip: IpAddr) -> bool {
+    fn masked(ip: u128, bits: u32, prefix: u32) -> u128 {
+        let shift = bits - prefix;
         // prefix == 0 would shift by the full width; that means "match all".
         if shift >= bits { 0 } else { ip >> shift }
     }
@@ -339,10 +369,29 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_allows_everything() {
-        let p = NetPolicy::default();
-        assert!(p.allows(6, "93.184.216.34".parse().unwrap(), 443));
-        assert!(p.allows(17, "::1".parse().unwrap(), 53));
+    fn default_covers_public_destinations_only() {
+        let links = [("203.0.113.5", 24), ("2001:db8:1::5", 64)].map(|(net, prefix)| Link {
+            net: net.parse().unwrap(),
+            prefix,
+        });
+        let none = NetPolicy::default();
+        let any = policy("rules = [{ action = 'allow', dst = 'any' }]");
+        let private = policy("default = 'deny'\nrules = [{ action = 'allow', dst = 'private' }]");
+        for (ip, public) in [
+            ("93.184.216.34", true),
+            ("2606:4700::1111", true),
+            ("10.1.2.3", false),
+            ("::ffff:10.1.2.3", false),
+            ("169.254.169.254", false),
+            ("fd00::1", false),
+            ("203.0.113.6", false),
+            ("2001:db8:1::6", false),
+        ] {
+            let allows = |p: &NetPolicy| p.allows(&links, 6, ip.parse().unwrap(), 443);
+            assert_eq!(allows(&none), public, "{ip} without a rule");
+            assert_eq!(allows(&private), !public, "{ip} with private allowed");
+            assert!(allows(&any), "{ip} with a rule");
+        }
     }
 
     #[test]
@@ -364,12 +413,12 @@ mod tests {
         );
         let ip: IpAddr = "192.0.2.7".parse().unwrap();
         // first rule matches before the specific deny
-        assert!(p.allows(6, ip, 443));
-        assert!(p.allows(6, ip, 8500));
+        assert!(p.allows(&[], 6, ip, 443));
+        assert!(p.allows(&[], 6, ip, 8500));
         // wrong port, wrong proto, or outside the CIDR fall through
-        assert!(!p.allows(6, ip, 80));
-        assert!(!p.allows(17, ip, 443));
-        assert!(!p.allows(6, "192.0.3.1".parse().unwrap(), 443));
+        assert!(!p.allows(&[], 6, ip, 80));
+        assert!(!p.allows(&[], 17, ip, 443));
+        assert!(!p.allows(&[], 6, "192.0.3.1".parse().unwrap(), 443));
     }
 
     #[test]
@@ -387,16 +436,16 @@ mod tests {
             ports = ["25"]
             "#,
         );
-        assert!(!p.allows(6, "10.1.2.3".parse().unwrap(), 80));
-        assert!(!p.allows(6, "127.0.0.1".parse().unwrap(), 80));
-        assert!(!p.allows(6, "fd00::1".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "10.1.2.3".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "127.0.0.1".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "fd00::1".parse().unwrap(), 80));
         // IPv4-mapped IPv6 addresses classify by their embedded IPv4.
-        assert!(!p.allows(6, "::ffff:10.1.2.3".parse().unwrap(), 80));
-        assert!(!p.allows(6, "::ffff:127.0.0.1".parse().unwrap(), 80));
-        assert!(p.allows(6, "::ffff:93.184.216.34".parse().unwrap(), 80));
-        assert!(!p.allows(6, "2001:db8::5".parse().unwrap(), 25));
-        assert!(p.allows(6, "2001:db8::5".parse().unwrap(), 443));
-        assert!(p.allows(6, "93.184.216.34".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "::ffff:10.1.2.3".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "::ffff:127.0.0.1".parse().unwrap(), 80));
+        assert!(p.allows(&[], 6, "::ffff:93.184.216.34".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "2001:db8::5".parse().unwrap(), 25));
+        assert!(p.allows(&[], 6, "2001:db8::5".parse().unwrap(), 443));
+        assert!(p.allows(&[], 6, "93.184.216.34".parse().unwrap(), 80));
     }
 
     #[test]

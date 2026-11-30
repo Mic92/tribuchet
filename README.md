@@ -35,8 +35,8 @@ and owns transfer, scheduling and execution itself.
   `uid-range` builds and cross-system user-mode emulation.
 - Fixed-output derivations get network through [presto-pasta], an
   embedded user-mode NAT, in an otherwise isolated network namespace.
-  An optional allow/deny flow policy (`fod-network`) filters
-  destinations.
+  The worker's own networks are off limits unless the flow policy
+  (`fod-network`) allows them.
 - Live build logs across reloads and restarts, with `max-log-size`,
   `max-silent-time` and timeout enforcement.
 - NixOS and nix-darwin modules for both services, and an OCI worker
@@ -236,23 +236,20 @@ On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
 [presto-pasta] user-mode NAT. The worker's loopback services, its
 abstract sockets and its own addresses are never reachable from
-there, whatever the rules say. On top of that the
-optional `fod-network` setting filters which destinations such builds
-may connect to. It lives in the worker's freeform settings, so with
-the NixOS module it is plain Nix:
+there, whatever the rules say. Other destinations that are not public
+(a mirror on the LAN, a cache on a VPN) need a rule in the optional
+`fod-network` setting, which can also deny public ones. It lives in the
+worker's freeform settings, so with the NixOS module it is plain Nix:
 
 ```nix
 services.tribuchet-worker.settings.fod-network = {
-  # action when no rule matches (default: "allow")
+  # action when no rule matches a public destination (default: "allow")
   default = "allow";
 
   # ordered rules, first match wins
   rules = [
     {
-      action = "deny";
-      dst = "private"; # loopback, RFC 1918, link-local, ULA, CGNAT, ...
-    }
-    {
+      # a mirror on the LAN
       action = "allow";
       dst = "10.20.0.15"; # single IP or CIDR, IPv4 or IPv6
       ports = [ "443" ];
@@ -277,12 +274,17 @@ Without the module the same structure goes into worker.toml as a
 
 Each rule matches on the destination of a new outbound connection:
 
-- `dst`: `"any"`, `"private"` (everything non-public: loopback,
-  RFC 1918, link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
-  like `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
+  link-local, ULA, CGNAT, and any host in the subnet of one of the
+  worker's interfaces), a single IP, or a CIDR like `"192.0.2.0/24"`
+  or `"2001:db8::/32"`.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
 - `ports`: destination ports, single (`"443"`) or inclusive ranges
   (`"8000-8999"`). Empty or omitted means any port.
+
+A public address behind a VPN, or on a LAN where the worker has only a
+/128 from DHCPv6, counts as public: deny it by CIDR where builds must
+not reach it.
 
 Rules are evaluated in order for every new flow before a host socket
 is created. Denied connections never leave the sandbox: the build gets
