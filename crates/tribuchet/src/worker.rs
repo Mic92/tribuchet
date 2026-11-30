@@ -52,7 +52,7 @@ use crate::config::WorkerConfig;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
+use crate::proto::{BuildAssignment, LogChunk, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
 /// Connection to the local nix-daemon; one per active build so its
@@ -183,6 +183,24 @@ impl WorkerCtx {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Put the note that the build keyed `key` waits for a build agent
+    /// into the log of the session holding it, under its build id. A
+    /// full session is not waited for: the build's start and its cancel
+    /// never wait on the note.
+    fn tell_agent_wait(&self, key: &str) {
+        const NOTE: &str =
+            "tribuchet: no build agent on the worker is free or reachable; waiting for one\n";
+        let map = self.resumable.lock().unwrap();
+        if let Some(e) = map.get(key)
+            && let Some(tx) = &e.out_tx
+        {
+            let _ = tx.try_send(msg(worker_message::Msg::Log(LogChunk {
+                build_id: e.build_id.clone(),
+                data: NOTE.as_bytes().to_vec(),
+            })));
         }
     }
 }

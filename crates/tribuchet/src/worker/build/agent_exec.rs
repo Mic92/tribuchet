@@ -30,6 +30,9 @@ use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
 use crate::worker::{WorkerCtx, agents, sandbox};
 
+#[cfg(test)]
+mod wait_note_tests;
+
 impl ActiveBuild {
     /// Lease a per-uid agent and run the build there. The agent
     /// unpacks the tmp dir into its own scratch dir, confines and owns
@@ -195,10 +198,11 @@ impl ActiveBuild {
         Ok(fin)
     }
 
-    /// No agent is free or reachable: say so.
+    /// No agent is free or reachable: say so, here and to the client.
     fn tell_waiting(&self) {
         let a = &self.assignment;
         tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
+        self.ctx.tell_agent_wait(&a.dedupe_key);
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
