@@ -29,6 +29,10 @@ use crate::proto::{
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
 
+mod report;
+#[cfg(test)]
+mod report_tests;
+
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
     /// One permit: the Need that sends the next chunk frame. A path is
@@ -84,6 +88,7 @@ pub(super) struct Staging<'a> {
     chunks: usize,
     summed: bool,
     first_need: bool,
+    report: report::Ticker,
 }
 
 impl Drop for Staging<'_> {
@@ -109,6 +114,7 @@ impl<'a> Staging<'a> {
             chunks: 0,
             summed: false,
             first_need: true,
+            report: report::Ticker::new(),
         }
     }
 

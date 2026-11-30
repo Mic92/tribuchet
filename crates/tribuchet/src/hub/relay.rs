@@ -85,6 +85,7 @@ pub(super) async fn run_job(
                 continue;
             }
             _ = abandon_check.tick(), if !cancel_sent => {
+                staging.report_if_due();
                 if job.replay.has_subscribers().await {
                     abandoned_since = None;
                 } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
