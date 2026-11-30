@@ -195,11 +195,13 @@ async fn declare_capacity(
     env: &LaunchEnv<'_>,
 ) -> Result<()> {
     let lookahead = ready.is_empty() && active.values().all(|b| b.slot.is_some());
-    let capacity = env.ctx.slots.available_permits() + usize::from(lookahead);
+    let free = env.ctx.slots.available_permits();
+    let capacity = free + usize::from(lookahead);
     env.out_tx
         .send(msg(worker_message::Msg::RequestJob(RequestJob {
             capacity: u32::try_from(capacity).unwrap_or(u32::MAX),
             assignments: Some(env.assignments),
+            free_slots: u32::try_from(free).unwrap_or(u32::MAX),
         })))
         .await?;
     Ok(())

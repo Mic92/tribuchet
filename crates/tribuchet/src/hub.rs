@@ -86,6 +86,8 @@ impl Drop for CapsGuard {
     fn drop(&mut self) {
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
+        // What was left to this session is for the others now.
+        self.state.notify.notify_waiters();
         self.state.regen_nix_config();
         // Remember the platform so a build for it briefly waits for the
         // worker to reconnect instead of declining immediately.
@@ -162,12 +164,12 @@ async fn route_loop(
             .count_msg(relay::msg_name(&m), m.encoded_len());
         if let worker_message::Msg::RequestJob(r) = &m {
             state.admission(worker, |a| a.declare(r));
-            state.notify.notify_waiters();
             continue;
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.held.lock().unwrap().insert(worker, keys);
+            state.notify.notify_waiters();
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
@@ -283,6 +285,9 @@ async fn worker_loop(
 
     'outer: loop {
         let job = loop {
+            // Created before the look at the queue, so that it sees any
+            // change since.
+            let changed = state.notify.notified();
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
@@ -293,10 +298,9 @@ async fn worker_loop(
             if let Some(job) = state.take_job(worker_id).await {
                 break job;
             }
-            // notify_waiters() wakes only current waiters; the timeout
-            // closes the race between checking the queue and awaiting.
+            // The timeout is for out_tx, whose closing wakes nobody.
             tokio::select! {
-                () = state.notify.notified() => {}
+                () = changed => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut route => break 'outer,
             }

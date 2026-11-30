@@ -10,6 +10,8 @@ pub(in crate::hub) struct Admission {
     taken: u64,
     /// Builds its worker accepts.
     limit: u64,
+    /// Builds its worker has slots for.
+    slots: u64,
 }
 
 impl Admission {
@@ -17,6 +19,7 @@ impl Admission {
         // A worker that sends no count is taken to have seen everything.
         let seen = r.assignments.unwrap_or(self.taken).min(self.taken);
         self.limit = seen + u64::from(r.capacity);
+        self.slots = seen + u64::from(r.free_slots.min(r.capacity));
     }
 
     fn take(&mut self) {
@@ -31,16 +34,26 @@ impl Admission {
     fn has_room(&self) -> bool {
         self.taken < self.limit
     }
+
+    /// Slots with no build in them or on its way to them.
+    fn idle(&self) -> u64 {
+        self.slots.saturating_sub(self.taken)
+    }
 }
 
 impl HubState {
-    /// Change a session's admission. No-op once the session has ended.
+    /// Change a session's admission, unless it has ended. What one
+    /// session takes depends on the others, so all look again.
     pub(in crate::hub) fn admission(&self, worker: u64, f: impl FnOnce(&mut Admission)) {
         if let Some(w) = self.worker_caps.lock().unwrap().get_mut(&worker) {
             f(&mut w.admission);
         }
+        self.notify.notify_waiters();
     }
 
+    /// Take the next job `worker` serves. With no idle slot it leaves a
+    /// job to a session that has one. That session keeps what it finds,
+    /// so no two leave a job to each other.
     pub(in crate::hub) async fn take_job(&self, worker: u64) -> Option<Job> {
         loop {
             let job = {
@@ -52,9 +65,18 @@ impl HubState {
                 };
                 let workers = self.worker_caps.lock().unwrap();
                 let me = workers.get(&worker).filter(|w| w.admission.has_room())?;
-                let pos = queue
-                    .iter()
-                    .position(|j| me.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                let mut idle: Vec<_> = workers.values().map(|w| (w, w.admission.idle())).collect();
+                let mut leave = |j: &Job| {
+                    me.admission.idle() == 0
+                        && idle
+                            .iter_mut()
+                            .find(|(w, n)| *n > 0 && w.serves(&j.req.system, &j.features))
+                            .map(|(_, n)| *n -= 1)
+                            .is_some()
+                };
+                let pos = queue.iter().position(|j| {
+                    me.serves(&j.req.system, &j.features) && !elsewhere(&j.key) && !leave(j)
+                })?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
@@ -96,10 +118,17 @@ mod tests {
         state.worker_caps.lock().unwrap().insert(id, caps);
     }
 
-    fn declare(state: &HubState, id: u64, capacity: u32, assignments: Option<u64>) {
+    fn declare(
+        state: &HubState,
+        id: u64,
+        capacity: u32,
+        assignments: Option<u64>,
+        free_slots: u32,
+    ) {
         let r = RequestJob {
             capacity,
             assignments,
+            free_slots,
         };
         state.admission(id, |a| a.declare(&r));
     }
@@ -130,7 +159,7 @@ mod tests {
             .insert(7, ["k1".to_string()].into());
         for id in [7, 8] {
             connect(&state, id);
-            declare(&state, id, 1, None);
+            declare(&state, id, 1, None, 0);
         }
         assert!(state.take_job(8).await.is_none());
         assert!(state.take_job(7).await.is_some());
@@ -158,8 +187,31 @@ mod tests {
             // a worker predating the count
             (2, None, 2),
         ] {
-            declare(&state, 1, capacity, counted);
+            declare(&state, 1, capacity, counted, 0);
             assert_eq!(takes(&state, 1).await, taken, "{capacity} {counted:?}");
         }
+    }
+
+    /// A wrong choice shows only as a build that waits for no reason.
+    #[tokio::test]
+    async fn full_worker_leaves_a_job_per_idle_slot() {
+        let state = HubState::for_test(Duration::ZERO);
+        let replay = Arc::new(Replay::default());
+        let _rx = replay.subscribe().await;
+        for id in ["a", "b", "c"] {
+            let mut job = queued("x86_64-linux", replay.clone());
+            job.id = id.into();
+            state.queue.lock().await.push_back(job);
+        }
+        let (full, free) = (1, 2);
+        connect(&state, full);
+        connect(&state, free);
+        declare(&state, full, 1, Some(0), 0);
+        declare(&state, free, 2, Some(0), 1);
+        assert_eq!(state.take_job(full).await.unwrap().id, "b");
+        assert_eq!(state.take_job(free).await.unwrap().id, "a");
+        // the slot is taken now, so nothing is left to it
+        declare(&state, full, 1, Some(1), 0);
+        assert_eq!(state.take_job(full).await.unwrap().id, "c");
     }
 }

@@ -43,6 +43,9 @@ message RequestJob {
   // Assignments received in this session when `capacity` was counted.
   // Unset by workers predating the field.
   optional uint64 assignments = 2;
+  // Build slots with no build, without the lookahead in `capacity`.
+  // 0 from workers predating the field.
+  uint32 free_slots = 3;
 }
 
 message HubMessage {

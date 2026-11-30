@@ -52,7 +52,9 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    Otherwise it queues the request for a worker matching `system` (and
    later: required features). A system no connected worker serves is
    rejected immediately; otherwise submitters block and Nix's max-jobs
-   bounds parallelism.
+   bounds parallelism. A worker is sent one build beyond its free slots
+   to stage ahead, but a full worker leaves a build to one with a free
+   slot.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
