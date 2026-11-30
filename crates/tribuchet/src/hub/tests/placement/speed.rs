@@ -124,6 +124,88 @@ fn a_worker_that_changes_is_relearned() {
     assert!(now > 1.5, "{now}");
 }
 
+/// A session of 8 cores with a free slot whose worker is named `name`
+/// and which routes a build of each of `weights`.
+fn worker(state: &Arc<HubState>, name: &str, weights: &[u64]) -> CapsGuard {
+    let caps = WorkerCaps {
+        name: name.into(),
+        connected_at: state.started_at,
+        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
+        max_jobs: 2,
+    };
+    let router = Router::default();
+    for (n, weight) in weights.iter().enumerate() {
+        drop(router.register(&n.to_string(), *weight, None));
+    }
+    let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
+    let room = Room::new(admission, caps.clone(), &router, Some(8));
+    CapsGuard::new(state.clone(), caps, room)
+}
+
+/// A hub that saw `lib` run in 100 s on `fast` and in 200 s on `slow`:
+/// their factors are 1.17 and 0.85.
+fn fast_and_slow() -> Arc<HubState> {
+    let state = hub();
+    run(&state.used, "lib-1", "fast", 100_000);
+    run(&state.used, "lib-2", "slow", 200_000);
+    run(&state.used, "z-1", "fast", 5000);
+    state
+}
+
+/// Of two workers as full, the one that runs the build sooner.
+#[tokio::test]
+async fn a_build_is_left_to_the_worker_where_it_would_finish_first() {
+    let state = fast_and_slow();
+    let (slow, fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _client = queue_named(&state, 0, "lib-3").await;
+    assert!(take(&state, &slow).await.is_none(), "kept by the slower");
+    assert!(woken(&fast), "left and not woken");
+    assert!(take(&state, &fast).await.is_some(), "left by the faster");
+}
+
+/// Its seconds count times one plus how full the worker would be:
+/// 1.17 times as fast and holding 8 cores of builds is no sooner.
+#[tokio::test]
+async fn a_fuller_worker_finishes_later_by_its_load() {
+    let state = fast_and_slow();
+    let slow = worker(&state, "slow", &[]);
+    let _fast = worker(&state, "fast", &[8000]);
+    let _client = queue_named(&state, 0, "lib-3").await;
+    assert!(take(&state, &slow).await.is_some(), "left to the fuller");
+}
+
+/// Where the build's name has no run with running time, or a worker
+/// with a free slot was never compared, the order is by load alone.
+#[tokio::test]
+async fn without_seconds_or_a_factor_the_order_is_by_load() {
+    let state = fast_and_slow();
+    loud(&state.used, "idle-1", "fast", 0);
+    let (slow, fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _clients = [
+        queue_named(&state, 0, "new-1").await,
+        queue_named(&state, 1, "idle-2").await,
+    ];
+    assert!(take(&state, &slow).await.is_some(), "a name never run");
+    assert!(take(&state, &fast).await.is_some(), "a run of no time");
+    let state = fast_and_slow();
+    let (slow, _fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _unknown = worker(&state, "unknown", &[]);
+    let _client = queue_named(&state, 0, "lib-3").await;
+    assert!(take(&state, &slow).await.is_some(), "a worker not compared");
+}
+
+/// A run that was not quiet teaches no speed, and still tells how
+/// long builds of its name run.
+#[tokio::test]
+async fn a_run_that_was_not_quiet_still_times_its_name() {
+    let state = fast_and_slow();
+    loud(&state.used, "app-1", "slow", 100_000);
+    let (slow, fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _client = queue_named(&state, 0, "app-2").await;
+    assert!(take(&state, &slow).await.is_none(), "no seconds of its own");
+    assert!(woken(&fast), "left and not woken");
+}
+
 /// m, a real session of 8 cores named `m`, takes a build named
 /// `lib-1.1` and its worker reports a run of 20 s; another worker ran
 /// that name in 10 s. `held`: m registered holding the build. `resumed`:

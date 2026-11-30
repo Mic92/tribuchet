@@ -70,8 +70,9 @@ impl Used {
     }
 
     /// A run that succeeded on the worker named `on`, where the worker
-    /// told what it used: its cores are learned, and one whose dispatch
-    /// was quiet is compared with the name's runs on other workers.
+    /// told what it used: its cores are learned and its running
+    /// seconds kept, and one whose dispatch was quiet is compared with
+    /// the name's runs on other workers.
     pub(in crate::hub) fn ran(
         &self,
         req: &BuildRequest,
@@ -83,13 +84,22 @@ impl Used {
             return;
         };
         self.learn(req, usage);
-        let (Some(key), true) = (key(req), quiet) else {
+        let (Some(key), true) = (key(req), usage.wall_ms > 0) else {
             return;
         };
         let secs = Duration::from_millis(usage.wall_ms).as_secs_f64();
         let mut speed = self.speed.lock().unwrap();
         let worker = speed.worker(on);
-        speed.learn(&key, worker, secs);
+        speed.ran(&key, worker, secs, WINDOW);
+        if quiet {
+            speed.learn(&key, worker, secs);
+        }
+    }
+
+    /// The seconds a build runs on a worker of factor 1, where builds
+    /// of its name ran.
+    pub(in crate::hub) fn secs(&self, req: &BuildRequest) -> Option<f64> {
+        self.speed.lock().unwrap().unit(&key(req)?)
     }
 
     /// The speed factor of the worker named `worker`, where its runs

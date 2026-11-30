@@ -4,7 +4,7 @@
 //! a and b differ, in ln, by x_b - x_a. The factors are the ridge
 //! least-squares fit of those differences toward factor 1.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 
 /// A dispatch is quiet where the session's other builds weigh at most
@@ -55,9 +55,31 @@ pub(super) struct Speed {
     fitted: OnceLock<Vec<f64>>,
     /// Runs learned since the fit was last renewed.
     unfitted: usize,
+    /// Per name, its last runs that succeeded: the worker, the seconds.
+    runs: HashMap<String, VecDeque<(u16, f64)>>,
 }
 
 impl Speed {
+    /// A run of `name` on `worker` of `secs` seconds, of the last `keep`.
+    pub(super) fn ran(&mut self, name: &str, worker: u16, secs: f64, keep: usize) {
+        let runs = self.runs.entry(name.to_owned()).or_default();
+        if runs.len() == keep {
+            runs.pop_front();
+        }
+        runs.push_back((worker, secs));
+    }
+
+    /// The seconds a build of `name` runs on a worker of factor 1: the
+    /// median over its runs of the seconds times the worker's factor.
+    pub(super) fn unit(&self, name: &str) -> Option<f64> {
+        let factor = |worker: u16| self.fit().get(usize::from(worker)).map_or(1.0, |x| x.exp());
+        let runs = self.runs.get(name)?;
+        let mut secs: Vec<f64> = runs.iter().map(|(on, secs)| secs * factor(*on)).collect();
+        secs.sort_by(f64::total_cmp);
+        let middle = (secs[(secs.len() - 1) / 2], secs[secs.len() / 2]);
+        Some(f64::midpoint(middle.0, middle.1))
+    }
+
     /// The index of worker `name`, added if new.
     pub(super) fn worker(&mut self, name: &str) -> u16 {
         if let Some(&known) = self.index.get(name) {
