@@ -201,6 +201,14 @@ session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
 wait on disk until a worker starts again (or expire undelivered).
 
+On Linux a worker also reads `/proc/net/unix` every 10 s and sets
+aside each free agent whose socket nothing listens on, as a build
+started on it would; the agent is back once it answers a probe. The
+table lists the sockets of the worker's own network namespace, each
+under the path it was bound by. A live agent bound in another
+namespace, or whose socket file was renamed or is mounted at another
+path, is therefore set aside and returned at every rescan.
+
 ## Known limitations (MVP)
 
 * Workers run up to `max-jobs` concurrent builds over one session.

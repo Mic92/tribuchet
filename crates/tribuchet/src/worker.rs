@@ -17,6 +17,8 @@ mod agents;
 pub mod binfmt;
 mod build;
 mod caps;
+#[cfg(target_os = "linux")]
+mod listening;
 mod logtail;
 mod pins;
 mod resume;
