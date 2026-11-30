@@ -162,9 +162,13 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
 
 /// No per-build cgroup on macOS: the reaped builder's rusage, which covers
 /// the descendants it waited for. Its peak memory is the largest single
-/// process, a lower bound for the build.
-pub(super) fn usage(_confinement: &Confinement, _build_id: &str, rusage: (u64, u64)) -> (u64, u64) {
-    rusage
+/// process, a lower bound for the build. No build is frozen: 0.
+pub(super) fn usage(
+    _confinement: &Confinement,
+    _build_id: &str,
+    rusage: (u64, u64),
+) -> (u64, u64, u64) {
+    (rusage.0, rusage.1, 0)
 }
 
 /// No per-build memory limit on macOS.

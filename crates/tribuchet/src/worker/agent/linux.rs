@@ -44,6 +44,9 @@ use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
 
+#[cfg(test)]
+mod linux_tests;
+
 /// Argv[1] marker of the re-exec'd userns filesystem helper.
 pub const FS_HELPER_ARG: &str = "__agent_fs";
 
@@ -462,13 +465,17 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
     || 0
 }
 
-/// CPU microseconds and peak memory bytes of the build. The cgroup covers
-/// every process of the build. Only namespace builds have one, so a
-/// direct-exec build, or a host without a delegated cgroup, falls back to
-/// the reaped builder's rusage.
-pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64)) -> (u64, u64) {
+/// CPU microseconds, peak memory bytes and frozen microseconds of the
+/// build. The cgroup covers every process of the build. Only namespace
+/// builds have one, so a direct-exec build, or a host without a delegated
+/// cgroup, falls back to the reaped builder's rusage and no frozen time.
+pub(super) fn usage(
+    confinement: &Confinement,
+    build_id: &str,
+    rusage: (u64, u64),
+) -> (u64, u64, u64) {
     let Some(base) = &confinement.cgroup_base else {
-        return rusage;
+        return (rusage.0, rusage.1, 0);
     };
     let u = cgroup::usage(&base.join(format!("build-{build_id}")));
     (
@@ -478,6 +485,7 @@ pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64
         } else {
             rusage.1
         },
+        u.frozen_usec,
     )
 }
 

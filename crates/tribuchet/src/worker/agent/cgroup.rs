@@ -9,6 +9,7 @@
 
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
+use crate::worker::frozen::frozen_usec;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::chown;
@@ -161,6 +162,7 @@ pub(super) fn destroy(dir: &Path) -> Result<()> {
 pub(super) struct Usage {
     pub(super) cpu_usec: u64,
     pub(super) peak_memory_bytes: u64,
+    pub(super) frozen_usec: u64,
 }
 
 /// `usage_usec` from a cpu.stat file.
@@ -182,6 +184,7 @@ pub(super) fn usage(dir: &Path) -> Usage {
         peak_memory_bytes: read("memory.peak")
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0),
+        frozen_usec: frozen_usec(dir).unwrap_or(0),
     }
 }
 
@@ -276,11 +279,14 @@ mod tests {
         )
         .unwrap();
         fs::write(dir.path().join("memory.peak"), "8110292992\n").unwrap();
+        let frozen = dir.path().join("cgroup.stat.local");
+        fs::write(frozen, "frozen_usec 7250000\n").unwrap();
         assert_eq!(
             usage(dir.path()),
             Usage {
                 cpu_usec: 1_234_567,
-                peak_memory_bytes: 8_110_292_992
+                peak_memory_bytes: 8_110_292_992,
+                frozen_usec: 7_250_000,
             }
         );
     }

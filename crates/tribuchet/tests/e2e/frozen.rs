@@ -3,7 +3,9 @@
 //! has nothing else to build, on a kernel that counts a cgroup's frozen
 //! time (cgroup.stat.local, Linux 6.18).
 
-use crate::harness::{Node, bash, run, succeed, succeed_t, wait_until_succeeds, write_file};
+use crate::harness::{
+    Node, bash, build_usage, run, succeed, succeed_t, wait_until_succeeds, write_file,
+};
 
 /// The client's max-silent-time, and how long the build must find
 /// itself stopped before it ends.
@@ -41,11 +43,12 @@ pub fn frozen_time() {
     wait_until_succeeds(Node::Worker, builder, 60);
     // Root freezes the build's cgroup, which is the builder's own, and
     // thaws it once both limits have passed by the wall clock.
-    succeed_t(
+    let id = succeed_t(
         Node::Worker,
         &format!(
             "cg=/sys/fs/cgroup$(cut -d: -f3- /proc/$({builder})/cgroup)\n\
              [[ $cg == */build-* ]]\n\
+             echo \"${{cg##*/build-}}\"\n\
              echo 1 > \"$cg/cgroup.freeze\"\n\
              sleep {FROZEN}\n\
              echo 0 > \"$cg/cgroup.freeze\" || true"
@@ -59,4 +62,9 @@ pub fn frozen_time() {
         built,
         "frozen {FROZEN}s with timeout {TIMEOUT} and max-silent-time {SILENT}: {out}"
     );
+    // The hub's usage line counts the whole freeze, from root's write of
+    // 1 to its write of 0, and no longer than the build ran.
+    let (frozen, wall) = build_usage(id.trim());
+    let whole = i64::try_from(FROZEN * 1000).unwrap();
+    assert!((whole..=wall).contains(&frozen), "{frozen} of {wall} ms");
 }

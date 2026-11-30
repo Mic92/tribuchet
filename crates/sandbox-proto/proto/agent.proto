@@ -80,6 +80,9 @@ message ExitNotice {
   uint64 cpu_usec = 3;
   uint64 peak_memory_bytes = 4;
   bool oom_killed = 5;
+  // Of wall_ms, the milliseconds the build's cgroup was frozen
+  // (frozen_usec in cgroup.stat.local). 0 when unknown.
+  uint64 frozen_ms = 6;
 }
 
 // Reattach to the build after a worker restart.

@@ -209,6 +209,9 @@ message BuildUsage {
   // censored when oom_killed.
   uint64 peak_memory_bytes = 3;
   bool oom_killed = 4;
+  // Of wall_ms, the milliseconds the build was frozen, by the worker's
+  // CPU arbiter or from outside. 0 when not frozen, and when unknown.
+  uint64 frozen_ms = 5;
 }
 
 // Local service between `tribuchet attach` and the hub, served on a unix

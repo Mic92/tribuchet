@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use crate::harness::{Node, bash, run, succeed, wait_until_succeeds, write_file};
+use crate::harness::{Node, bash, build_usage, run, succeed, wait_until_succeeds, write_file};
 
 /// Seconds after which a build that was never told to stop fails.
 const BOUND: u64 = 900;
@@ -48,6 +48,11 @@ impl Build {
     /// Tell it to end.
     fn stop(&self) {
         succeed(Node::Worker, &format!("touch /proc/{}/cwd/stop", self.pid));
+    }
+
+    /// `frozen_ms` and `wall_ms` of the hub's usage line of this build.
+    fn usage(&self) -> (i64, i64) {
+        build_usage(self.cgroup.rsplit("build-").next().unwrap())
     }
 }
 
@@ -221,10 +226,19 @@ pub fn the_oldest_parallel_build_leads() {
         if round == 1 {
             a_builds_freeze_is_its_agents_to_write(&l.cgroup, &f.cgroup);
         }
+        // The hub's usage line says how long each was frozen: the younger
+        // for the 1 ms its cgroup has counted by now at the least, and
+        // for no longer than it ran; the older not at all.
+        let counted = "awk '/^frozen_usec/ && $2 >= 1000 { f = 1 } END { exit !f }'";
+        let counted = format!("{counted} '{}/cgroup.stat.local'", f.cgroup);
+        wait_until_succeeds(Node::Worker, &counted, 60);
         l.stop();
         wait_until_succeeds(Node::Worker, &f.frozen(0), 60);
         f.stop();
         both_succeed([&l, &f]);
+        let ((frozen, wall), older) = (f.usage(), l.usage());
+        assert!((1..=wall).contains(&frozen), "{frozen} of {wall} ms");
+        assert_eq!(older.0, 0, "the older ({}) was frozen", l.name);
     }
 }
 

@@ -458,7 +458,7 @@ fn reap_on_exit(
             let _ = log.write_all(b"tribuchet: builder killed by the build memory limit\n");
         }
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (cpu_usec, peak_memory_bytes) = platform::usage(
+        let (cpu_usec, peak_memory_bytes, frozen_usec) = platform::usage(
             &agent.confinement,
             &build_id,
             reaped
@@ -472,6 +472,7 @@ fn reap_on_exit(
             cpu_usec,
             peak_memory_bytes,
             oom_killed,
+            frozen_ms: frozen_usec / 1000,
         });
         exit.1.notify_all();
     });
