@@ -119,7 +119,7 @@ pub(super) async fn run_job(
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
-                    log_usage(job, res.exit_code, u);
+                    log_usage(job, &sess.worker, res.exit_code, u);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
@@ -220,11 +220,12 @@ fn out_path(req: &BuildRequest) -> &str {
         .map_or("", String::as_str)
 }
 
-fn log_usage(job: &Job, exit_code: i32, u: &BuildUsage) {
+fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
     tracing::info!(
         id = job.id,
         key = job.key,
         out_path = out_path(&job.req),
+        worker,
         exit_code,
         wall_ms = u.wall_ms,
         cpu_usec = u.cpu_usec,
@@ -253,11 +254,21 @@ mod tests {
     use std::io;
     use std::sync::Mutex;
 
+    use tracing::subscriber::DefaultGuard;
+
     use super::*;
+    use crate::hub::worker_loop;
+    use crate::proto::{Register, WorkerMessage};
 
     /// What a subscriber wrote.
     #[derive(Clone, Default)]
     struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Written {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
 
     impl io::Write for Written {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -270,9 +281,9 @@ mod tests {
         }
     }
 
-    /// The usage line of a build with these outputs.
-    fn usage_line(outputs: &[(&str, &str)]) -> String {
-        let job = Job {
+    /// A build with these outputs.
+    fn job(outputs: &[(&str, &str)]) -> Job {
+        Job {
             id: "j".into(),
             key: "k".into(),
             req: BuildRequest {
@@ -288,18 +299,64 @@ mod tests {
             listing: Mutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
-        };
+        }
+    }
+
+    /// What this thread logs while the guard lives.
+    fn capture() -> (Written, DefaultGuard) {
         let written = Written::default();
         let sink = written.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || sink.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_usage(&job, 0, &BuildUsage::default());
-        });
-        let bytes = written.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
+        (written, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The usage line of a build with these outputs.
+    fn usage_line(outputs: &[(&str, &str)]) -> String {
+        let (written, _guard) = capture();
+        log_usage(&job(outputs), "", 0, &BuildUsage::default());
+        written.text()
+    }
+
+    /// The name is the session's, as in the `dispatching build` line. The
+    /// worker holds the build's key, so the hub assigns it unasked.
+    #[tokio::test]
+    async fn the_usage_line_names_the_worker_that_ran_the_build() {
+        let (written, _guard) = capture();
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let job = job(&[]);
+        let mut client = job.replay.subscribe().await;
+        let register = Register {
+            worker_name: "w1".into(),
+            resumable_keys: vec![job.key.clone()],
+            ..Default::default()
+        };
+        state.queue.lock().await.push_back(job);
+        let (out_tx, mut from_hub) = mpsc::channel(64);
+        let (to_hub, in_rx) = mpsc::channel(64);
+        tokio::spawn(worker_loop(state, register, out_tx, in_rx));
+        let assigned = from_hub.recv().await.expect("the session ended");
+        let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {
+            panic!("the hub's first message is not the assignment");
+        };
+        let result = BuildResult {
+            build_id: a.build_id,
+            exit_code: 1,
+            usage: Some(BuildUsage::default()),
+            ..Default::default()
+        };
+        let msg = Some(worker_message::Msg::Result(result));
+        to_hub.send(WorkerMessage { msg }).await.unwrap();
+        // The hub closes the client's stream when the build has ended.
+        while client.recv().await.is_some() {}
+        let log = written.text();
+        let usage = log.lines().find(|l| l.contains("build usage"));
+        assert!(
+            usage.is_some_and(|l| l.contains(r#"worker="w1" "#)),
+            "{log}"
+        );
     }
 
     #[test]
