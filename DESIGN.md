@@ -218,6 +218,11 @@ wait on disk until a worker starts again (or expire undelivered).
   all gone is killed only after a grace period, and an abandoned
   queued job is dropped when a worker would have picked it up, not
   immediately.
+* A build's timeout and max-silent-time count the time it runs: the
+  time its cgroup was frozen (`frozen_usec` in `cgroup.stat.local`,
+  Linux 6.18 or later; zero where there is no such count) is left
+  out. Nothing here freezes a build; one frozen from outside and
+  never thawed is ended by neither limit.
 * Dedupe attaches duplicates to the first attempt, so a transient
   failure propagates to all attached submitters (same as Buck2's RE
   dedupe behaviour).
