@@ -4,6 +4,8 @@ use state::Replay;
 
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, SystemCaps};
 
+mod dispatch_line;
+
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
         id: format!("{n:032x}"),

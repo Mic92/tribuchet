@@ -33,6 +33,8 @@ mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
@@ -127,8 +129,11 @@ impl Router {
 /// What the hub may still send one worker session. The worker alone
 /// decides its capacity; the hub only takes off the assignments it sent
 /// that a declaration had not counted yet.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Admission {
+    /// The worker's last declaration as it was sent, for the log.
+    capacity: u32,
+    assignments: Option<u64>,
     /// Left of the worker's last declaration.
     free: u32,
     /// Builds handed to this session, each sent as one assignment.
@@ -140,6 +145,8 @@ impl Admission {
     /// A worker predating `assignments` sends none and its value
     /// stands as is, as before.
     fn declare(&mut self, r: &RequestJob) {
+        self.capacity = r.capacity;
+        self.assignments = r.assignments;
         let unseen = r
             .assignments
             .map_or(0, |seen| self.sent.saturating_sub(seen));
@@ -147,6 +154,17 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
     }
+}
+
+/// The scratch path of the output a build is known by: `out`, else the
+/// first by name. A build's `id` is new with each submission and its
+/// key is a hash; this path tells which derivation it is.
+fn out_path(job: &Job) -> Option<&str> {
+    let outputs = &job.req.outputs;
+    outputs
+        .get("out")
+        .or_else(|| outputs.values().next())
+        .map(String::as_str)
 }
 
 fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
@@ -315,14 +333,17 @@ async fn worker_loop(
     let sess = Arc::new(WorkerSession::new());
 
     'outer: loop {
-        let job = loop {
+        // With the build: whether the worker holds it already, and the
+        // session's admission as this build was counted.
+        let (job, resumed, admitted) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
-                admission.lock().unwrap().sent += 1;
-                break job;
+                let mut a = admission.lock().unwrap();
+                a.sent += 1;
+                break (job, true, *a);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -331,7 +352,7 @@ async fn worker_loop(
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break job;
+                break (job, false, *a);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -344,6 +365,12 @@ async fn worker_loop(
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            out_path = out_path(&job),
+            resumed,
+            capacity = admitted.capacity,
+            assignments = admitted.assignments,
+            free = admitted.free,
+            sent = admitted.sent,
             "dispatching build"
         );
         // Tell the attach client where its build runs.
