@@ -51,6 +51,12 @@ use crate::netpolicy::NetPolicy;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
+#[cfg(test)]
+mod cancel_tests;
+
+/// The error of a run that ended because the hub cancelled the build.
+const CANCELLED: &str = "build cancelled";
+
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
@@ -122,7 +128,7 @@ impl WorkerCtx {
             .unwrap_or_default();
         let log_size = log.map_or(0, |m| m.len());
         if self.cancelled.lock().unwrap().remove(dedupe_key) {
-            return Some("build cancelled".into());
+            return Some(CANCELLED.into());
         }
         if let Some(reason) = timed_out {
             return Some(reason);
@@ -149,7 +155,9 @@ impl WorkerCtx {
     /// Re-point an already-held build (same dedupe key) at the
     /// assignment's new build_id and session; true if one existed.
     /// A tailer streams the log to the new session from the persisted
-    /// offset and keeps following it.
+    /// offset and keeps following it. A cancel belongs to the job it
+    /// was sent for: its kept result is no other job's (the build is
+    /// dropped: false), and one not yet acted on ends with the adoption.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
@@ -158,6 +166,15 @@ impl WorkerCtx {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
+                let kept = e.finished.as_ref();
+                if e.build_id != a.build_id && kept.is_some_and(|f| f.error == CANCELLED) {
+                    let dir = e.dir.clone();
+                    map.remove(&a.dedupe_key);
+                    drop(map);
+                    remove_build_dir(&dir);
+                    return false;
+                }
+                self.cancelled.lock().unwrap().remove(&a.dedupe_key);
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 if let Some(t) = e.log_tail.take() {
@@ -424,6 +441,39 @@ fn spawn_handover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WorkerCtx {
+        /// A context leasing builds to `agents`, every optional
+        /// feature off.
+        pub(in crate::worker) fn for_test(
+            state_dir: &Path,
+            max_jobs: usize,
+            agents: Vec<PathBuf>,
+        ) -> Arc<Self> {
+            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20).unwrap();
+            Arc::new(Self {
+                state_dir: state_dir.to_path_buf(),
+                sandbox_bin_sh: None,
+                secret_paths: vec![],
+                sandbox: false,
+                slots: Arc::new(Semaphore::new(max_jobs)),
+                slot_freed: Notify::new(),
+                resumable: Mutex::new(HashMap::new()),
+                emulators: HashMap::new(),
+                fod_isolation: false,
+                fod_network: NetPolicy::default(),
+                max_silent_time: Duration::ZERO,
+                max_log_size: 0,
+                build_memory_max_bytes: None,
+                recursive_nix: false,
+                agents: agents::AgentPool::new(agents),
+                cancelled: Mutex::new(HashSet::new()),
+                claims: build::Claims::default(),
+                import_jobs: 1,
+                chunks: Arc::new(Mutex::new(chunks)),
+            })
+        }
+    }
 
     #[test]
     fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
