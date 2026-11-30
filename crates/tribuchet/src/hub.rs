@@ -76,10 +76,10 @@ struct CapsGuard {
 }
 
 impl CapsGuard {
-    fn new(state: Arc<HubState>, caps: WorkerCaps, admission: Arc<Mutex<Admission>>) -> Self {
+    fn new(state: Arc<HubState>, caps: WorkerCaps, room: Room) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
         state.worker_caps.lock().unwrap().insert(id, caps.clone());
-        let room = Arc::new(Room::new(admission, caps.clone()));
+        let room = Arc::new(room);
         state.rooms.lock().unwrap().insert(id, room.clone());
         // Wake submissions waiting for a capable worker to appear.
         state.caps_changed.notify_waiters();
@@ -318,8 +318,9 @@ async fn worker_loop(
         max_jobs: register.max_jobs,
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
-    let caps_guard = CapsGuard::new(state.clone(), caps.clone(), admission.clone());
     let router = Router::default();
+    let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
+    let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).

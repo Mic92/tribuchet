@@ -4,6 +4,8 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use super::super::placement::fuller;
+
 fn hub() -> Arc<HubState> {
     Arc::new(HubState::for_test(Duration::from_secs(30)))
 }
@@ -32,7 +34,26 @@ fn seat(state: &Arc<HubState>, system: &str, capacity: u32, free: Option<u32>) -
         max_jobs: 2,
     };
     let admission = Arc::new(Mutex::new(declared(0, capacity, free)));
-    CapsGuard::new(state.clone(), caps, admission)
+    let room = Room::new(admission, caps.clone(), &Router::default(), None);
+    CapsGuard::new(state.clone(), caps, room)
+}
+
+/// A session with `slots` slots free whose worker registered `cores`
+/// and which routes `builds` builds.
+fn sized(state: &Arc<HubState>, slots: u32, cores: Option<u32>, builds: usize) -> CapsGuard {
+    let caps = WorkerCaps {
+        name: "w".into(),
+        connected_at: state.started_at,
+        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
+        max_jobs: 2,
+    };
+    let router = Router::default();
+    for n in 0..builds {
+        drop(router.register(&n.to_string()));
+    }
+    let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
+    let room = Room::new(admission, caps.clone(), &router, cores);
+    CapsGuard::new(state.clone(), caps, room)
 }
 
 /// Every slot busy: it declares the one build it would stage ahead.
@@ -191,7 +212,8 @@ async fn a_build_the_asker_does_not_serve_takes_no_idle_slot() {
         max_jobs: 2,
     };
     let told = Arc::new(Mutex::new(declared(0, 2, Some(1))));
-    let _m = CapsGuard::new(state.clone(), both, told);
+    let room = Room::new(told, both.clone(), &Router::default(), None);
+    let _m = CapsGuard::new(state.clone(), both, room);
     let mut other = job(0, Arc::new(Replay::default()));
     other.req.system = "aarch64-linux".into();
     let _clients = [other.replay.subscribe().await, queue(&state, 1).await];
@@ -227,6 +249,87 @@ async fn one_scan_leaves_a_session_no_more_than_its_idle_slots() {
     let j = take(&state, &a).await.expect("three left to two slots");
     assert_eq!(j.key, "k2");
     assert!(woken(&m) && woken(&n), "left and woke nobody");
+}
+
+/// Both sessions have a slot free and registered their cores. The
+/// build goes where the builds per core, counting it, are fewest:
+/// two on 2 cores against four on 64.
+#[tokio::test]
+async fn of_two_free_sessions_the_one_with_fewer_builds_per_core_takes_the_build() {
+    let state = hub();
+    let small = sized(&state, 1, Some(2), 1);
+    let large = sized(&state, 1, Some(64), 3);
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &small).await.is_none(), "kept by the fuller");
+    assert!(woken(&large), "left and not woken");
+    assert!(take(&state, &large).await.is_some(), "left by the lesser");
+}
+
+/// One build on 2 cores and 32 on 64 are equally full: whichever of
+/// the two sessions asks keeps the build.
+#[tokio::test]
+async fn a_tie_stays_with_the_asker() {
+    let state = hub();
+    let (x, y) = (sized(&state, 1, Some(2), 0), sized(&state, 1, Some(64), 31));
+    let _client = queue(&state, 0).await;
+    let j = take(&state, &y).await.expect("left to an equal, the older");
+    state.queue.lock().await.push_back(j);
+    assert!(take(&state, &x).await.is_some(), "left to an equal");
+}
+
+/// A worker that registered no cores, or none it can count, gives the
+/// hub nothing to weigh it by: where it could take the build with an
+/// idle slot, the asker keeps it, as before.
+#[tokio::test]
+async fn nothing_is_weighed_where_a_free_session_reported_no_cores() {
+    for unknown in [None, Some(0)] {
+        let state = hub();
+        let a = sized(&state, 1, Some(1), 1);
+        let (_x, _y) = (sized(&state, 1, unknown, 0), sized(&state, 1, Some(64), 0));
+        let _client = queue(&state, 0).await;
+        assert!(take(&state, &a).await.is_some(), "weighed, {unknown:?}");
+    }
+}
+
+/// A session with every slot busy leaves a build to the session with
+/// the fewest builds per core, the oldest of equals: here one on 2
+/// cores, two on 8, one on 4.
+#[tokio::test]
+async fn a_full_asker_leaves_to_the_fewest_builds_per_core() {
+    let state = hub();
+    let (a, x) = (full(&state), sized(&state, 1, Some(2), 0));
+    let (y, z) = (sized(&state, 1, Some(8), 1), sized(&state, 1, Some(4), 0));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none());
+    assert!(!woken(&x) && woken(&y) && !woken(&z), "not to the least");
+}
+
+/// A session's builds are those its router holds, and each build a
+/// look leaves it counts as one more for the rest of that look.
+#[tokio::test]
+async fn a_build_counts_while_its_session_routes_it() {
+    let state = hub();
+    let a = full(&state);
+    // x, the older, routes a build; y has none and two slots.
+    let (x, y) = (sized(&state, 1, Some(2), 1), sized(&state, 2, Some(2), 0));
+    let _first = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none());
+    assert!(woken(&y) && !woken(&x), "a routed build not counted");
+    // Two builds in one look: with the first, y is as full as x.
+    let _second = queue(&state, 1).await;
+    assert!(take(&state, &a).await.is_none());
+    assert!(woken(&x), "a build left in this look not counted");
+}
+
+/// Builds per core are compared in whole numbers, whatever the counts.
+#[test]
+fn fuller_is_exact() {
+    assert!(fuller((0, 2), (31, 64)).is_eq());
+    assert!(fuller((0, 64), (0, 2)).is_lt());
+    // Their product is 2^64.
+    assert!(fuller(((1 << 63) - 1, 1), (0, 2)).is_gt());
+    // Apart by one in 2^53, where a float has no room for it.
+    assert!(fuller((1 << 53, 1), ((1 << 53) - 1, 1)).is_gt());
 }
 
 /// Telling a build's clients where it runs can wait on a stalled one.
@@ -288,6 +391,48 @@ async fn a_left_build_is_taken_without_the_poll() {
     let woke = timeout(QUIET, a.room.wake.notified()).await;
     woke.expect("a take woke no other session");
     assert_eq!(left_at.elapsed(), Duration::ZERO, "taken at the next poll");
+}
+
+/// m holds the queued build from before a hub restart and takes it by
+/// its key, whatever it declared. The build is one more it routes, so
+/// the others look again.
+#[tokio::test(start_paused = true)]
+async fn a_take_by_key_wakes_the_others_too() {
+    let s = session(queued(1), &["k0"]).await;
+    let a = full(&s.state);
+    let woke = timeout(QUIET, a.room.wake.notified()).await;
+    woke.expect("a take by key woke no other session");
+}
+
+/// A session is weighed by the cores its worker registered and by the
+/// builds its own router holds: m, with 2 cores and the build it
+/// resumed, would be fuller than a younger session with two builds on
+/// 4 cores, which is left the next build.
+#[tokio::test(start_paused = true)]
+async fn a_session_is_weighed_by_the_cores_its_worker_registered() {
+    let state = hub();
+    let resumed = queue(&state, 0).await;
+    let register = Register {
+        caps: vec![SystemCaps {
+            system: "x86_64-linux".into(),
+            features: vec![],
+        }],
+        resumable_keys: vec!["k0".into()],
+        cores: Some(2),
+        ..Default::default()
+    };
+    let (out_tx, _from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let a = full(&state);
+    to_hub.send(two_free_slots()).await.unwrap();
+    let woke = timeout(QUIET, a.room.wake.notified()).await;
+    woke.expect("neither its take nor its declaration woke another");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let y = sized(&state, 1, Some(4), 2);
+    let _clients = [resumed, queue(&state, 1).await];
+    assert!(take(&state, &a).await.is_none());
+    assert!(woken(&y), "weighed by other cores or builds than its own");
 }
 
 /// The first build's client reads nothing and its channel is full, so
