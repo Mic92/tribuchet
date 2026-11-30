@@ -344,7 +344,6 @@ impl HubState {
     async fn fail_unservable_now(&self) -> Option<Instant> {
         let mut queue = self.queue.lock().await;
         let mut kept = VecDeque::with_capacity(queue.len());
-        let mut failed = Vec::new();
         let mut due: Option<Instant> = None;
         for j in queue.drain(..) {
             match self.servability(&j.req.system, &j.features) {
@@ -353,24 +352,22 @@ impl HubState {
                     due = Some(due.map_or(at, |d| d.max(at)));
                     kept.push_back(j);
                 }
-                Servability::Never => failed.push(j),
+                Servability::Never => {
+                    tracing::warn!(id = j.id, "failing queued build: last capable worker left");
+                    // No submission may join it once it is off the queue.
+                    j.unlist();
+                    // A task of its own: a client that stalls holds up no
+                    // other build, a caller that is dropped loses none.
+                    tokio::spawn(async move {
+                        let error =
+                            format!("no connected worker builds for system {}", j.req.system);
+                        j.replay.publish(attach_event::Event::Error(error)).await;
+                        j.replay.finish().await;
+                    });
+                }
             }
         }
         *queue = kept;
-        drop(queue);
-        for job in failed {
-            tracing::warn!(
-                id = job.id,
-                "failing queued build: last capable worker left"
-            );
-            job.replay
-                .publish(attach_event::Event::Error(format!(
-                    "no connected worker builds for system {}",
-                    job.req.system
-                )))
-                .await;
-            self.finish(&job).await;
-        }
         due
     }
 }
