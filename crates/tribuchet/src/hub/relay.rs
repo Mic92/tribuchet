@@ -49,8 +49,9 @@ pub(super) async fn run_job(
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
     *dispatched = true;
-    send(
+    send_assignment(
         out_tx,
+        &mut in_rx,
         hub_message::Msg::Assignment(BuildAssignment {
             build_id: job.id.clone(),
             system: req.system.clone(),
@@ -174,6 +175,22 @@ pub(super) async fn recv(
         .recv()
         .await
         .ok_or_else(|| err_msg("worker disconnected or went silent"))
+}
+
+/// Send a build its assignment. The worker may never make room for
+/// it. Until it has the assignment it sends nothing for the build, so
+/// `in_rx` only closes: the session is over, and the wait ends with
+/// that error. Room comes first, whatever `in_rx` holds.
+async fn send_assignment(
+    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
+    assignment: hub_message::Msg,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        r = send(out_tx, assignment) => r,
+        Err(e) = recv(in_rx) => Err(e),
+    }
 }
 
 async fn finish_relay(
