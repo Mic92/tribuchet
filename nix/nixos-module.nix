@@ -96,7 +96,8 @@ in
         currently connected to the hub instead of the static `systems`
         list. The hub writes a nix.conf fragment on every worker
         register/deregister; a path unit restarts nix-daemon to apply
-        it (in-flight build children survive the restart)
+        it (in-flight build children survive the restart). A departed
+        worker's systems stay listed for `worker-grace-secs`
       '';
       systems = lib.mkOption {
         type = lib.types.listOf lib.types.str;
