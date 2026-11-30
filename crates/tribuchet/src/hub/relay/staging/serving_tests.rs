@@ -1,9 +1,10 @@
 //! Chunk serving of several builds on one worker session.
 
+use std::fs;
 use std::ops::Range;
 use std::time::Duration;
 
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
@@ -181,6 +182,89 @@ async fn a_need_that_fails_is_not_in_the_sums() {
     let line = testlog::line("needs served");
     assert!(line.contains("needs=0 chunks=0"), "{line}");
     assert!(line.contains(" INFO "), "{line}");
+}
+
+/// Serve two Needs of `staging` one after the other, each for every
+/// chunk it sent, to a worker under which the Need's first chunk frames
+/// wait as its entry of `needs` says, a pair a frame: so many
+/// milliseconds for the session's send permit, then so many for room on
+/// the session's stream. Every other message is taken as it comes.
+/// Returns the staging's INFO line.
+async fn line_after_waits(mut staging: Staging<'_>, needs: [&[(u64, u64)]; 2]) -> String {
+    testlog::capture();
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    let sess = staging.sess;
+    for waits in needs {
+        // The stream's one place is taken as the Need begins.
+        let filler = hub_message::Msg::Manifest(Manifest::default());
+        send(&out_tx, filler).await.unwrap();
+        need_all(&mut staging, &out_tx).await;
+        let worker = async {
+            for &(permit, stream) in waits {
+                // Asked for behind the frame that is going on the stream,
+                // if one is: the next frame asks while the worker has it.
+                let held = sess.send_permit().await;
+                sleep(Duration::from_millis(permit)).await;
+                drop(held);
+                sleep(Duration::from_millis(stream)).await;
+                // The message ahead of the frame that waits for room.
+                out_rx.recv().await.unwrap().unwrap();
+            }
+            let mut eof = false;
+            while !eof {
+                let msg = out_rx.recv().await.unwrap().unwrap().msg;
+                if let Some(hub_message::Msg::Chunk(c)) = msg {
+                    eof = c.eof;
+                }
+            }
+        };
+        let serving = async {
+            while staging.busy() {
+                staging.progress(&out_tx).await.unwrap();
+            }
+        };
+        // The worker is polled first: it has the permit before the
+        // Need's first frame asks. Paused time: the bound is reached
+        // only once nothing can move.
+        timeout(Duration::from_secs(60), join(worker, serving))
+            .await
+            .expect("a Need never ended");
+    }
+    drop(staging);
+    testlog::line("needs served")
+}
+
+/// A staging's line tells what its chunk frames waited for, summed over
+/// the frames of a Need and over the Needs: two frames of the first Need
+/// and one of the second wait for the send permit and then for room on
+/// the stream, one of the waits more than a second; the three other
+/// frames not at all.
+#[tokio::test(start_paused = true)]
+async fn a_staging_logs_what_its_frames_waited_for() {
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let path = "/nix/store/00000000000000000000000000000000-x";
+    let staging = staged(&state, &job, &sess, path, 0..3).await;
+    let waits: [&[(u64, u64)]; 2] = [&[(200, 500), (300, 1200)], &[(1100, 400)]];
+    let line = line_after_waits(staging, waits).await;
+    assert!(line.ends_with(" permit_ms=1600 stream_ms=2100"), "{line}");
+}
+
+/// The same of a path whose chunk is not cached: a Need for it packs
+/// the path again, and the one frame of each Need waits.
+#[tokio::test(start_paused = true)]
+async fn a_staging_logs_what_repacked_frames_waited_for() {
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("file"), [7u8; 64]).unwrap();
+    let path = dir.path().to_str().unwrap();
+    let recipe = compute_recipe(&state.chunks, path, &[]).await.unwrap();
+    let mut staging = Staging::new(&state, &job, &sess);
+    staging.sent.push(Arc::new((info(path, &[]), recipe)));
+    let waits: [&[(u64, u64)]; 2] = [&[(300, 400)], &[(900, 700)]];
+    let line = line_after_waits(staging, waits).await;
+    assert!(line.ends_with(" permit_ms=1200 stream_ms=1100"), "{line}");
 }
 
 /// One build's relay in the shape of run_job's loop: every two seconds
