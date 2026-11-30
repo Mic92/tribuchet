@@ -127,8 +127,9 @@ type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
 
 impl AttachSvc {
     /// Block until a worker can serve `system`+`features`, or return a
-    /// decline stream (single exit-code event, so a patched Nix falls
-    /// back to a local build). `None` means a worker is now available.
+    /// decline stream: the reason for the build's log, then the exit
+    /// code on which a patched Nix falls back to a local build. `None`
+    /// means a worker is now available.
     /// Platforms we never expect to see decline without any wait.
     async fn await_capable_worker(
         &self,
@@ -138,10 +139,20 @@ impl AttachSvc {
         let decline = || {
             tracing::info!(system, "no capable worker; declining");
             Metrics::inc(&self.state.metrics.declined);
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let _ = tx.try_send(Ok(AttachEvent {
-                event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
-            }));
+            let features = if features.is_empty() {
+                String::new()
+            } else {
+                format!(" with features {}", features.join(", "))
+            };
+            let note =
+                format!("tribuchet: declined, no worker builds for system {system}{features}\n");
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            for event in [
+                attach_event::Event::Log(note.into_bytes()),
+                attach_event::Event::ExitCode(DECLINE_EXIT_CODE),
+            ] {
+                let _ = tx.try_send(Ok(AttachEvent { event: Some(event) }));
+            }
             Response::new(ReceiverStream::new(rx))
         };
         loop {
