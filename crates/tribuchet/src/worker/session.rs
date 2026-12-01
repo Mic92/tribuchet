@@ -63,6 +63,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         .send(msg(worker_message::Msg::Register(Register {
             worker_name: hostname(),
             caps: system_caps(opts, ctx),
+            build_timeout_secs: opts.build_timeout_secs,
             resumable_keys: ctx.resumable_keys(),
             max_jobs: opts.max_jobs.max(1),
         })))
