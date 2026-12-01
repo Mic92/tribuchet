@@ -272,8 +272,8 @@ async fn attempt_build(
 }
 
 /// A patched Nix builds a declined build locally without first clearing
-/// its output paths, so a decline once anything was unpacked there (by
-/// this attempt or one before a hub restart) is a plain failure.
+/// its output paths, so a decline while one holds a tree attach did not
+/// write (and so did not remove) is a plain failure.
 fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
     match expected.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
         Some(p) => Err(err_msg(format!("hub declined after {p} was unpacked"))),

@@ -114,13 +114,14 @@ async fn losses_before_a_start_decline_a_build_at_the_transport_cap() {
 }
 
 /// A session that ends after its worker said the build started counts
-/// as before, and the losses before a start use up none of those.
+/// against the attempt cap, and the losses before a start use up none of
+/// those. A lost run is no outcome of the build: past the cap it goes
+/// back to its clients' Nix too.
 #[tokio::test]
-async fn losses_after_started_fail_a_build_at_the_attempt_cap() {
+async fn losses_after_started_decline_a_build_at_the_attempt_cap() {
     let said = |n: u32| (n >= MAX_JOB_ATTEMPTS).then(started);
-    let (n, told) = requeues(said).await;
-    assert_eq!(n, 2 * MAX_JOB_ATTEMPTS);
-    assert!(failed(told.as_ref()), "not failed by an error");
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    assert_eq!(requeues(said).await, (2 * MAX_JOB_ATTEMPTS, Some(declined)));
 }
 
 /// A worker that resumed the build may run it still, whatever happens
@@ -156,7 +157,7 @@ async fn a_decline_says_why_and_ends_the_build() {
     let told = lose_at_the_cap(&state, job(replay.clone())).await;
 
     let why = format!(
-        "tribuchet: {} worker sessions ended before the build started; declining it\n",
+        "tribuchet: build lost {} times in transport; declining it\n",
         MAX_TRANSPORT_LOSSES + 1
     );
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
@@ -170,14 +171,73 @@ async fn a_decline_says_why_and_ends_the_build() {
     assert_eq!(counts, [1, 0], "declined, failed");
 }
 
+/// A build with network lost too often is not declined, which would
+/// build it in the client host's network: it fails, also at the
+/// transport cap, where it was declined before.
+#[tokio::test]
+async fn a_build_with_network_lost_too_often_fails() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let mut job = job(Arc::default());
+    job.req.fixed_output = true;
+    let told = lose_at_the_cap(&state, job).await;
+    assert!(failed(told.last()), "{told:?}");
+    let m = &state.metrics;
+    let counts = [&m.declined, &m.failed].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(counts, [0, 1], "declined, failed");
+}
+
+/// An error on a live session (here a result naming an output nobody
+/// asked for) is the hub's, not the build's outcome: its client's Nix
+/// builds it, after dropping what it got of the outputs, and the worker
+/// is told to cancel the build.
+#[tokio::test]
+async fn an_error_on_a_live_session_declines_the_build() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let out = "/nix/store/00000000000000000000000000000000-o".to_owned();
+    let mut job = job(Arc::default());
+    job.req.outputs = [("out".to_owned(), out.clone())].into();
+    let mut client = job.replay.subscribe().await;
+    let router = Router::default();
+    let in_rx = router.register(&job.id);
+    let unasked = Manifest {
+        store_path: "/nix/store/11111111111111111111111111111111-x".into(),
+        ..Default::default()
+    };
+    let result = worker_message::Msg::Result(BuildResult {
+        build_id: "j1".into(),
+        outputs: vec![unasked],
+        ..Default::default()
+    });
+    router.builds.lock().unwrap()["j1"]
+        .try_send(result)
+        .unwrap();
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess).await;
+    let mut told = Vec::new();
+    while let Ok(Ok(e)) = client.try_recv() {
+        told.extend(e.event);
+    }
+    let restart = attach_event::Event::OutputRestart(out);
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    let ends = [told.first(), told.last()];
+    assert_eq!(ends, [Some(&restart), Some(&declined)], "{told:?}");
+    let mut sent = Vec::new();
+    while let Ok(Ok(m)) = out_rx.try_recv() {
+        sent.extend(m.msg);
+    }
+    let cancelled = matches!(sent.last(), Some(hub_message::Msg::Cancel(_)));
+    assert!(cancelled, "the worker was not told to cancel");
+    assert_eq!(state.metrics.declined.load(Ordering::Relaxed), 1);
+}
+
 /// A dispatch that fails on a live session, before the assignment is
 /// out, counts as before.
 #[test]
 fn a_loss_on_a_live_session_counts_as_an_attempt() {
     let mut job = job(Arc::default());
-    let (count, cap) = loss_count(&mut job, false, false);
-    *count += 1;
-    assert_eq!((job.attempts, cap), (1, MAX_JOB_ATTEMPTS));
+    assert_eq!(count(&mut job, false), Ok(()));
+    assert_eq!((job.attempts, job.transport_losses), (1, 0));
 }
 
 /// A session that ends while the result of a run that started there is

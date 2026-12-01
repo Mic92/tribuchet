@@ -196,7 +196,7 @@ async fn render(state: &HubState) -> String {
         ),
         (
             "tribuchet_builds_declined_total",
-            "Builds declined: no capable worker in time, or lost too often before starting.",
+            "Builds declined: no capable worker in time, lost too often, or not carried by the hub.",
             &m.declined,
         ),
         (
