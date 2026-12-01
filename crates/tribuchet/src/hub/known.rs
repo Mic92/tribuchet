@@ -1,5 +1,6 @@
-//! Known workers: those that registered. Kept across hub restarts in a
-//! file of the hub's state, so a restarted hub still knows them.
+//! Known workers: those that registered and were not decommissioned
+//! since (`tribuchet decommission`). Kept across hub restarts in a file
+//! of the hub's state, so a restarted hub still knows them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -11,6 +12,13 @@ use super::state::{WorkerCaps, write_atomic};
 
 /// System -> the features a worker honors for it.
 type Systems = BTreeMap<String, BTreeSet<String>>;
+
+/// Why a worker was not decommissioned.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Forget {
+    Unknown,
+    Connected,
+}
 
 #[derive(Default)]
 pub(super) struct Known {
@@ -56,6 +64,25 @@ impl Known {
         connect();
     }
 
+    /// Decommission the worker `name`, unless it is unknown, or `connected`
+    /// says it is connected, which is asked under this set's lock.
+    pub(super) fn forget(
+        &self,
+        name: &str,
+        connected: impl FnOnce() -> bool,
+    ) -> Result<(), Forget> {
+        let mut workers = self.workers.lock().unwrap();
+        if !workers.contains_key(name) {
+            return Err(Forget::Unknown);
+        }
+        if connected() {
+            return Err(Forget::Connected);
+        }
+        workers.remove(name);
+        self.store(&workers);
+        Ok(())
+    }
+
     fn store(&self, workers: &BTreeMap<String, Systems>) {
         let (Some(path), Ok(json)) = (&self.path, serde_json::to_string_pretty(workers)) else {
             return;
@@ -86,7 +113,8 @@ mod tests {
 
     /// A worker that registered is known to a hub started after, with
     /// what it served then and its features, stored as JSON; a registration
-    /// connects it under the known set's lock.
+    /// connects it, and a decommission asks whether it is connected, under the
+    /// known set's lock.
     #[test]
     fn a_registered_worker_is_known_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -108,5 +136,7 @@ mod tests {
         let mut locked = false;
         known.join(&caps, || locked = known.workers.try_lock().is_err());
         assert!(locked, "connected outside the known set's lock");
+        let asked = known.forget("w", || known.workers.try_lock().is_err());
+        assert_eq!(asked, Err(Forget::Connected), "asked outside the lock");
     }
 }

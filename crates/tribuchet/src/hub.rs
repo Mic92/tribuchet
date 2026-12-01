@@ -35,6 +35,8 @@ mod session_end_tests;
 mod state;
 mod submit;
 pub use serve::run;
+mod admin;
+pub use admin::decommission;
 mod known;
 
 use crate::errors::{Result, chain};

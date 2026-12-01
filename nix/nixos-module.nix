@@ -95,8 +95,9 @@ in
         deriving external-builders from the workers the hub knows, and
         max-jobs from those connected, instead of the static `systems`
         list. The hub writes a nix.conf fragment as it starts and on every
-        worker register/deregister; a path unit restarts nix-daemon to
-        apply a changed one (in-flight build children survive the restart)
+        worker register, deregister or decommission; a path unit restarts
+        nix-daemon to apply a changed one (in-flight build children survive
+        the restart)
       '';
       systems = lib.mkOption {
         type = lib.types.listOf lib.types.str;

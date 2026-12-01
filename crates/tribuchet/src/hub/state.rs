@@ -197,7 +197,7 @@ impl HubState {
 
     /// Mirror the known workers' systems and the connected workers'
     /// capacity to the nix.conf fragment. Called as the hub starts and
-    /// after a register or deregister.
+    /// after a register, deregister or decommission.
     pub(super) fn regen_nix_config(&self) {
         let Some(cfg) = &self.nix_config else {
             return;
