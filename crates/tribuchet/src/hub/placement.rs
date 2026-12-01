@@ -40,8 +40,9 @@ pub(super) struct Room {
     caps: WorkerCaps,
     /// Holds the builds the session runs or is being sent.
     router: Router,
-    /// What its worker registered, where that is a number of cores.
-    cores: Option<u32>,
+    /// The cores its worker registered, else its max_jobs (a worker
+    /// predating the field), at least one.
+    pub(super) cores: u32,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
     /// Stored, so that a wake sent while its loop is busy is not lost.
@@ -58,11 +59,12 @@ impl Room {
         router: &Router,
         cores: Option<u32>,
     ) -> Self {
+        let cores = cores.unwrap_or(caps.max_jobs).max(1);
         Self {
             admission,
             caps,
             router: router.clone(),
-            cores: cores.filter(|c| *c > 0),
+            cores,
             handing: AtomicBool::new(false),
             wake: Notify::new(),
         }
@@ -120,8 +122,8 @@ fn finish(unit: f64, speed: f64, (load, cores): (u64, u32)) -> f64 {
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
 /// to one where it would finish sooner or whose builds weigh less per
-/// core (`keeps`), where all with an idle slot registered their cores.
-/// One whose worker does not tell its idle slots keeps what it finds.
+/// core (`keeps`). One whose worker does not tell its idle slots keeps
+/// what it finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -166,13 +168,11 @@ impl<'a> Scan<'a> {
         }
         let more = self.used.expect(&job.req);
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
-        let known = |s: &Seat| !free(s) || s.room.cores.is_some();
-        let weigh = self.seats.iter().all(known);
         // The build's seconds, where every free session's worker has a
         // factor: the order is then by where it would finish first.
         let timed = |s: &Seat| !free(s) || s.speed.is_some();
         let unit = self.used.secs(&job.req);
-        let unit = unit.filter(|_| weigh && self.seats.iter().all(timed));
+        let unit = unit.filter(|_| self.seats.iter().all(timed));
         let factor = |s: &Seat| s.speed.filter(|_| free(s));
         let slowest = self.seats.iter().filter_map(factor);
         let slowest = slowest.fold(f64::INFINITY, f64::min);
@@ -181,22 +181,20 @@ impl<'a> Scan<'a> {
         let avoid = |speed: f64, (load, cores): (u64, u32)| {
             (load > 1000 * u64::from(cores), speed > slowest * TIER)
         };
-        let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
-            (Some(a_cores), Some(b_cores)) if weigh => {
-                let (a_load, b_load) = ((a.builds + more, a_cores), (b.builds + more, b_cores));
-                match (unit, a.speed, b.speed) {
-                    (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
-                        let a_avoid = avoid(a_speed, a_load);
-                        let b_avoid = avoid(b_speed, b_load);
-                        a_avoid.cmp(&b_avoid).then(fuller(a_load, b_load))
-                    }
-                    (Some(unit), Some(a_speed), Some(b_speed)) => {
-                        finish(unit, a_speed, a_load).total_cmp(&finish(unit, b_speed, b_load))
-                    }
-                    _ => fuller(a_load, b_load),
+        let load = |s: &Seat| (s.builds + more, s.room.cores);
+        let order = |a: &Seat, b: &Seat| {
+            let (a_load, b_load) = (load(a), load(b));
+            match (unit, a.speed, b.speed) {
+                (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
+                    let a_avoid = avoid(a_speed, a_load);
+                    let b_avoid = avoid(b_speed, b_load);
+                    a_avoid.cmp(&b_avoid).then(fuller(a_load, b_load))
                 }
+                (Some(unit), Some(a_speed), Some(b_speed)) => {
+                    finish(unit, a_speed, a_load).total_cmp(&finish(unit, b_speed, b_load))
+                }
+                _ => fuller(a_load, b_load),
             }
-            _ => cmp::Ordering::Equal,
         };
         // Of equals the asker, then the first, which is the oldest.
         let seats = self.seats.iter_mut().filter(|s| free(s));

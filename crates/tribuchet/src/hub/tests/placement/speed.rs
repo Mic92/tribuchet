@@ -127,6 +127,11 @@ fn a_worker_that_changes_is_relearned() {
 /// A session of 8 cores with a free slot whose worker is named `name`
 /// and which routes a build of each of `weights`.
 fn worker(state: &Arc<HubState>, name: &str, weights: &[u64]) -> CapsGuard {
+    registered(state, name, Some(8), weights)
+}
+
+/// The same, whose worker registered `cores` and has a max_jobs of 2.
+fn registered(state: &Arc<HubState>, name: &str, cores: Option<u32>, weights: &[u64]) -> CapsGuard {
     let caps = WorkerCaps {
         name: name.into(),
         connected_at: state.started_at,
@@ -138,7 +143,7 @@ fn worker(state: &Arc<HubState>, name: &str, weights: &[u64]) -> CapsGuard {
         drop(router.register(&n.to_string(), *weight, None));
     }
     let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
-    let room = Room::new(admission, caps.clone(), &router, Some(8));
+    let room = Room::new(admission, caps.clone(), &router, cores);
     CapsGuard::new(state.clone(), caps, room)
 }
 
@@ -259,6 +264,22 @@ async fn of_the_slowest_tier_the_less_full_takes_a_short_build() {
     assert!(!woken(&slow), "left to the fuller of the tier");
 }
 
+/// `other`, as slow, registered no cores: it is weighed by its
+/// max_jobs, and the build still goes where it would finish first.
+#[tokio::test]
+async fn a_worker_without_cores_keeps_the_finish_order() {
+    let state = hub();
+    run(&state.used, "lib-1", "fast", 100_000);
+    run(&state.used, "lib-2", "slow", 200_000);
+    run(&state.used, "lib-3", "other", 200_000);
+    run(&state.used, "z-1", "fast", 5000);
+    let (slow, fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _other = registered(&state, "other", None, &[]);
+    let _client = queue_named(&state, 0, "lib-4").await;
+    assert!(take(&state, &slow).await.is_none(), "no finish order");
+    assert!(woken(&fast), "left and not woken");
+}
+
 /// Short is under ten seconds at factor 1, which a worker never
 /// compared counts as.
 #[tokio::test]
@@ -272,12 +293,12 @@ async fn a_build_of_ten_seconds_is_not_short() {
     }
 }
 
-/// m, a real session of 8 cores named `m`, takes a build named
-/// `lib-1.1` and its worker reports a run of 20 s; another worker ran
-/// that name in 10 s. `held`: m registered holding the build. `resumed`:
-/// its worker answers that it held it. `beside`: m took a build of 4
-/// cores first. m's factor then, where the run was compared.
-async fn m_runs(held: bool, resumed: bool, beside: bool) -> Option<f64> {
+/// m, a real session whose worker named `m` registered `cores`, takes a
+/// build named `lib-1.1` and its worker reports a run of 20 s; another
+/// worker ran that name in 10 s. `held`: m registered holding the build.
+/// `resumed`: its worker answers that it held it. `beside`: m took a
+/// build of 4 cores first. m's factor then, where the run was compared.
+async fn m_runs(cores: Option<u32>, held: bool, resumed: bool, beside: bool) -> Option<f64> {
     let state = hub();
     run(&state.used, "lib-1.0", "other", 10_000);
     let big = BuildUsage {
@@ -293,7 +314,7 @@ async fn m_runs(held: bool, resumed: bool, beside: bool) -> Option<f64> {
             features: vec![],
         }],
         resumable_keys: if held { vec!["k1".into()] } else { vec![] },
-        cores: Some(8),
+        cores,
         ..Default::default()
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
@@ -349,18 +370,28 @@ async fn m_runs(held: bool, resumed: bool, beside: bool) -> Option<f64> {
 /// dispatch was quiet: m ran in 20 s what another ran in 10 s.
 #[tokio::test(start_paused = true)]
 async fn a_finished_build_teaches_its_workers_speed() {
-    let factor = m_runs(false, false, false).await;
+    let factor = m_runs(Some(8), false, false, false).await;
     assert!(factor.is_some_and(|f| f < 1.0), "{factor:?}");
+}
+
+/// A worker that registered no cores is quiet by its max_jobs, here
+/// none, so one core: alone, its build teaches its speed.
+#[tokio::test(start_paused = true)]
+async fn a_worker_without_cores_teaches_its_speed() {
+    let factor = m_runs(None, false, false, false).await;
+    assert!(factor.is_some(), "taught no speed");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_build_the_worker_held_teaches_no_speed() {
-    assert_eq!(m_runs(true, false, false).await, None, "held at register");
-    assert_eq!(m_runs(false, true, false).await, None, "answered Resumed");
+    let held = m_runs(Some(8), true, false, false).await;
+    assert_eq!(held, None, "held at register");
+    let resumed = m_runs(Some(8), false, true, false).await;
+    assert_eq!(resumed, None, "answered Resumed");
 }
 
 /// Beside a build of 4 cores, more than a quarter of m's 8.
 #[tokio::test(start_paused = true)]
 async fn a_build_dispatched_beside_others_teaches_no_speed() {
-    assert_eq!(m_runs(false, false, true).await, None);
+    assert_eq!(m_runs(Some(8), false, false, true).await, None);
 }

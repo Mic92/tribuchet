@@ -380,7 +380,7 @@ async fn worker_loop(
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break (job, register.cores);
+                break (job, Some(caps_guard.room.cores));
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
