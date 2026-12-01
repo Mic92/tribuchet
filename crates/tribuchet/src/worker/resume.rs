@@ -5,6 +5,8 @@
 mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]
+mod held_tests;
+#[cfg(test)]
 mod silent_adopt_tests;
 
 use std::fs;
@@ -17,7 +19,7 @@ use harmonia_store_path::StoreDir;
 use harmonia_store_remote::{DaemonClient, DaemonStore};
 
 use super::build::supervise_agent;
-use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
+use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox, unix_now};
 use crate::errors::chain;
 use crate::fsutil::io_ctx;
 
@@ -28,7 +30,11 @@ pub(super) use delivery::{
 
 /// Pick up builds a previous worker instance left behind: still
 /// running (their agent outlives the worker) or finished but
-/// undelivered. Anything stale is swept.
+/// undelivered. Anything stale is swept. A running build with a
+/// deadline whose agent takes the call and does not answer it within
+/// AGENT_ANSWER is held: it keeps its key, its agent and its slot, and
+/// is adopted if the agent answers before the deadline
+/// (`wait_for_agent`). Without a deadline it is dropped.
 pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
     let Ok(entries) = fs::read_dir(ctx.state_dir.join("builds")) else {
         return;
@@ -74,20 +80,22 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             let socket = st.agent_socket.clone();
             ctx.agents.reserve(&socket);
             match agents::AgentBuild::adopt(&socket, &st.build_id) {
-                Ok((build, _)) => (socket, build),
+                Ok((build, _)) => (socket, Ok(build)),
                 Err(e) => {
                     tracing::warn!(
                         id = st.build_id,
                         "re-adopting build from its agent: {}",
                         chain(&e)
                     );
-                    ctx.agents.release(socket);
-                    remove_build_dir(&dir);
-                    continue;
+                    let Some(deadline) = st.deadline_unix.filter(|_| agents::silent(&e)) else {
+                        ctx.agents.release(socket);
+                        remove_build_dir(&dir);
+                        continue;
+                    };
+                    (socket, Err(deadline))
                 }
             }
         };
-        tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
         // The temp roots taken at negotiation died with the previous
         // generation's daemon connection; without new ones a GC could
         // delete inputs under the still-running build.
@@ -106,15 +114,74 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             let key = st.dedupe_key.clone();
             let fin = {
                 let (socket, build) = agent;
-                let fin = supervise_agent(&ctx, &st, dir, &socket, build);
-                ctx.agents.release(socket);
-                fin
+                let build = build.or_else(|deadline| wait_for_agent(&ctx, &st, deadline));
+                build.map(|build| {
+                    tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
+                    let fin = supervise_agent(&ctx, &st, dir.clone(), &socket, build);
+                    ctx.agents.release(socket);
+                    fin
+                })
             };
             // Roots live until the outputs are packed.
             drop(gc_roots);
             drop(slot);
-            record_finished(&ctx, &key, fin);
+            match fin {
+                Ok(fin) => record_finished(&ctx, &key, fin),
+                Err(_) if drop_unassigned(&ctx, &key, &dir) => {}
+                Err(error) => record_finished(&ctx, &key, failed(dir, error)),
+            }
         });
+    }
+}
+
+/// Ask the agent of the held build `st` once more and wait for its
+/// answer until `deadline` (a second at least: a socket takes no bound
+/// of zero). Err is what the build fails with: the agent no longer has
+/// it, or it was silent up to the deadline. A silent agent is set
+/// aside, so the rescan that reaches it cleans the build up.
+fn wait_for_agent(
+    ctx: &WorkerCtx,
+    st: &ResumeState,
+    deadline: u64,
+) -> Result<agents::AgentBuild, String> {
+    let left = Duration::from_secs(deadline.saturating_sub(unix_now()).max(1));
+    match agents::AgentBuild::adopt_within(&st.agent_socket, &st.build_id, left) {
+        Ok((build, _)) => Ok(build),
+        Err(e) if agents::silent(&e) => {
+            ctx.agents.mark_down(&st.agent_socket);
+            Err("build timed out while its agent did not answer".into())
+        }
+        Err(e) => {
+            ctx.agents.release(st.agent_socket.clone());
+            Err(format!("the build's agent no longer has it: {}", chain(&e)))
+        }
+    }
+}
+
+/// A held build no session has assigned leaves as a build its agent no
+/// longer has does at the start: entry and dir go. Recorded, its
+/// failure would be handed to the next job of its key.
+fn drop_unassigned(ctx: &WorkerCtx, key: &str, dir: &Path) -> bool {
+    let mut map = ctx.resumable.lock().unwrap();
+    if map.get(key).is_none_or(|e| e.out_tx.is_some()) {
+        return false;
+    }
+    map.remove(key);
+    ctx.cancelled.lock().unwrap().remove(key);
+    remove_build_dir(dir);
+    true
+}
+
+/// The result of a held build that ends without one from its agent.
+fn failed(dir: PathBuf, error: String) -> FinishedBuild {
+    FinishedBuild {
+        exit_code: 1,
+        usage: Usage::default(),
+        error,
+        outputs: vec![],
+        extras: vec![],
+        dir,
+        finished_at: Instant::now(),
     }
 }
 

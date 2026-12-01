@@ -254,6 +254,19 @@ pub(super) fn unreachable(e: &Error) -> bool {
     }
 }
 
+/// The agent took the connection and did not answer in time: it is
+/// stopped, or busy (it serves Kill, Finish and Cleanup one at a time).
+/// What it has, it still has.
+pub(super) fn silent(e: &Error) -> bool {
+    match e {
+        Error::Framing(framing::Error::Io { source, .. }) => matches!(
+            source.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        _ => false,
+    }
+}
+
 /// The lease connection of one running build.
 pub(super) struct AgentBuild {
     conn: UnixStream,
@@ -292,8 +305,17 @@ impl AgentBuild {
     /// The reply is waited for AGENT_ANSWER at most; the exit notice
     /// after it comes when the build ends, so the lease has no bound.
     pub(super) fn adopt(socket: &Path, build_id: &str) -> Result<(Self, Option<i32>)> {
+        Self::adopt_within(socket, build_id, AGENT_ANSWER)
+    }
+
+    /// `adopt`, waiting `within` for the agent's reply.
+    pub(super) fn adopt_within(
+        socket: &Path,
+        build_id: &str,
+        within: Duration,
+    ) -> Result<(Self, Option<i32>)> {
         let conn = connect(socket)?;
-        bound(&conn, Some(AGENT_ANSWER))?;
+        bound(&conn, Some(within))?;
         framing::send_call(
             &conn,
             call::Call::Adopt(AdoptRequest {

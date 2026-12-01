@@ -36,9 +36,9 @@ fn a_silent_agent_does_not_stop_adoption() {
     let (done, finished) = mpsc::channel();
     let task_ctx = ctx.clone();
     thread::spawn(move || {
-        if let Ok(rt) = Runtime::new() {
-            rt.block_on(adopt_builds(&task_ctx));
-        }
+        // Leaked: dropping a runtime waits for its blocking threads.
+        let rt: &Runtime = Box::leak(Box::new(Runtime::new().unwrap()));
+        rt.block_on(adopt_builds(&task_ctx));
         let _ = done.send(());
     });
     assert!(
