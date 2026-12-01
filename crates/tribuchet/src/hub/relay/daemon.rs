@@ -2,10 +2,11 @@
 //! failures in a row of class c on request r that end the wait's
 //! attempts: a failure of another class, or at another request, starts
 //! it again, and so does a failure waited on, a drop the journal does
-//! not explain among them. The build fails, naming the cause, once
-//! run(c, r) reaches θ(c); otherwise it waits, its clients told once,
-//! for every failure waiting can clear. θ is 1 for a refusal of the
-//! request, a handshake the hub cannot speak, and a new connection the
+//! not explain among them. Once run(c, r) reaches θ(c), each client
+//! whose Nix builds it is declined and the others fail, naming the cause
+//! (the hub's error, hub.rs `give_up`); otherwise it waits, its clients
+//! told once, for every failure waiting can clear. θ is 1 for a refusal
+//! of the request, a handshake the hub cannot speak, and a new connection the
 //! daemon closes before the handshake as its journal says it refuses the
 //! hub's user; 2 for a message it cannot read, which a connection left
 //! mid-answer gives once (harmonia discards a connection whose operation
@@ -255,9 +256,10 @@ impl<'a> DaemonWait<'a> {
     }
 
     /// The attempt that began at `began` failed at `request` with `what`,
-    /// which `failure` classes: fail the build once the run reaches θ,
-    /// else tell the clients, warn, and back off before the next attempt,
-    /// unless the build is abandoned meanwhile.
+    /// which `failure` classes: at θ the hub's error (Err), which declines
+    /// each client whose Nix builds it and fails the others; else tell the
+    /// clients, warn, and back off before the next attempt, unless the
+    /// build is abandoned meanwhile.
     pub(in crate::hub) async fn failed(
         &mut self,
         failure: Failure,
