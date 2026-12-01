@@ -3,7 +3,8 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc as std_mpsc};
+use std::thread;
 use std::time::Instant;
 
 use futures_util::FutureExt as _;
@@ -433,4 +434,38 @@ async fn the_worker_beats_on_its_session() {
         r = session => panic!("the session ended: {r:?}"),
         () = beats => {}
     }
+}
+
+/// Chunks sent on a Session the hub takes nothing from, its Control
+/// alive, wait no longer than the hub's silence may last: then the
+/// serving thread gives up, says so on the Control, and the result is
+/// kept. A blocking task holds the paused clock, so the test advances it
+/// past the silence until the thread's word arrives, within 30 s.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_request_waits_on_a_silent_session_no_longer_than_its_silence() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let hashes = finished(&ctx, dir.path());
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    // Room for the first chunk; the second waits.
+    let (bulk, _bulk_rx) = mpsc::channel(1);
+    serve_chunks(&ctx, "held".into(), &hashes, (out_tx, bulk));
+    // The thread's word on the Control, handed on by a thread of the test.
+    let (said, heard) = std_mpsc::channel();
+    thread::spawn(move || drop(said.send(out_rx.blocking_recv())));
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut told = None;
+    while told.is_none() && Instant::now() < until {
+        tokio::time::advance(chunkio::SILENCE_TIMEOUT + Duration::from_secs(1)).await;
+        if let Ok(m) = heard.recv_timeout(Duration::from_millis(100)) {
+            told = Some(m);
+        }
+    }
+    let failed = told.flatten().and_then(|m| m.msg);
+    assert!(
+        matches!(failed, Some(worker_message::Msg::Result(_))),
+        "still waiting"
+    );
+    let kept = ctx.resumable.lock().unwrap().contains_key("k");
+    assert!(kept, "the result went");
 }

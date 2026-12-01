@@ -241,12 +241,18 @@ fn capable_worker(state: &Arc<HubState>) -> CapsGuard {
 
 /// A dispatch whose Session cannot take its bulk (the tmp dir, at the
 /// first Need), its Control alive, lost its session: the build is
-/// requeued, and its client is never failed.
+/// requeued, and its client is never failed. So does one whose Session
+/// takes nothing for WORKER_SILENCE_TIMEOUT.
 #[tokio::test(start_paused = true)]
 async fn a_bulk_send_that_fails_loses_the_session_not_the_build() {
-    // The Session's hub-to-worker half is gone; nothing else is.
-    let bulk = mpsc::channel(1).0;
-    lose_bulk(bulk).await;
+    for closed in [true, false] {
+        let (bulk, unread) = mpsc::channel(1);
+        bulk.try_send(Ok(HubMessage::default())).unwrap();
+        // The Session's hub-to-worker half is gone, or stuck; nothing else is.
+        let unread = (!closed).then_some(unread);
+        lose_bulk(bulk).await;
+        drop(unread);
+    }
 }
 
 async fn lose_bulk(bulk: mpsc::Sender<Result<HubMessage, Status>>) {

@@ -39,7 +39,7 @@ mod state;
 mod submit;
 pub use serve::run;
 
-use crate::errors::{Result, chain};
+use crate::errors::{Error, Result, chain};
 use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use relay::{Inbox, WorkerSession, run_job, send};
@@ -402,12 +402,13 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
+    let silent = matches!(err, Error::Silent);
     let err = chain(&err);
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up. Either half of the session failing
-    // is its death.
-    let session_dead = router.is_closed() || out_tx.is_closed() || bulk.is_closed();
+    // is its death, as is a worker that takes nothing sent to it.
+    let session_dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);

@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tonic::Status;
 
+use super::WORKER_SILENCE_TIMEOUT;
 use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -26,14 +27,17 @@ use crate::proto::{
 /// before the hub cancels it on the worker.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
+/// Send `msg` on a stream of the worker's session: bounded, as the
+/// worker's silence is (WORKER_SILENCE_TIMEOUT).
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     msg: hub_message::Msg,
 ) -> Result<()> {
-    out_tx
-        .send(Ok(HubMessage { msg: Some(msg) }))
-        .await
-        .map_err(|_| err_msg("worker connection lost"))
+    let sent = out_tx.send(Ok(HubMessage { msg: Some(msg) }));
+    match tokio::time::timeout(WORKER_SILENCE_TIMEOUT, sent).await {
+        Ok(sent) => sent.map_err(|_| err_msg("worker connection lost")),
+        Err(_) => Err(Error::Silent),
+    }
 }
 
 /// Drive one dispatched build to its verdict. A failed build is not an `Err`.
