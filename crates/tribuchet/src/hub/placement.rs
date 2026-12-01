@@ -25,8 +25,9 @@ pub(super) struct Room {
     caps: WorkerCaps,
     /// Holds the builds the session runs or is being sent.
     router: Router,
-    /// What its worker registered, where that is a number of cores.
-    cores: Option<u32>,
+    /// The cores its worker registered, else its max_jobs (a worker
+    /// predating the field), at least one.
+    cores: u32,
     /// And the bytes its builds may use: 0 is full by memory.
     memory: Option<u64>,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
@@ -46,11 +47,12 @@ impl Room {
         cores: Option<u32>,
         memory: Option<u64>,
     ) -> Self {
+        let cores = cores.unwrap_or(caps.max_jobs).max(1);
         Self {
             admission,
             caps,
             router: router.clone(),
-            cores: cores.filter(|c| *c > 0),
+            cores,
             memory,
             handing: AtomicBool::new(false),
             wake: Notify::new(),
@@ -104,10 +106,9 @@ struct Seat {
 
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
-/// to one whose builds weigh less per core, where all with an idle
-/// slot registered their cores, or less on its memory if that is the
-/// more, where all registered that too. One whose worker does not
-/// tell its idle slots keeps what it finds.
+/// to one whose builds weigh less per core, or less on its memory if
+/// that is the more, where all with an idle slot registered that. One
+/// whose worker does not tell its idle slots keeps what it finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -154,23 +155,18 @@ impl<'a> Scan<'a> {
         let more = self.used.expect(&job.req);
         let bytes = self.used.peak(&job.req);
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
-        let known = |s: &Seat| !free(s) || s.room.cores.is_some();
-        let weigh = self.seats.iter().all(known);
         let sized = |s: &Seat| !free(s) || s.room.memory.is_some();
         let by_memory = self.seats.iter().all(sized);
         // With the build: milli-cores on those of its cores, or its
         // bytes on its memory where they are the larger part of it.
-        let full = |s: &Seat, cores: u32| {
-            let on_cores = (s.builds + more, u64::from(cores) * 1000);
+        let full = |s: &Seat| {
+            let on_cores = (s.builds + more, u64::from(s.room.cores) * 1000);
             let memory = s.room.memory.filter(|_| by_memory);
             let on_memory = memory.map(|m| (s.bytes.saturating_add(bytes), m));
             let larger = |m| cmp::max_by(on_cores, m, |a, b| fuller(*a, *b));
             on_memory.map_or(on_cores, larger)
         };
-        let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
-            (Some(a_cores), Some(b_cores)) if weigh => fuller(full(a, a_cores), full(b, b_cores)),
-            _ => cmp::Ordering::Equal,
-        };
+        let order = |a: &Seat, b: &Seat| fuller(full(a), full(b));
         // Of equals the asker, then the first, which is the oldest.
         let seats = self.seats.iter_mut().filter(|s| free(s));
         let least = seats.min_by(|a, b| order(a, b).then(b.asks.cmp(&a.asks)));
