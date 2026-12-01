@@ -115,9 +115,12 @@
           RuntimeDirectory = name;
           RuntimeDirectoryPreserve = true;
           CacheDirectory = name;
+          # the known workers, one file per hub instance
+          StateDirectory = name;
           Environment = [
             "RUST_LOG=info"
             "XDG_CACHE_HOME=/var/cache/${name}"
+            "XDG_STATE_HOME=/var/lib/${name}"
           ];
           WatchdogSec = "30";
           Restart = "on-failure";

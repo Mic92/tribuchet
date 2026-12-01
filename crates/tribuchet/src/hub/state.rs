@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::known::Known;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -93,6 +94,8 @@ pub(super) struct HubState {
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     pub(super) away: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// Every worker that registered, kept across hub restarts.
+    pub(super) known: Known,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// Woken when worker capabilities change so waiting submissions
@@ -143,7 +146,7 @@ fn render_nix_config([caps, away]: [&HashMap<u64, WorkerCaps>; 2], cfg: &NixConf
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
@@ -185,6 +188,7 @@ impl HubState {
             started_at: Instant::now(),
             departed: StdMutex::default(),
             away: StdMutex::default(),
+            known: Known::default(),
             held: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),

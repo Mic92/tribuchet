@@ -18,11 +18,12 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 use super::chunkcache::ChunkCache;
+use super::known::Known;
 use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
 use super::{PeerAuth, WorkerSvc};
-use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
+use crate::config::{Auth, HubConfig, default_chunk_cache_dir, default_known_workers};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::worker_hub_server::WorkerHubServer;
@@ -133,17 +134,21 @@ pub fn run(cfg: HubConfig) -> Result<()> {
     rt.block_on(run_async(cfg))
 }
 
+/// The hub's state as `cfg` sets it, with the known workers stored at
+/// `known`.
+fn open_state(cfg: &HubConfig, chunks: Arc<ChunkCache>, known: &Path) -> HubState {
+    let grace = Duration::from_secs(cfg.worker_grace_secs);
+    let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
+    state.known = Known::open(known);
+    state
+}
+
 async fn run_async(cfg: HubConfig) -> Result<()> {
     let socket = cfg.socket.as_path();
     let listen = cfg.listen.as_str();
     let config_dir = cfg.config_dir.as_path();
     let chunks = open_chunk_cache(&cfg)?;
-
-    let state = Arc::new(HubState::new(
-        Duration::from_secs(cfg.worker_grace_secs),
-        cfg.nix_config.clone(),
-        chunks,
-    ));
+    let state = Arc::new(open_state(&cfg, chunks, &default_known_workers()));
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 
@@ -251,4 +256,35 @@ fn open_chunk_cache(cfg: &HubConfig) -> Result<Arc<ChunkCache>> {
     let cache = ChunkCache::open(dir.clone(), cfg.chunk_cache_bytes)
         .map_err(io_ctx("opening chunk cache", &dir))?;
     Ok(Arc::new(cache))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::hub::state::WorkerCaps;
+
+    /// The hub opens the known workers as it starts.
+    #[test]
+    fn a_starting_hub_knows_its_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = dir.path().join("known-workers");
+        let caps = WorkerCaps {
+            name: "w".into(),
+            connected_at: Instant::now(),
+            systems: [("x86_64-linux".to_owned(), [].into())].into(),
+            max_jobs: 1,
+        };
+        Known::open(&known).join(&caps, || {});
+        let cfg: HubConfig = toml::from_str("").unwrap();
+        let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
+        let state = open_state(&cfg, chunks, &known);
+        assert!(
+            state
+                .known
+                .with_systems(|s| *s == BTreeSet::from(["x86_64-linux"]))
+        );
+    }
 }

@@ -115,6 +115,16 @@ pub fn default_chunk_cache_dir() -> PathBuf {
     base.join("tribuchet").join("chunks")
 }
 
+/// XDG_STATE_HOME/tribuchet/known-workers, with the usual ~/.local/state
+/// fallback: the workers the hub knows (state, not cache: the only copy).
+pub fn default_known_workers() -> PathBuf {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib"))
+        .join("tribuchet/known-workers")
+}
+
 /// A hub-maintained nix.conf fragment. A local nix.conf `include`s the
 /// path; a systemd path unit watching it restarts nix-daemon to apply
 /// changes (in-flight build children survive the restart).
