@@ -7,14 +7,18 @@ use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 use tonic::Status;
 
+#[path = "replay/caught_up.rs"]
+mod caught_up;
 #[path = "replay/delivery.rs"]
 mod delivery;
 #[cfg(test)]
 #[path = "replay/late.rs"]
 mod late;
 
+use caught_up::{caught_up, is_verdict};
 pub(in crate::hub) use delivery::Delivery;
 
 const SUB_STALL: Duration = Duration::from_mins(1);
@@ -40,6 +44,8 @@ pub(in crate::hub) struct Replay {
 /// What a Replay shares with its subscribers' readers.
 #[derive(Default)]
 struct Shared {
+    /// The build's id, for the log lines.
+    id: String,
     inner: Mutex<ReplayInner>,
     /// The Replay is gone: like `done`, for a build nobody finished. From
     /// then on a reader gives up on a client that stopped reading.
@@ -74,7 +80,8 @@ struct ReplayInner {
     /// Tests set a small cap in place of MAX_REPLAY_BYTES.
     cap: Option<usize>,
     subs: Vec<Sub>,
-    done: bool,
+    /// When the log ended (`finish`), the first time.
+    ended: Option<Instant>,
     /// The delivery under way, from its first event until a requeue.
     delivery: Option<Arc<Delivery>>,
     /// The number after the last OutputRestart: what a requeue took
@@ -113,7 +120,7 @@ impl ReplayInner {
     /// Push out the oldest events until `sz` more bytes fit. False while
     /// a subscriber that is not late has not taken the oldest event: no
     /// such subscriber loses an event to the cap.
-    fn make_room(&mut self, sz: usize) -> bool {
+    fn make_room(&mut self, sz: usize, id: &str) -> bool {
         let cap = self.cap.unwrap_or(MAX_REPLAY_BYTES);
         while self.bytes + sz > cap
             && let Some(oldest) = self.events.front()
@@ -123,6 +130,7 @@ impl ReplayInner {
             }
             if self.base == 0 {
                 tracing::warn!(
+                    id,
                     "replay buffer cap reached; late dedupe subscribers will miss log lines"
                 );
             }
@@ -153,7 +161,7 @@ impl ReplayInner {
                 sub.next += 1;
                 Next::Send(ev.clone())
             }
-            None if self.done || dropped => Next::End,
+            None if self.ended.is_some() || dropped => Next::End,
             None => Next::Wait,
         }
     }
@@ -180,7 +188,9 @@ async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
     'log: loop {
         let grew = shared.grew.notified();
         let dropped = shared.dropped.load(Ordering::Relaxed);
-        let next = shared.inner.lock().await.next(&tx, dropped);
+        let mut inner = shared.inner.lock().await;
+        let (next, ended) = (inner.next(&tx, dropped), inner.ended);
+        drop(inner);
         let mut ev = match next {
             Next::Send(ev) => {
                 if !late {
@@ -195,7 +205,7 @@ async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
             }
             Next::End => break,
         };
-        let refused = ev.is_err();
+        let (refused, verdict) = (ev.is_err(), ev.as_ref().is_ok_and(is_verdict));
         while let Err(e) = tx.send_timeout(ev, SUB_STALL).await {
             let mpsc::error::SendTimeoutError::Timeout(unsent) = e else {
                 break 'log;
@@ -204,6 +214,9 @@ async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
                 break 'log;
             }
             ev = unsent;
+        }
+        if late && verdict {
+            caught_up(&shared.id, ended);
         }
         if refused {
             break;
@@ -230,12 +243,13 @@ impl Replay {
         let mut inner = loop {
             let moved = self.shared.moved.notified();
             let mut inner = self.shared.inner.lock().await;
-            if inner.make_room(sz) {
+            if inner.make_room(sz, &self.shared.id) {
                 break inner;
             }
             drop(inner);
             if tokio::time::timeout(SUB_STALL, moved).await.is_err() {
-                tracing::warn!("dropping attach subscriber that stalled");
+                let id = &self.shared.id;
+                tracing::warn!(id, "dropping attach subscriber that stalled");
                 let mut inner = self.shared.inner.lock().await;
                 let base = inner.base;
                 inner.subs.retain(|s| s.late || s.next != base);
@@ -282,17 +296,13 @@ impl Replay {
         for ev in &inner.events {
             let _ = tx.try_send(Ok(ev.clone()));
         }
-        if inner.done {
+        if inner.ended.is_some() {
             // Finished without a verdict in the backlog (e.g. the job
             // was dropped as abandoned between the dedupe lookup and
             // this subscribe): an error beats a silently empty stream.
-            let concluded = inner.events.iter().any(|e| {
-                matches!(
-                    e.event,
-                    Some(attach_event::Event::ExitCode(_) | attach_event::Event::Error(_))
-                )
-            });
-            if !concluded {
+            if inner.events.iter().any(is_verdict) {
+                caught_up(&self.shared.id, inner.ended);
+            } else {
                 let _ = tx.try_send(Err(Status::unavailable(
                     "build is no longer in flight; resubmit",
                 )));
@@ -307,7 +317,8 @@ impl Replay {
 
     /// Close all subscriber streams, each after the rest of the log.
     pub(in crate::hub) async fn finish(&self) {
-        self.shared.inner.lock().await.done = true;
+        let mut inner = self.shared.inner.lock().await;
+        inner.ended.get_or_insert_with(Instant::now);
         self.shared.grew.notify_waiters();
     }
 
