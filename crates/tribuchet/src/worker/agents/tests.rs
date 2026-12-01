@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
+use std::sync::mpsc;
 use std::{env, thread};
 
 use crate::tmpdir::pack_zstd_dir;
@@ -165,6 +166,27 @@ fn start_waits_for_an_agent() -> Result<()> {
         assert_eq!(build.wait_exit()?.exit_code, 0);
         cleanup(&socket, build_id)
     })
+}
+
+/// A Kill the agent takes and never answers fails within AGENT_ANSWER
+/// instead of holding the build's supervision for ever.
+#[test]
+fn a_silent_agent_does_not_hold_a_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("silent.sock");
+    // Bound and never accepted: the call is taken, no reply comes.
+    let _silent = sockpath::bind(&socket).unwrap();
+    let (done, killed) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(kill(&socket, "b1"));
+    });
+    let killed = killed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("kill still waits on the silent agent after 30 s");
+    let Err(e) = killed else {
+        panic!("a silent agent answered the kill");
+    };
+    assert!(unreachable(&e), "{}", chain(&e));
 }
 
 /// The generated seatbelt profile, applied by a real agent: the

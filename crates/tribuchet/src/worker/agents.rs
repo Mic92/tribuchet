@@ -364,10 +364,11 @@ pub(super) fn current_build(socket: &Path) -> Result<Option<String>> {
     Ok(reply.current)
 }
 
-/// Kill the build's processes. The agent keeps the build until Cleanup.
+/// Kill the build's processes, within AGENT_ANSWER: the agent sends
+/// the signals and answers. It keeps the build until Cleanup.
 pub(super) fn kill(socket: &Path, build_id: &str) -> Result<()> {
-    control(
-        socket,
+    control_on(
+        &connect_bounded(socket)?,
         call::Call::Kill(KillRequest {
             build_id: build_id.into(),
         }),
