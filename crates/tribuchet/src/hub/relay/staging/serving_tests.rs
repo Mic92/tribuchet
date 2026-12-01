@@ -247,7 +247,10 @@ async fn a_staging_logs_what_its_frames_waited_for() {
     let staging = staged(&state, &job, &sess, path, 0..3).await;
     let waits: [&[(u64, u64)]; 2] = [&[(200, 500), (300, 1200)], &[(1100, 400)]];
     let line = line_after_waits(staging, waits).await;
-    assert!(line.ends_with(" permit_ms=1600 stream_ms=2100"), "{line}");
+    assert!(
+        line.ends_with(" permit_us=1600000 send_us=2100000"),
+        "{line}"
+    );
 }
 
 /// The same of a path whose chunk is not cached: a Need for it packs
@@ -264,7 +267,24 @@ async fn a_staging_logs_what_repacked_frames_waited_for() {
     staging.sent.push(Arc::new((info(path, &[]), recipe)));
     let waits: [&[(u64, u64)]; 2] = [&[(300, 400)], &[(900, 700)]];
     let line = line_after_waits(staging, waits).await;
-    assert!(line.ends_with(" permit_ms=1200 stream_ms=1100"), "{line}");
+    assert!(
+        line.ends_with(" permit_us=1200000 send_us=1100000"),
+        "{line}"
+    );
+}
+
+/// Waits shorter than a millisecond show: the line is in µs.
+#[tokio::test]
+async fn a_staging_logs_its_waits_in_microseconds() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (test_job(), WorkerSession::new());
+    let mut staging = Staging::new(&state, &job, &sess);
+    staging.waits.permit = Duration::from_micros(1500);
+    staging.waits.stream = Duration::from_micros(700);
+    drop(staging);
+    let line = testlog::line("needs served");
+    assert!(line.ends_with(" permit_us=1500 send_us=700"), "{line}");
 }
 
 /// One build's relay in the shape of run_job's loop: every two seconds

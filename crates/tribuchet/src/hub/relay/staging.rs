@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -88,9 +89,10 @@ pub(super) struct Staging<'a> {
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
-        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(id, needs, chunks, permit_ms, stream_ms, "needs served");
+        // In µs: waits shorter than a millisecond show.
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let (permit_us, send_us) = (us(self.waits.permit), us(self.waits.stream));
+        tracing::info!(id, needs, chunks, permit_us, send_us, "needs served");
     }
 }
 
