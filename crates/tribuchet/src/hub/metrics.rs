@@ -27,6 +27,7 @@ pub(super) struct Metrics {
     pub(super) submitted: AtomicU64,
     pub(super) declined: AtomicU64,
     pub(super) requeued: AtomicU64,
+    pub(super) disconnected: AtomicU64,
     pub(super) failed: AtomicU64,
     pub(super) succeeded: AtomicU64,
     /// Worker-to-hub messages by variant, indexed like [`MSG_KINDS`].
@@ -202,6 +203,11 @@ async fn render(state: &HubState) -> String {
             "tribuchet_builds_requeued_total",
             "Builds requeued after a worker session was lost.",
             &m.requeued,
+        ),
+        (
+            "tribuchet_worker_disconnects_total",
+            "Worker sessions that ended.",
+            &m.disconnected,
         ),
         (
             "tribuchet_builds_failed_total",
@@ -470,6 +476,32 @@ mod tests {
         let bytes = first.encoded_len();
         let line = format!("tribuchet_worker_message_bytes_total{{type=\"Register\"}} {bytes}");
         assert!(bytes > 0 && out.lines().any(|x| x == line), "{out}");
+    }
+
+    /// A worker session is counted once, as it ends, not while it is open.
+    #[tokio::test]
+    async fn a_session_end_is_counted_once() {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let (out_tx, _from_hub) = tokio::sync::mpsc::channel(1);
+        let (to_hub, in_rx) = tokio::sync::mpsc::channel(1);
+        let session = worker_loop(state.clone(), Register::default(), out_tx, in_rx);
+        let session = tokio::spawn(session);
+        let has = |out: &str, line: &str| out.lines().any(|x| x == line);
+        let mut out = render(&state).await;
+        for _ in 0..1000 {
+            if has(&out, "tribuchet_workers_connected 1") {
+                break;
+            }
+            tokio::task::yield_now().await;
+            out = render(&state).await;
+        }
+        assert!(has(&out, "tribuchet_workers_connected 1"), "{out}");
+        assert!(has(&out, "tribuchet_worker_disconnects_total 0"), "{out}");
+        // The worker's stream ends: so does the session.
+        drop(to_hub);
+        session.await.unwrap();
+        let out = render(&state).await;
+        assert!(has(&out, "tribuchet_worker_disconnects_total 1"), "{out}");
     }
 
     #[tokio::test]
