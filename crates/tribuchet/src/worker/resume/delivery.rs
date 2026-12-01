@@ -72,11 +72,14 @@ pub(in crate::worker) struct ResumableBuild {
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
     pub(in crate::worker) delivering: bool,
-    /// How often an assignment adopted the build (adopt_assignment).
+    /// The number of its latest adoption by an assignment, unique in the
+    /// worker (adopt_assignment); 0 for the one it was registered under.
     pub(in crate::worker) adoption: u64,
-    /// The adoption whose assignment asked for the result while a
-    /// delivery was in flight; that delivery serves it when it ends.
-    pub(in crate::worker) asked_by: Option<u64>,
+    /// Its result was delivered to its latest adoption (or registration).
+    pub(in crate::worker) delivered: bool,
+    /// Its latest adoption's assignment has not asked yet (after
+    /// Resumed): nothing is delivered to it until then (try_deliver).
+    pub(in crate::worker) resuming: bool,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -102,7 +105,8 @@ impl ResumableBuild {
                 finished,
                 delivering: false,
                 adoption: 0,
-                asked_by: None,
+                delivered: false,
+                resuming: false,
                 dir,
                 log_tail: None,
             },
@@ -217,7 +221,7 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
     // Cancel handler only adds the flag while the entry is unfinished
     // (under the registry lock), so no new flag can appear afterwards.
     ctx.cancelled.lock().unwrap().remove(key);
-    try_deliver(ctx, key);
+    try_deliver(ctx, key, None);
 }
 
 /// Persist for redelivery by a replacement worker; the rename
@@ -413,58 +417,49 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     }
 }
 
-/// Deliver `key`'s finished result if there is one and no other
-/// delivery is running, over the session that issued its latest
-/// assignment. An assignment that asks while a delivery is running is
-/// served by that delivery when it ends. The build is kept until the
+/// What a claimed delivery takes: build id, session, log replay.
+type Claim = (String, mpsc::Sender<WorkerMessage>, Option<LogTail>);
+
+/// Claim the delivery of `e`'s result to its latest adoption, if that
+/// adoption's assignment asked and was delivered none.
+fn claim(e: &mut ResumableBuild) -> Option<Claim> {
+    let out_tx = e.out_tx.clone()?;
+    if e.resuming || e.delivered {
+        return None;
+    }
+    e.delivering = true;
+    e.delivered = true;
+    Some((e.build_id.clone(), out_tx, e.log_tail.take()))
+}
+
+/// Deliver `key`'s finished result if there is one to its latest
+/// adoption, under its build id: once per adoption, never two at a time,
+/// and only once that adoption's assignment asked (after Resumed), which
+/// `asked`, that adoption's number, says. One that asks during a
+/// delivery is served as that delivery ends. The build is kept until the
 /// hub acknowledges the result; a failed or unacknowledged delivery is
 /// retried on the next assignment of the same key.
-pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
-    let (mut build_id, mut adoption, mut out_tx, fin, mut log_tail) = {
+pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str, asked: Option<u64>) {
+    let (fin, mut next) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
+        if asked == Some(e.adoption) {
+            e.resuming = false;
+        }
         if e.delivering {
-            e.asked_by = Some(e.adoption);
             return;
         }
-        let (Some(fin), Some(out_tx)) = (e.finished.clone(), e.out_tx.clone()) else {
+        let Some(fin) = e.finished.clone() else {
             return;
         };
-        e.delivering = true;
-        (
-            e.build_id.clone(),
-            e.adoption,
-            out_tx,
-            fin,
-            e.log_tail.take(),
-        )
+        (fin, claim(e))
     };
-    loop {
+    while let Some((build_id, out_tx, log_tail)) = next {
         // Flush any log replay first so the result arrives after the log.
         if let Some(t) = log_tail {
             t.stop();
         }
-        let result = deliver(&fin, &build_id, &out_tx);
-        let mut map = ctx.resumable.lock().unwrap();
-        // The ack may already have removed the entry; nothing to update then.
-        let next = map.get_mut(key).and_then(|e| {
-            e.delivering = false;
-            // A new run of the key may have taken the entry's place; its
-            // requests are for its own deliveries.
-            if !e.finished.as_ref().is_some_and(|f| Arc::ptr_eq(f, &fin)) {
-                return None;
-            }
-            let n = e.asked_by.take()?;
-            // Only the latest adoption is served, and none twice; a
-            // later one under the same build id is another adoption.
-            if n != e.adoption || n == adoption {
-                return None;
-            }
-            let out_tx = e.out_tx.clone()?;
-            e.delivering = true;
-            Some((e.build_id.clone(), n, out_tx, e.log_tail.take()))
-        });
-        match result {
+        match deliver(&fin, &build_id, &out_tx) {
             Ok(()) => {
                 tracing::info!(id = build_id, "build result sent, awaiting chunk request");
             }
@@ -476,7 +471,36 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
                 );
             }
         }
-        let Some(next) = next else { return };
-        (build_id, adoption, out_tx, log_tail) = next;
+        // Released or claimed anew in one step, so no other delivery
+        // starts between. The ack may already have removed the entry, or a
+        // new run of the key replaced it; nothing to update then.
+        let mut map = ctx.resumable.lock().unwrap();
+        let ours = map
+            .get_mut(key)
+            .filter(|e| (e.finished.as_ref()).is_some_and(|f| Arc::ptr_eq(f, &fin)));
+        next = ours.and_then(|e| {
+            let next = claim(e);
+            e.delivering = next.is_some();
+            next
+        });
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    /// An adoption whose assignment asked is claimed once.
+    #[test]
+    fn an_adoption_is_claimed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+        ResumableBuild::insert(&ctx, "k".into(), "b".into(), dir.path().into(), None);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut map = ctx.resumable.lock().unwrap();
+        let e = map.get_mut("k").unwrap();
+        e.out_tx = Some(tx);
+        assert!(claim(e).is_some(), "not claimed");
+        assert!(claim(e).is_none(), "claimed twice");
     }
 }

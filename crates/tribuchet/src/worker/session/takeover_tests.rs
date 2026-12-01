@@ -12,7 +12,9 @@ use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
-use super::{ResumableBuild, WorkerCtx, ack_delivery, handle_assignment, try_deliver};
+use super::{
+    ResumableBuild, WorkerCtx, ack_delivery, handle_assignment, record_finished, try_deliver,
+};
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::worker::resume::{FinishedBuild, Usage};
 
@@ -38,30 +40,59 @@ fn full_channel() -> (mpsc::Sender<WorkerMessage>, mpsc::Receiver<WorkerMessage>
     (tx, rx)
 }
 
-/// A worker that holds the finished build, adopted by the assignment
-/// "first" of the session `first_tx`.
-fn holding(dir: &Path, first_tx: &mpsc::Sender<WorkerMessage>) -> Arc<WorkerCtx> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![]);
-    let finished = FinishedBuild {
-        exit_code: 0,
+/// A build's result in `dir`, ended with `exit_code`.
+fn ended(dir: &Path, exit_code: i32) -> FinishedBuild {
+    FinishedBuild {
+        exit_code,
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
         extras: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
-    };
-    ResumableBuild::insert(&ctx, KEY.into(), String::new(), dir.into(), Some(finished));
-    assert!(ctx.adopt_assignment(&assignment("first"), first_tx));
+    }
+}
+
+/// The worker holds a run of the key, finished in `dir` with
+/// `exit_code`, in place of any before.
+fn finished_run(ctx: &Arc<WorkerCtx>, dir: &Path, exit_code: i32) {
+    let fin = Some(ended(dir, exit_code));
+    ResumableBuild::insert(ctx, KEY.into(), String::new(), dir.into(), fin);
+}
+
+/// The held build adopted by the assignment `id` of the session `tx`:
+/// that adoption's number.
+fn adopt(ctx: &Arc<WorkerCtx>, id: &str, tx: &mpsc::Sender<WorkerMessage>) -> u64 {
+    ctx.adopt_assignment(&assignment(id), tx).expect("not held")
+}
+
+/// As handle_assignment after Resumed: adoption `n`'s assignment asks
+/// for the result.
+fn ask(ctx: &Arc<WorkerCtx>, n: u64) {
+    try_deliver(ctx, KEY, Some(n));
+}
+
+/// The number of the held build's latest adoption.
+fn latest(ctx: &Arc<WorkerCtx>) -> u64 {
+    ctx.resumable.lock().unwrap()[KEY].adoption
+}
+
+/// A worker that holds the finished build, adopted by the assignment
+/// "first" of the session `first_tx`.
+fn holding(dir: &Path, first_tx: &mpsc::Sender<WorkerMessage>) -> Arc<WorkerCtx> {
+    let ctx = WorkerCtx::for_test(dir, 1, vec![]);
+    finished_run(&ctx, dir, 0);
+    adopt(&ctx, "first", first_tx);
     ctx
 }
 
-/// Begin a delivery of the held result on a thread. When this returns
-/// the delivery has read which assignment it delivers to; it ends once
-/// that session's channel has room.
+/// Begin a delivery of the held result on a thread, the latest
+/// adoption's assignment asking. When this returns the delivery has
+/// read which assignment it delivers to; it ends once that session's
+/// channel has room.
 fn begin_delivery(ctx: &Arc<WorkerCtx>) -> thread::JoinHandle<()> {
-    let deliverer = ctx.clone();
-    let delivery = thread::spawn(move || try_deliver(&deliverer, KEY));
+    let (deliverer, n) = (ctx.clone(), latest(ctx));
+    let delivery = thread::spawn(move || ask(&deliverer, n));
     let begun = Instant::now();
     while !ctx.resumable.lock().unwrap()[KEY].delivering {
         assert!(
@@ -143,7 +174,7 @@ fn a_delivery_to_the_asking_assignment_is_not_repeated() {
     let (first_tx, mut first_rx) = full_channel();
     let ctx = holding(dir.path(), &first_tx);
     let delivery = begin_delivery(&ctx);
-    try_deliver(&ctx, KEY);
+    ask(&ctx, latest(&ctx));
     let first = release(&mut first_rx, delivery);
     assert_eq!(first, ["filler", "filler", "result first"]);
 }
@@ -158,8 +189,7 @@ fn a_same_id_takeover_during_a_delivery_is_sent_the_result() {
     let ctx = holding(dir.path(), &first_tx);
     let delivery = begin_delivery(&ctx);
     let (again_tx, mut again_rx) = mpsc::channel(8);
-    assert!(ctx.adopt_assignment(&assignment("first"), &again_tx));
-    try_deliver(&ctx, KEY);
+    ask(&ctx, adopt(&ctx, "first", &again_tx));
     let first = release(&mut first_rx, delivery);
     assert_eq!(first, ["filler", "filler", "result first"]);
     assert_eq!(sent(&mut again_rx), ["result first"], "not sent again");
@@ -175,15 +205,14 @@ fn an_assignment_is_not_sent_the_result_before_it_asks() {
     let ctx = holding(dir.path(), &first_tx);
     let delivery = begin_delivery(&ctx);
     let (second_tx, mut second_rx) = mpsc::channel(8);
-    assert!(ctx.adopt_assignment(&assignment("second"), &second_tx));
-    try_deliver(&ctx, KEY);
+    ask(&ctx, adopt(&ctx, "second", &second_tx));
     let (third_tx, mut third_rx) = mpsc::channel(8);
-    assert!(ctx.adopt_assignment(&assignment("third"), &third_tx));
+    let third = adopt(&ctx, "third", &third_tx);
     let first = release(&mut first_rx, delivery);
     assert_eq!(first, ["filler", "filler", "result first"]);
     assert_eq!(sent(&mut second_rx), NONE);
     assert_eq!(sent(&mut third_rx), NONE);
-    try_deliver(&ctx, KEY);
+    ask(&ctx, third);
     assert_eq!(sent(&mut third_rx), ["result third"]);
 }
 
@@ -213,22 +242,12 @@ fn a_delivery_serves_no_request_of_a_new_run_of_its_key() {
     ack_delivery(&ctx, KEY, "first");
     let run = tempfile::tempdir().unwrap();
     let new = run.path();
-    let finished = FinishedBuild {
-        exit_code: 7,
-        usage: Usage::default(),
-        error: String::new(),
-        outputs: vec![],
-        extras: vec![],
-        dir: new.into(),
-        finished_at: Instant::now(),
-    };
-    ResumableBuild::insert(&ctx, KEY.into(), String::new(), new.into(), Some(finished));
+    finished_run(&ctx, new, 7);
     let (second_tx, mut second_rx) = full_channel();
-    assert!(ctx.adopt_assignment(&assignment("second"), &second_tx));
+    adopt(&ctx, "second", &second_tx);
     let later = begin_delivery(&ctx);
     let (third_tx, mut third_rx) = mpsc::channel(8);
-    assert!(ctx.adopt_assignment(&assignment("third"), &third_tx));
-    try_deliver(&ctx, KEY);
+    ask(&ctx, adopt(&ctx, "third", &third_tx));
     let first = release(&mut first_rx, earlier);
     let from_earlier = results(&mut third_rx);
     let second = release(&mut second_rx, later);
@@ -248,8 +267,7 @@ fn the_round_for_the_asking_assignment_keeps_the_claim() {
     let ctx = holding(dir.path(), &first_tx);
     let delivery = begin_delivery(&ctx);
     let (second_tx, mut second_rx) = full_channel();
-    assert!(ctx.adopt_assignment(&assignment("second"), &second_tx));
-    try_deliver(&ctx, KEY);
+    ask(&ctx, adopt(&ctx, "second", &second_tx));
     let mut first = sent(&mut first_rx);
     // The round has begun once it has taken the asker's log tailer; it
     // then waits for room in the second session's channel.
@@ -264,4 +282,92 @@ fn the_round_for_the_asking_assignment_keeps_the_claim() {
     assert!(claimed, "the round gave up the delivery's claim");
     assert_eq!(first, ["filler", "filler", "result first"]);
     assert_eq!(second, ["filler", "filler", "result second"]);
+}
+
+/// The hub acknowledges the build while a delivery of its result is
+/// held, and a new run of the key ends, its own delivery held too. The
+/// earlier delivery ends: the new run's stays marked as running, so no
+/// second one starts beside it.
+#[test]
+fn a_delivery_leaves_a_new_runs_entry_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first_tx, mut first_rx) = full_channel();
+    let ctx = holding(dir.path(), &first_tx);
+    let earlier = begin_delivery(&ctx);
+    ack_delivery(&ctx, KEY, "first");
+    let run = tempfile::tempdir().unwrap();
+    let new = run.path();
+    finished_run(&ctx, new, 0);
+    let (second_tx, mut second_rx) = full_channel();
+    adopt(&ctx, "second", &second_tx);
+    let later = begin_delivery(&ctx);
+    release(&mut first_rx, earlier);
+    let marked = ctx.resumable.lock().unwrap()[KEY].delivering;
+    release(&mut second_rx, later);
+    assert!(marked, "the delivery before unmarked the new run's");
+}
+
+/// A running build is adopted and ends before the assignment asks (as
+/// handle_assignment does once Resumed is sent): the result waits for
+/// the ask, and is sent once then.
+#[test]
+fn a_run_that_ends_before_its_assignment_asks_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    ResumableBuild::insert(&ctx, KEY.into(), String::new(), dir.path().into(), None);
+    let (tx, mut rx) = mpsc::channel(8);
+    let n = adopt(&ctx, "new", &tx);
+    record_finished(&ctx, KEY, ended(dir.path(), 0));
+    assert_eq!(sent(&mut rx), NONE, "sent before it asked");
+    ask(&ctx, n);
+    assert_eq!(sent(&mut rx), ["result new"], "sent after it asked");
+}
+
+/// An assignment that asks twice is sent the result once.
+#[test]
+fn an_assignment_that_asks_twice_is_sent_the_result_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    let ctx = holding(dir.path(), &tx);
+    ask(&ctx, latest(&ctx));
+    ask(&ctx, latest(&ctx));
+    assert_eq!(sent(&mut rx), ["result first"], "sent twice");
+}
+
+/// An assignment asks late, after the hub acknowledged the build and a
+/// new run of its key was adopted by another: that one is sent nothing
+/// before it asks itself. Adoption numbers are unique in the worker.
+#[test]
+fn a_late_ask_for_a_replaced_entry_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first_tx, _first_rx) = mpsc::channel(8);
+    let ctx = holding(dir.path(), &first_tx);
+    let first = latest(&ctx);
+    ack_delivery(&ctx, KEY, "first");
+    let run = tempfile::tempdir().unwrap();
+    let new = run.path();
+    finished_run(&ctx, new, 0);
+    let (second_tx, mut second_rx) = mpsc::channel(8);
+    let second = adopt(&ctx, "second", &second_tx);
+    ask(&ctx, first);
+    assert_eq!(sent(&mut second_rx), NONE, "sent before it asked");
+    ask(&ctx, second);
+    assert_eq!(sent(&mut second_rx), ["result second"]);
+}
+
+/// The run ends and its result goes to the session that launched it;
+/// the hub then assigns it again on another session, which is sent the
+/// result once it asks, whatever number its adoption got.
+#[test]
+fn a_result_sent_at_its_end_goes_to_a_later_adoption_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    ResumableBuild::insert(&ctx, KEY.into(), "launch".into(), dir.path().into(), None);
+    let (tx, mut rx) = mpsc::channel(8);
+    ctx.resumable.lock().unwrap().get_mut(KEY).unwrap().out_tx = Some(tx);
+    record_finished(&ctx, KEY, ended(dir.path(), 0));
+    assert_eq!(sent(&mut rx), ["result launch"]);
+    let (again_tx, mut again_rx) = mpsc::channel(8);
+    ask(&ctx, adopt(&ctx, "again", &again_tx));
+    assert_eq!(sent(&mut again_rx), ["result again"], "not sent");
 }

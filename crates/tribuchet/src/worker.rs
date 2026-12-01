@@ -32,7 +32,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +54,9 @@ use crate::{fsutil, rt, sd};
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
+
+/// Numbers adoptions: none twice in the worker.
+static ADOPTIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Per-process context threaded through builds.
 struct WorkerCtx {
@@ -147,18 +150,20 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's new build_id and session; true if one existed.
+    /// assignment's new build_id and session: its adoption number if
+    /// held. Nothing is delivered to it before it asks (try_deliver).
     /// A tailer streams the log to the new session from the persisted
     /// offset and keeps following it.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
-    ) -> bool {
+    ) -> Option<u64> {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
-                e.adoption += 1;
+                e.adoption = ADOPTIONS.fetch_add(1, Ordering::Relaxed);
+                (e.resuming, e.delivered) = (true, false);
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 if let Some(t) = e.log_tail.take() {
@@ -174,9 +179,9 @@ impl WorkerCtx {
                     e.dir.clone(),
                     out_tx.clone(),
                 ));
-                true
+                Some(e.adoption)
             }
-            None => false,
+            None => None,
         }
     }
 }
