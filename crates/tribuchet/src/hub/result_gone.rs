@@ -17,6 +17,7 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         replay,
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
     }
 }
