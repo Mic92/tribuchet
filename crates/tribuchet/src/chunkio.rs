@@ -18,11 +18,11 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
-/// How often each end of a worker session says something on its
-/// Control: the worker its state, the hub an empty message.
+/// How often each end of a worker session says something on each of its
+/// streams: the worker its state on its Control, else an empty message.
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
-/// Nothing on a session's Control for this long means its peer may be
+/// Nothing on a stream of a session for this long means its peer may be
 /// gone, to the hub as to the worker: the session ends.
 pub const SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 

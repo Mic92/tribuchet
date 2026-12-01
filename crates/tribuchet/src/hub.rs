@@ -290,6 +290,7 @@ impl WorkerHub for WorkerSvc {
 async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
     tokio::spawn(beat(out_tx.downgrade()));
+    tokio::spawn(beat(bulk_tx.downgrade()));
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),

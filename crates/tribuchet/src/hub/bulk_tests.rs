@@ -84,7 +84,12 @@ async fn a_tmp_dir_follows_the_first_need_on_the_session() {
     let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
     tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     settled().await;
-    assert!(from_bulk.try_recv().is_err(), "a tmp dir before the Need");
+    // Before the Need the Session carries the hub's beats alone: reading
+    // them frees its one place for anything waiting behind them.
+    let wait = Duration::from_secs(5);
+    while let Ok(Some(m)) = tokio::time::timeout(wait, from_bulk.recv()).await {
+        assert!(m.unwrap().msg.is_none(), "a tmp dir before the Need");
+    }
     let need = Need {
         build_id: "b1".into(),
         ..Default::default()
@@ -166,4 +171,59 @@ async fn a_session_ends_with_its_session_stream() {
     assert!(ended.is_ok(), "the Control outlived its Session");
     let known = state.worker_caps.lock().unwrap().len();
     assert_eq!(known, 0, "the hub still knows the worker");
+}
+
+type FromHub = mpsc::Receiver<Result<HubMessage, Status>>;
+
+/// A session of a worker that beats on its Control every HEARTBEAT, and
+/// on its Session too if `both`: what the hub sends on each.
+fn beating_session(state: Arc<HubState>, both: bool) -> (FromHub, FromHub) {
+    let register = Register {
+        worker_name: "w".into(),
+        ..Default::default()
+    };
+    let (out_tx, from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    let (bulk_tx, from_bulk) = mpsc::channel(64);
+    let (to_bulk, bulk_rx) = mpsc::channel(64);
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    tokio::spawn(worker_loop(state, register, ctl, bulk));
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(chunkio::HEARTBEAT);
+        loop {
+            tick.tick().await;
+            let mut sent = to_hub.send(WorkerMessage::default()).await;
+            if both {
+                sent = sent.and(to_bulk.send(WorkerMessage::default()).await);
+            }
+            if sent.is_err() {
+                break;
+            }
+        }
+    });
+    (from_hub, from_bulk)
+}
+
+/// The hub beats on a worker's Session as on its Control, and ends a
+/// session whose Session says nothing for WORKER_SILENCE_TIMEOUT though
+/// its Control beats; one beating on both lives on. The bound on each
+/// read ends a form that keeps the session.
+#[tokio::test(start_paused = true)]
+async fn the_hub_beats_and_ends_a_session_silent_on_its_session() {
+    let start = tokio::time::Instant::now();
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let (mut from_hub, mut from_bulk) = beating_session(state.clone(), false);
+    let m = tokio::time::timeout(2 * chunkio::HEARTBEAT, from_bulk.recv()).await;
+    let beat = matches!(m, Ok(Some(Ok(HubMessage { msg: None }))));
+    assert!(beat, "no beat on the Session: {m:?}");
+    let closed = async { while from_hub.recv().await.is_some() {} };
+    let ended = tokio::time::timeout(2 * WORKER_SILENCE_TIMEOUT, closed).await;
+    assert!(ended.is_ok(), "the session outlived its silent Session");
+    let lived = start.elapsed();
+    let silence = WORKER_SILENCE_TIMEOUT..WORKER_SILENCE_TIMEOUT + chunkio::HEARTBEAT;
+    assert!(silence.contains(&lived), "lived {lived:?}");
+    let (mut from_hub, _from_bulk) = beating_session(state, true);
+    let closed = async { while from_hub.recv().await.is_some() {} };
+    let ended = tokio::time::timeout(2 * WORKER_SILENCE_TIMEOUT, closed).await;
+    assert!(ended.is_err(), "the session ended though its Session beat");
 }

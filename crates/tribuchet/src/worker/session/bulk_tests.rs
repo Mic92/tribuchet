@@ -142,7 +142,13 @@ async fn output_chunks_take_the_bulk_channel() {
         loop {
             let m = tokio::select! {
                 m = out_rx.recv() => m.unwrap(),
-                _ = bulk_rx.recv() => break,
+                // The worker's beat on its Session is no chunk.
+                m = bulk_rx.recv() => {
+                    if is_chunk(&m.unwrap()) {
+                        break;
+                    }
+                    continue;
+                }
             };
             if is_chunk(&m) {
                 on_channel += 1;
@@ -335,4 +341,96 @@ async fn a_silent_hub_ends_the_session() {
     let ended = tokio::time::timeout(2 * chunkio::SILENCE_TIMEOUT, session).await;
     let silent = matches!(&ended, Ok(Err(e)) if e.to_string().contains("sent nothing"));
     assert!(silent, "the session lived on: {ended:?}");
+}
+
+/// An empty message on `to_worker` every HEARTBEAT, never waiting, as the
+/// hub beats, while the test holds it.
+fn hub_beats(to_worker: &mpsc::Sender<Result<HubMessage, Status>>) {
+    let tx = to_worker.downgrade();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(chunkio::HEARTBEAT);
+        loop {
+            tick.tick().await;
+            let Some(tx) = tx.upgrade() else { break };
+            drop(tx.try_send(Ok(HubMessage::default())));
+        }
+    });
+}
+
+/// How long a session lives, up to 3 x SILENCE_TIMEOUT, whose hub beats
+/// on its Control if `on[0]`, on its Session if `on[1]`, and says nothing
+/// else (its host gone: no FIN, no RST).
+async fn lives(on: [bool; 2]) -> Duration {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let (to_worker, from_hub) = mpsc::channel(1);
+    let mut inbound = hub_stream(from_hub).await;
+    let (to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
+    for (beats, tx) in on.into_iter().zip([&to_worker, &to_bulk]) {
+        if beats {
+            hub_beats(tx);
+        }
+    }
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let (bulk, _bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
+    let start = tokio::time::Instant::now();
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    drop(tokio::time::timeout(3 * chunkio::SILENCE_TIMEOUT, session).await);
+    start.elapsed()
+}
+
+/// A session whose hub says nothing on its Control, or on its Session,
+/// for SILENCE_TIMEOUT ends, as the hub ends a silent worker's; a hub
+/// beating on both keeps it. The bound ends a form that waits on.
+#[tokio::test(start_paused = true)]
+async fn a_hub_silent_on_either_stream_ends_the_session_after_its_silence() {
+    let silence = chunkio::SILENCE_TIMEOUT..chunkio::SILENCE_TIMEOUT + chunkio::HEARTBEAT;
+    for on in [[false, false], [true, false], [false, true]] {
+        let lived = lives(on).await;
+        assert!(
+            silence.contains(&lived),
+            "beating on {on:?}: lived {lived:?}"
+        );
+    }
+    let lived = lives([true, true]).await;
+    assert_eq!(
+        lived,
+        3 * chunkio::SILENCE_TIMEOUT,
+        "a beating hub's session ended"
+    );
+}
+
+/// The worker says something on its Session every HEARTBEAT, an empty
+/// message beside its heartbeat on its Control, so that the hub can take
+/// the Session's silence to mean the worker is gone. The bound on each
+/// read ends a form that says nothing.
+#[tokio::test(start_paused = true)]
+async fn the_worker_beats_on_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let (_to_worker, from_hub) = mpsc::channel(1);
+    let mut inbound = hub_stream(from_hub).await;
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let (bulk, mut bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let beats = async {
+        for _ in 0..2 {
+            let m = tokio::time::timeout(2 * chunkio::HEARTBEAT, bulk_rx.recv()).await;
+            let beat = matches!(m, Ok(Some(WorkerMessage { msg: None })));
+            assert!(beat, "no beat on the Session: {m:?}");
+        }
+    };
+    tokio::select! {
+        r = session => panic!("the session ended: {r:?}"),
+        () = beats => {}
+    }
 }

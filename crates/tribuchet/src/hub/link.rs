@@ -87,10 +87,10 @@ impl Pending {
     }
 }
 
-/// Route the session's bulk, which has no deadline: the worker's control
-/// says whether it is there.
+/// Route the session's bulk until it closes or says nothing for
+/// WORKER_SILENCE_TIMEOUT: the worker beats on it as on its Control.
 pub(super) async fn route_bulk(mut in_rx: mpsc::Receiver<WorkerMessage>, router: Router) {
-    while let Some(m) = in_rx.recv().await {
+    while let Ok(Some(m)) = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()).await {
         if let Some(m) = m.msg {
             router.route(m).await;
         }
@@ -98,10 +98,10 @@ pub(super) async fn route_bulk(mut in_rx: mpsc::Receiver<WorkerMessage>, router:
     router.close_all();
 }
 
-/// An empty message on the worker's Control every chunkio::HEARTBEAT, whose
-/// silence the worker takes to mean the hub may be gone, until the session
-/// lets go of its Control. None while the queue is full: the worker has
-/// those to read.
+/// An empty message on a stream of the worker's session every
+/// chunkio::HEARTBEAT, whose silence the worker takes to mean the hub may
+/// be gone, until the session lets go of the stream. None while the queue
+/// is full: the worker has those to read.
 pub(super) async fn beat(out_tx: mpsc::WeakSender<Result<HubMessage, Status>>) {
     let mut tick = tokio::time::interval(chunkio::HEARTBEAT);
     loop {
