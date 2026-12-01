@@ -27,6 +27,9 @@ use crate::fsutil::io_ctx;
 use crate::proto::{BuildAssignment, MAX_RESEND_ROUNDS, Need, TmpDirArchive};
 use crate::tmpdir::unpack_tmp_dir;
 
+#[cfg(test)]
+mod line_tests;
+
 /// Where staging of one build stands after a hub message.
 pub(super) enum StagingStatus {
     InProgress,
@@ -302,7 +305,11 @@ impl ActiveBuild {
                 }
                 _ => {
                     if self.claim(path) {
-                        tracing::info!(path, "taking over input another build gave up on");
+                        tracing::info!(
+                            id = self.assignment.build_id,
+                            path,
+                            "taking over input another build gave up on"
+                        );
                         need = self.need(vec![path.to_string()], Vec::new());
                     }
                 }
@@ -360,6 +367,7 @@ impl ActiveBuild {
             }
             self.resend_rounds += 1;
             tracing::warn!(
+                id = self.assignment.build_id,
                 path,
                 bad_chunks = bad.len(),
                 "staging failed import again: {e}"
