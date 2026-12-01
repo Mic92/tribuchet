@@ -47,12 +47,14 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    request. Nix derives the scratch outputs deterministically from
    the drvPath, so submissions of the same derivation hash identically:
    a matching request attaches to the in-flight build's log and result,
-   while a *different* request claiming an in-flight scratch path is
-   rejected.
-   Otherwise it queues the request for a worker matching `system` (and
-   later: required features). A system no connected worker serves is
-   rejected immediately; otherwise submitters block and Nix's max-jobs
-   bounds parallelism.
+   while a *different* request claiming an in-flight scratch path waits
+   for that build to end.
+   Otherwise it queues the request for a worker matching `system` and
+   its required features. A submission no connected worker serves is
+   declined, so Nix can build it locally, once no such worker is
+   expected: `worker-grace-secs` after the hub's start or after the
+   last one left. Otherwise submitters block and Nix's max-jobs bounds
+   parallelism.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
