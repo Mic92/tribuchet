@@ -126,6 +126,7 @@ async fn session_loop(
                     running_jobs: u32::try_from(running).unwrap_or(u32::MAX),
                     load1: loadavg1(),
                     resumable_keys: ctx.resumable_keys(),
+                    ..ctx.arbiter.frozen_by()
                 }))).await?;
                 declare_capacity(active, &ready, &env).await?;
                 continue;

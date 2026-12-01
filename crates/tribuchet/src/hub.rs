@@ -90,6 +90,7 @@ impl Drop for CapsGuard {
     fn drop(&mut self) {
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
+        self.state.frozen_by.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
         // Remember the platform so a build for it briefly waits for the
         // worker to reconnect instead of declining immediately.
@@ -173,6 +174,11 @@ async fn route_loop(
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.held.lock().unwrap().insert(worker, keys);
+            let mut frozen_by = state.frozen_by.lock().unwrap();
+            match h.leader_key.clone() {
+                Some(leader) => frozen_by.insert(worker, (leader, h.frozen_keys.clone())),
+                None => frozen_by.remove(&worker),
+            };
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
@@ -304,7 +310,7 @@ async fn worker_loop(
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
-            if let Some(job) = state.take_job_by_key(worker_id).await {
+            if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 break (job, true);
             }
             if capacity.load(Ordering::SeqCst) > 0
