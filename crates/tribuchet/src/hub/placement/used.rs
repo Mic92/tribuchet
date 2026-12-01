@@ -57,6 +57,7 @@ impl Used {
     /// Start from what `folded` holds: the build record's fold.
     pub(in crate::hub) fn set(&self, folded: Self) {
         *self.cores.lock().unwrap() = folded.cores.into_inner().unwrap();
+        *self.speed.lock().unwrap() = folded.speed.into_inner().unwrap();
     }
 
     /// A run that succeeded: its CPU time over its wall time, in

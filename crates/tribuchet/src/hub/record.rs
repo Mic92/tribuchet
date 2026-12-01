@@ -1,9 +1,10 @@
 //! The hub's build record: a SQLite file with a row for every build
 //! result that carries usage, appended to and never changed. What the
-//! hub learned of builds' cores (placement::Used) is its fold, taken
-//! as the hub starts. One writer thread commits the rows; handing it
-//! one never waits. A batch whose commit fails is dropped and counted;
-//! a crash loses the rows handed over and not yet committed.
+//! hub learned of builds' cores and workers' speeds (placement::Used)
+//! is its fold, taken as the hub starts. One writer thread commits
+//! the rows; handing it one never waits. A batch whose commit fails
+//! is dropped and counted; a crash loses the rows handed over and not
+//! yet committed.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -31,24 +32,36 @@ const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER 
     system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
     wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
     peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL)";
-const VERSION: i64 = 2;
+/// What `user_version` 3 adds to it: the worker that ran the build and
+/// whether its dispatch was quiet. A row of version 2 has neither.
+const WORKERS: &str = "ALTER TABLE result ADD COLUMN worker TEXT; \
+    ALTER TABLE result ADD COLUMN quiet INTEGER; PRAGMA user_version = 3;";
+/// The table as `user_version` 3 names it: TABLE with WORKERS' columns.
+const WIDE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
+    system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
+    wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
+    peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL, worker TEXT, quiet INTEGER)";
+const VERSION: i64 = 3;
 
 /// How long the hub's stop waits for the writer's last commit.
 const STOP: Duration = Duration::from_secs(5);
 
 /// A build's result: the unix time the hub received it, in
-/// milliseconds, its system and derivation name, and what it used.
+/// milliseconds, its system and derivation name, and what it used;
+/// the worker that ran it, and whether its dispatch was quiet.
 struct Row {
     at_ms: i64,
     system: String,
     name: String,
     exit_code: i32,
     usage: BuildUsage,
+    worker: String,
+    quiet: bool,
 }
 
 impl Row {
     /// Its values, in the order of the table's columns after `id`.
-    fn values(&self) -> (i64, &str, &str, i32, i64, i64, i64, bool) {
+    fn values(&self) -> (i64, &str, &str, i32, i64, i64, i64, bool, &str, bool) {
         let u = &self.usage;
         (
             self.at_ms,
@@ -59,6 +72,8 @@ impl Row {
             int(u.cpu_usec),
             int(u.peak_memory_bytes),
             u.oom_killed,
+            self.worker.as_str(),
+            self.quiet,
         )
     }
 }
@@ -103,20 +118,26 @@ fn release(conn: Connection, lock: File) {
 }
 
 /// What the rows of the record at `path` teach, in the order they
-/// were written: each run that succeeded, as `Used::learn` took it
-/// from its request and usage. None where the file holds nothing.
+/// were written: each run that succeeded, as `Used::ran` took it from
+/// its request, usage, worker and dispatch; `Used::learn` where the
+/// row has no worker. None where the file holds nothing.
 /// Reads only: a file that is not this record is left as it is.
 fn fold(path: &Path) -> Result<Option<Used>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let (table, ran) = if version == 2 {
+        (TABLE, "NULL, NULL")
+    } else {
+        (WIDE, "worker, quiet")
+    };
     let (entries, ours): (i64, i64) = conn.query_row(
         "SELECT count(*), count(CASE WHEN name = 'result' AND sql = ?1 THEN 1 END) \
          FROM sqlite_master",
-        [TABLE],
+        [table],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     match (version, entries, ours) {
-        (VERSION, _, 1) => {}
+        (2 | VERSION, _, 1) => {}
         (0, 0, _) => return Ok(None),
         _ => {
             return Err(err_msg(format!(
@@ -125,9 +146,10 @@ fn fold(path: &Path) -> Result<Option<Used>> {
         }
     }
     let used = Used::default();
-    let mut rows = conn.prepare(
-        "SELECT system, name, wall_ms, cpu_usec FROM result WHERE exit_code = 0 ORDER BY id",
-    )?;
+    let mut rows = conn.prepare(&format!(
+        "SELECT system, name, wall_ms, cpu_usec, {ran} FROM result \
+         WHERE exit_code = 0 ORDER BY id"
+    ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
         let count = |i: usize| -> rusqlite::Result<u64> {
@@ -144,15 +166,20 @@ fn fold(path: &Path) -> Result<Option<Used>> {
             cpu_usec: count(3)?,
             ..Default::default()
         };
-        used.learn(&req, &usage);
+        if let Some(on) = r.get::<_, Option<String>>(4)? {
+            used.ran(&req, Some(&usage), &on, r.get(5)?);
+        } else {
+            used.learn(&req, &usage);
+        }
     }
     Ok(Some(used))
 }
 
 /// The record at `path` with its writer's lock held, and its fold;
 /// None where another process holds the lock. A missing or empty file
-/// gets the table. Only once it folds is the file asked for WAL (a
-/// reader does not wait for the writer), with every commit synced.
+/// gets the table, and one of version 2 the columns of version 3.
+/// Only once it folds is the file asked for WAL (a reader does not
+/// wait for the writer), with every commit synced.
 fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -162,9 +189,11 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
     };
     let folded = if path.exists() { fold(path)? } else { None };
     let conn = Connection::open(path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if folded.is_none() {
-        let schema = format!("BEGIN; {TABLE}; PRAGMA user_version = {VERSION}; COMMIT;");
-        conn.execute_batch(&schema)?;
+        conn.execute_batch(&format!("BEGIN; {TABLE}; {WORKERS} COMMIT;"))?;
+    } else if version == 2 {
+        conn.execute_batch(&format!("BEGIN; {WORKERS} COMMIT;"))?;
     }
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
@@ -178,7 +207,7 @@ fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, dropped: &AtomicU64) {
     while let Ok(first) = rx.recv() {
         let batch: Vec<Row> = iter::once(first).chain(rx.try_iter()).collect();
         let done = conn.unchecked_transaction().and_then(|tx| {
-            let sql = "INSERT INTO result VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)";
+            let sql = "INSERT INTO result VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
             for row in &batch {
                 tx.prepare_cached(sql)?.execute(row.values())?;
             }
@@ -228,7 +257,7 @@ impl Record {
 
     /// A result of `req` with usage, from the worker named `on`: `used`
     /// learns from a run that succeeded (its speed where its dispatch
-    /// was `quiet`), and the writer is handed its row.
+    /// was `quiet`), as the fold does, and the writer is handed its row.
     /// Never waits: the channel is unbounded. A row the writer is not
     /// there to take is counted as dropped.
     pub(in crate::hub) fn result(
@@ -254,6 +283,8 @@ impl Record {
             name: name.to_owned(),
             exit_code,
             usage: *usage,
+            worker: on.to_owned(),
+            quiet,
         };
         if rows.send(row).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);

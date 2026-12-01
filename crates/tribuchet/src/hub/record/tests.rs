@@ -106,6 +106,8 @@ fn row(name: &str) -> Row {
         name: name.into(),
         exit_code: 0,
         usage: ran(3000),
+        worker: "w".into(),
+        quiet: false,
     }
 }
 
@@ -234,7 +236,8 @@ fn a_record_with_a_row_that_does_not_read_teaches_nothing() {
         closed(&record);
         assert_eq!(expected(&path, "hello-2.12"), 4000);
         let odd = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, ";
-        run(&path, &format!("{odd}{wall_ms}, 4000000, 0, 0)"));
+        let row = format!("{odd}{wall_ms}, 4000000, 0, 0, NULL, NULL)");
+        run(&path, &row);
         let before = fs::read(&path).unwrap();
         let (record, used) = opened(&path);
         assert!(!writes(&record), "{wall_ms} is read");
@@ -255,6 +258,66 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     closed(&record);
     assert_eq!(used.expect(&named("hello-2.12")), 5500);
     assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
+}
+
+/// A run of `ms` milliseconds at one core.
+fn took(ms: u64) -> BuildUsage {
+    BuildUsage {
+        wall_ms: ms,
+        cpu_usec: ms * 1000,
+        ..BuildUsage::default()
+    }
+}
+
+/// The next hub reads each worker's speed and a name's seconds as the
+/// first learned them: from the runs that succeeded, by the worker
+/// each ran on, compared only where its dispatch was quiet.
+#[test]
+fn the_next_open_folds_the_speeds_the_hub_learned() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let hello = named("hello-2.12");
+    let runs = [
+        ("a", 2000, true),
+        ("b", 4000, true),
+        ("b", 40_000, false),
+        ("a", 2000, true),
+        ("b", 4000, true),
+        ("a", 30_000, false),
+    ];
+    for (on, ms, quiet) in runs {
+        record.result(&used, &hello, 0, &took(ms), on, quiet);
+    }
+    record.result(&used, &hello, 1, &took(60_000), "a", true);
+    closed(&record);
+    let learned = (used.speed("a"), used.speed("b"), used.secs(&hello));
+    assert!(learned.0.unwrap() > learned.1.unwrap(), "{learned:?}");
+    let (next, folded) = opened(&path);
+    closed(&next);
+    let read = (folded.speed("a"), folded.speed("b"), folded.secs(&hello));
+    assert_eq!(read, learned);
+}
+
+/// A record of `user_version` 2, written before the workers' columns,
+/// folds its runs' cores and no seconds, and gains the columns as a
+/// hub takes it.
+#[test]
+fn a_record_of_version_two_gains_the_workers_columns() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
+    let old = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, 2000, \
+               8000000, 0, 0)";
+    run(&path, old);
+    let (record, used) = opened(&path);
+    let hello = named("hello-2.12");
+    assert_eq!((used.expect(&hello), used.secs(&hello)), (4000, None));
+    record.result(&used, &hello, 0, &took(3000), "a", true);
+    closed(&record);
+    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
+    let (next, folded) = opened(&path);
+    closed(&next);
+    assert_eq!(folded.secs(&hello), Some(3.0));
 }
 
 /// While one hub writes a record, another that opens it records
