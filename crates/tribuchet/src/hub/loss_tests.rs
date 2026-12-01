@@ -4,7 +4,7 @@ use super::*;
 
 use state::Replay;
 
-use crate::proto::{BuildRequest, Resumed, Started};
+use crate::proto::{BuildRequest, BuildResult, Manifest, Resumed, Started};
 
 fn job(replay: Arc<Replay>) -> Job {
     Job {
@@ -26,12 +26,16 @@ fn job(replay: Arc<Replay>) -> Job {
 
 /// Supervise `job` on a session whose worker said `said` of the build
 /// and nothing else before it was gone.
-async fn lose(state: &Arc<HubState>, job: Job, said: Option<worker_message::Msg>) {
+async fn lose(
+    state: &Arc<HubState>,
+    job: Job,
+    said: impl IntoIterator<Item = worker_message::Msg>,
+) {
     let router = Router::default();
     let in_rx = router.register(&job.id);
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let (worker_tx, worker_rx) = mpsc::channel(1);
-    if let Some(msg) = said {
+    let (worker_tx, worker_rx) = mpsc::channel(8);
+    for msg in said {
         worker_tx
             .try_send(WorkerMessage { msg: Some(msg) })
             .unwrap();
@@ -108,10 +112,11 @@ async fn losses_after_started_fail_a_build_at_the_attempt_cap() {
     assert_eq!(requeues(said).await, 2 * MAX_JOB_ATTEMPTS);
 }
 
-/// A worker that resumed the build holds a run of it.
+/// A worker that resumed the build may run it still, whatever happens
+/// to the session: such losses count in transport.
 #[tokio::test]
-async fn losses_after_resumed_fail_a_build_at_the_attempt_cap() {
-    assert_eq!(requeues(|_| Some(resumed())).await, MAX_JOB_ATTEMPTS);
+async fn losses_after_resumed_count_in_transport() {
+    assert_eq!(requeues(|_| Some(resumed())).await, MAX_TRANSPORT_LOSSES);
 }
 
 /// A dispatch that fails on a live session, before the assignment is
@@ -122,4 +127,37 @@ fn a_loss_on_a_live_session_counts_as_an_attempt() {
     let (count, cap) = loss_count(&mut job, false, false);
     *count += 1;
     assert_eq!((job.attempts, cap), (1, MAX_JOB_ATTEMPTS));
+}
+
+/// A session that ends while the result of a run that started there is
+/// delivered (the hub still asks for a chunk of `out`) says nothing
+/// about the build: the loss counts in transport.
+#[tokio::test]
+async fn a_loss_while_a_result_is_delivered_counts_in_transport() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let caps = WorkerCaps {
+        name: "w1".into(),
+        connected_at: Instant::now(),
+        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
+        max_jobs: 1,
+    };
+    let _worker = CapsGuard::new(state.clone(), caps);
+    let out = "/nix/store/00000000000000000000000000000000-o";
+    let mut job = job(Arc::default());
+    job.req.outputs = [("out".to_owned(), out.to_owned())].into();
+    let output = Manifest {
+        store_path: out.into(),
+        hashes: vec![7; 32],
+        sizes: vec![1],
+        ..Default::default()
+    };
+    let result = worker_message::Msg::Result(BuildResult {
+        build_id: "j1".into(),
+        outputs: vec![output],
+        ..Default::default()
+    });
+    lose(&state, job, [started(), result]).await;
+    let queue = state.queue.lock().await;
+    let lost = queue.front().expect("not requeued");
+    assert_eq!((lost.attempts, lost.transport_losses), (0, 1));
 }
