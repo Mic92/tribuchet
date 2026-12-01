@@ -185,7 +185,8 @@ impl ActiveBuild {
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: unix_now() + timeout.as_secs(),
+            deadline_unix: unix_now() + limit(timeout, a.timeout_secs).as_secs(),
+            max_silent_secs: a.max_silent_secs,
             agent_socket: socket.clone(),
         };
         if let Err(e) = resume.persist(&self.dir) {
@@ -259,14 +260,16 @@ pub(in crate::worker) fn supervise_agent(
     build: agents::AgentBuild,
 ) -> FinishedBuild {
     let log_path = dir.join("build.log");
+    let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
     let waiter = thread::spawn(move || build.wait_exit());
     let mut aborted: Option<String> = None;
     while !waiter.is_finished() {
         if aborted.is_none() {
-            let timed_out = (unix_now() >= st.deadline_unix).then(|| "build timed out".to_string());
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
+            let timed_out =
+                past_deadline(st.deadline_unix, unix_now()).then(|| "build timed out".to_string());
+            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out, max_silent) {
                 aborted = Some(r);
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
@@ -333,5 +336,58 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+    }
+}
+
+/// A build's limit: the lesser of the worker's own and the one its client
+/// asked for (Nix's, through attach and the hub); a 0 leaves the other.
+fn limit(own: Duration, asked: u64) -> Duration {
+    let asked = Duration::from_secs(asked);
+    if own.is_zero() || (!asked.is_zero() && asked < own) {
+        asked
+    } else {
+        own
+    }
+}
+
+/// Whether a build has run out its timeout. `deadline_unix` is its start
+/// plus the timeout, both in whole seconds of the wall clock, so the
+/// start's fraction of a second is lost: only past that second has the
+/// whole timeout run, which ends a build up to a second late, never early.
+fn past_deadline(deadline_unix: u64, now_unix: u64) -> bool {
+    now_unix > deadline_unix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build's limit is the lesser of the worker's own and its client's;
+    /// a 0 leaves the other, as from a client or hub predating the fields.
+    #[test]
+    fn a_build_is_limited_by_the_lesser_of_the_workers_and_its_clients() {
+        for (own, asked, lesser) in [
+            (600, 0, 600),
+            (600, 60, 60),
+            (60, 600, 60),
+            (0, 60, 60),
+            (0, 0, 0),
+        ] {
+            let secs = Duration::from_secs;
+            assert_eq!(limit(secs(own), asked), secs(lesser), "{own} {asked}");
+        }
+    }
+
+    /// A timeout of 5 s does not end a build before 5 s have passed,
+    /// whatever fraction of a second its builder started at, and ends it
+    /// once 6 s have.
+    #[test]
+    fn a_timeout_does_not_end_a_build_early() {
+        for start_ms in [1_000_000, 1_000_001, 1_000_500, 1_000_999] {
+            let deadline_unix = start_ms / 1000 + 5;
+            let past = |ran_ms| past_deadline(deadline_unix, (start_ms + ran_ms) / 1000);
+            assert!(!past(4_999), "ended early, started at {start_ms} ms");
+            assert!(past(6_000), "not ended, started at {start_ms} ms");
+        }
     }
 }

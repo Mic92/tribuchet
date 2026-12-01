@@ -114,12 +114,14 @@ impl WorkerCtx {
     /// max-silent-time): counters fed by a session-bound tailer freeze
     /// when the hub session drops and would kill a healthy build.
     /// `timed_out` carries the caller's deadline check (wall clock vs
-    /// the persisted unix deadline of an adopted build).
+    /// the persisted unix deadline of an adopted build), `max_silent`
+    /// the build's own max-silent-time, zero for none.
     fn abort_reason(
         &self,
         dedupe_key: &str,
         log_path: &Path,
         timed_out: Option<String>,
+        max_silent: Duration,
     ) -> Option<String> {
         let log = fs::metadata(log_path).ok();
         let silent = log
@@ -140,10 +142,10 @@ impl WorkerCtx {
                 self.max_log_size
             ));
         }
-        if !self.max_silent_time.is_zero() && silent > self.max_silent_time {
+        if !max_silent.is_zero() && silent > max_silent {
             return Some(format!(
                 "build produced no output for {}s",
-                self.max_silent_time.as_secs()
+                max_silent.as_secs()
             ));
         }
         None
