@@ -149,8 +149,8 @@ message BuildAssignment {
   bool local_networking = 13;
   // BuildRequest's limits. The worker takes the lesser of each and its
   // own; 0 (none, or from hubs predating the fields) leaves its own.
-  uint64 timeout_secs = 14;
-  uint64 max_silent_secs = 15;
+  uint64 timeout_secs = 15;
+  uint64 max_silent_secs = 16;
 }
 
 message TmpDirArchive {

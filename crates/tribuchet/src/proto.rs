@@ -50,3 +50,22 @@ impl TmpDirArchive {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::Message;
+
+    /// timeout_secs = 600 as field 15 (tag 15 << 3 | varint = 0x78;
+    /// 600 = 0xd8 0x04) and max_silent_secs = 60 as field 16
+    /// (tag 16 << 3 = 128 = 0x80 0x01; 60 = 0x3c); 14 is left for the
+    /// worker's name.
+    #[test]
+    fn build_assignment_limits_use_fields_15_and_16() {
+        const WIRE: [u8; 6] = [0x78, 0xd8, 0x04, 0x80, 0x01, 0x3c];
+        let a = BuildAssignment::decode(&WIRE[..]).unwrap();
+        assert_eq!(a.max_silent_secs, 60);
+        assert_eq!(a.timeout_secs, 600);
+        assert_eq!(a.encode_to_vec(), WIRE);
+    }
+}
