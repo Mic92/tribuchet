@@ -226,8 +226,9 @@ impl Record {
         *self.writer.lock().unwrap() = Some((tx, written));
     }
 
-    /// A result of `req` with usage: `used` learns from a run that
-    /// succeeded, as the fold does, and the writer is handed its row.
+    /// A result of `req` with usage, from the worker named `on`: `used`
+    /// learns from a run that succeeded (its speed where its dispatch
+    /// was `quiet`), and the writer is handed its row.
     /// Never waits: the channel is unbounded. A row the writer is not
     /// there to take is counted as dropped.
     pub(in crate::hub) fn result(
@@ -236,10 +237,12 @@ impl Record {
         req: &BuildRequest,
         exit_code: i32,
         usage: &BuildUsage,
+        on: &str,
+        quiet: bool,
     ) {
         let writer = self.writer.lock().unwrap();
         if exit_code == 0 {
-            used.learn(req, usage);
+            used.ran(req, Some(usage), on, quiet);
         }
         let (Some((rows, _)), Some(name)) = (writer.as_ref(), name_of(req)) else {
             return;

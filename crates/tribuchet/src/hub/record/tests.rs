@@ -132,9 +132,9 @@ fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
     let (record, used) = opened(&path);
     assert_eq!(used.expect(&named("hello-2.12")), 1000);
     for milli in [2000, 4000, 9000] {
-        record.result(&used, &named("hello-2.12"), 0, &ran(milli));
+        record.result(&used, &named("hello-2.12"), 0, &ran(milli), "w", false);
     }
-    record.result(&used, &named("hello-2.12"), 137, &ran(64_000));
+    record.result(&used, &named("hello-2.12"), 137, &ran(64_000), "w", false);
     closed(&record);
     assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
     assert_eq!(used.expect(&named("hello-2.13")), 4000);
@@ -176,7 +176,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
     };
-    record.result(&used, &named("hello-2.12"), 1, &usage);
+    record.result(&used, &named("hello-2.12"), 1, &usage, "w", false);
     closed(&record);
     let row = rows(&path).remove(0);
     assert_eq!((row.3, row.4, row.5), (i64::MAX, i64::MAX, i64::MAX));
@@ -215,7 +215,7 @@ fn a_file_of_another_schema_is_left_byte_for_byte() {
         let (record, used) = opened(&path);
         assert!(!writes(&record), "case {n} is written");
         assert_eq!(used.expect(&named("hello-2.12")), 1000, "case {n}");
-        record.result(&used, &named("hello-2.12"), 0, &ran(4000));
+        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
         closed(&record);
         assert_eq!(used.expect(&named("hello-2.12")), 4000, "case {n}");
         assert_eq!(fs::read(&path).unwrap(), before, "case {n} changed");
@@ -230,7 +230,7 @@ fn a_record_with_a_row_that_does_not_read_teaches_nothing() {
     for wall_ms in ["'soon'", "-1"] {
         let (_dir, path) = nowhere();
         let (record, used) = opened(&path);
-        record.result(&used, &named("hello-2.12"), 0, &ran(4000));
+        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
         closed(&record);
         assert_eq!(expected(&path, "hello-2.12"), 4000);
         let odd = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, ";
@@ -250,7 +250,7 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     let (_dir, path) = nowhere();
     let (record, used) = opened(&path);
     for milli in (1..=9).map(|n| n * 1000) {
-        record.result(&used, &named("hello-2.12"), 0, &ran(milli));
+        record.result(&used, &named("hello-2.12"), 0, &ran(milli), "w", false);
     }
     closed(&record);
     assert_eq!(used.expect(&named("hello-2.12")), 5500);
@@ -263,10 +263,10 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
 fn a_second_opener_records_nothing() {
     let (_dir, path) = nowhere();
     let (first, learned) = opened(&path);
-    first.result(&learned, &named("hello-2.12"), 0, &ran(4000));
+    first.result(&learned, &named("hello-2.12"), 0, &ran(4000), "w", false);
     let (second, used) = opened(&path);
     assert!(writes(&first) && !writes(&second));
-    second.result(&used, &named("other-1.0"), 0, &ran(4000));
+    second.result(&used, &named("other-1.0"), 0, &ran(4000), "w", false);
     assert_eq!(used.expect(&named("hello-2.12")), 1000);
     closed(&second);
     closed(&first);
@@ -327,19 +327,19 @@ fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
 #[test]
 fn a_row_the_writer_is_not_there_to_take_is_counted() {
     let (never_opened, used) = (Record::default(), Used::default());
-    never_opened.result(&used, &named("hello-2.12"), 0, &ran(4000));
+    never_opened.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
     assert_eq!(never_opened.dropped.load(Ordering::Relaxed), 0);
     assert!(never_opened.close().is_none());
     let (tx, rx) = mpsc::channel();
     let (record, _done) = written_to(tx);
-    record.result(&used, &BuildRequest::default(), 0, &ran(4000));
-    record.result(&used, &named("hello-2.12"), 0, &ran(4000));
+    record.result(&used, &BuildRequest::default(), 0, &ran(4000), "w", false);
+    record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
     let sent: Vec<Row> = rx.try_iter().collect();
     assert_eq!(sent.len(), 1, "a result without a name is no row");
     assert!(sent[0].at_ms > 1_700_000_000_000, "the time is now");
     assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
     drop(rx);
-    record.result(&used, &named("hello-2.12"), 0, &ran(4000));
+    record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
     assert_eq!(record.dropped.load(Ordering::Relaxed), 1);
 }
 

@@ -39,7 +39,7 @@ pub use serve::run;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Room, hand_over, quiet, wake_all};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -121,14 +121,30 @@ struct Router {
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
+    /// It was not resumed, and the session's other builds then
+    /// weighed little on the worker: its run teaches the worker's speed.
+    quiet: bool,
 }
 
 impl Router {
-    fn register(&self, build_id: &str, weight: u64) -> mpsc::Receiver<worker_message::Msg> {
+    /// `cores`: the worker's, unless it held the build before.
+    fn register(
+        &self,
+        build_id: &str,
+        weight: u64,
+        cores: Option<u32>,
+    ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let mut builds = self.builds.lock().unwrap();
-        builds.insert(build_id.to_string(), Routed { tx, weight });
+        let load: u64 = builds.values().map(|b| b.weight).sum();
+        let quiet = quiet(load, cores);
+        builds.insert(build_id.to_string(), Routed { tx, weight, quiet });
         rx
+    }
+
+    fn runs_quiet(&self, build_id: &str) -> bool {
+        let builds = self.builds.lock().unwrap();
+        builds.get(build_id).is_some_and(|b| b.quiet)
     }
 
     fn unregister(&self, build_id: &str) {
@@ -346,17 +362,17 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(register.worker_name.clone()));
 
     'outer: loop {
-        let job = loop {
+        let (job, cores) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
                 admission.lock().unwrap().sent += 1;
-                break job;
+                break (job, None);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -365,7 +381,7 @@ async fn worker_loop(
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break job;
+                break (job, register.cores);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -388,7 +404,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, state.used.expect(&job.req));
+        let in_rx = router.register(&job.id, state.used.expect(&job.req), cores);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
@@ -420,7 +436,8 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    let quiet = router.runs_quiet(&job.id);
+    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatched).await;
     router.unregister(&job.id);
     if !dispatched {
         // The worker will never count an assignment that was not sent.

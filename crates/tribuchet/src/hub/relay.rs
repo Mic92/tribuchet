@@ -37,12 +37,14 @@ pub(super) async fn send(
 }
 
 /// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    mut quiet: bool,
     dispatched: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
@@ -108,9 +110,11 @@ pub(super) async fn run_job(
         };
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
+            // restart). Its result arrives like any other. It ran under
+            // a load this dispatch did not see.
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                quiet = false;
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
@@ -131,7 +135,9 @@ pub(super) async fn run_job(
                     );
                 }
                 if let Some(u) = &res.usage {
-                    state.record.result(&state.used, req, res.exit_code, u);
+                    state
+                        .record
+                        .result(&state.used, req, res.exit_code, u, &sess.name, quiet);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
