@@ -1,6 +1,14 @@
 //! Flow policy for the fixed-output build network (`[fod-network]` in
 //! worker.toml): an ordered rule list matched against the destination
-//! of each new outbound flow, first match wins, plus a default action.
+//! of each new outbound flow, first match wins, plus a default action
+//! for public destinations. A destination that is not public, or that
+//! lies on a network one of the worker's interfaces is on, is refused
+//! unless a rule allows it.
+//!
+//! The worker itself is refused before any rule: loopback, unspecified
+//! and every address on its interfaces. presto-pasta's sockets live in
+//! the worker's network namespace, and its own loopback refusal applies
+//! only to a datapath that is given no filter.
 //!
 //! Only destinations are matched (the sandbox is the only source), and
 //! rules are IP-based on purpose: hostname rules would be enforced on
@@ -12,14 +20,22 @@
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+use nix::ifaddrs::getifaddrs;
+#[cfg(target_os = "linux")]
+use nix::sys::socket::SockaddrStorage;
+#[cfg(target_os = "linux")]
+use presto_pasta::{FlowDst, FlowFilter};
 use serde::{Deserialize, Serialize};
 
 /// `[fod-network]` section of worker.toml.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct NetPolicy {
-    /// Action when no rule matches.
+    /// Action when no rule matches a public destination.
     #[serde(default)]
     pub default: Action,
     #[serde(default)]
@@ -51,7 +67,7 @@ pub struct Rule {
     pub proto: Proto,
     /// Destination match: "any", "private", a single IP, or CIDR
     /// ("192.0.2.0/24", "2001:db8::/32").
-    /// Host loopback is unreachable regardless (presto-pasta default).
+    /// The worker itself is unreachable regardless.
     #[serde(default)]
     pub dst: Dst,
     /// Destination ports: single ("443") or range ("8000-8999");
@@ -61,16 +77,69 @@ pub struct Rule {
 }
 
 impl NetPolicy {
-    /// Decide a new flow to `ip:port` with IP protocol number `proto`.
+    /// Decide a new flow to `ip:port` with IP protocol number `proto`
+    /// from a worker whose interfaces carry the addresses `own`, each
+    /// with its network's prefix length.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn allows(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
-        let action = self
-            .rules
-            .iter()
-            .find(|r| r.matches(proto, ip, port))
-            .map_or(self.default, |r| r.action);
-        action == Action::Allow
+    pub fn allows(&self, own: &[(IpAddr, u8)], proto: u8, ip: IpAddr, port: u16) -> bool {
+        // ::ffff:a.b.c.d reaches a.b.c.d through a host socket.
+        let ip = ip.to_canonical();
+        if ip.is_loopback() || ip.is_unspecified() || own.iter().any(|&(a, _)| a == ip) {
+            return false;
+        }
+        match self.rules.iter().find(|r| r.matches(proto, ip, port)) {
+            Some(r) => r.action == Action::Allow,
+            None => self.default == Action::Allow && is_public(ip) && !on_link(own, ip),
+        }
     }
+
+    /// The filter handed to presto-pasta, which calls it for every new
+    /// flow except DNS to its gateway. `own` is read per flow (SLAAC and
+    /// DHCP change addresses while a build runs); unreadable, the flow
+    /// is refused.
+    #[cfg(target_os = "linux")]
+    pub fn flow_filter(
+        self,
+        own: impl Fn() -> Option<Vec<(IpAddr, u8)>> + Send + Sync + 'static,
+    ) -> FlowFilter {
+        Arc::new(move |d: &FlowDst| {
+            own().is_some_and(|own| self.allows(&own, d.proto, d.ip, d.port))
+        })
+    }
+}
+
+/// Addresses on the interfaces of this network namespace with their
+/// netmasks' prefix lengths (a full-length prefix without a netmask).
+#[cfg(target_os = "linux")]
+pub fn own_addresses() -> Option<Vec<(IpAddr, u8)>> {
+    let ip = |s: &SockaddrStorage| match (s.as_sockaddr_in(), s.as_sockaddr_in6()) {
+        (Some(a), _) => Some(IpAddr::V4(a.ip())),
+        (_, Some(a)) => Some(IpAddr::V6(a.ip())),
+        _ => None,
+    };
+    let own = getifaddrs().ok()?.filter_map(|i| {
+        let addr = ip(i.address.as_ref()?)?;
+        let prefix = prefix_len(addr, i.netmask.as_ref().and_then(ip));
+        Some((addr, u8::try_from(prefix).ok()?))
+    });
+    Some(own.collect())
+}
+
+/// Prefix length of a netmask; a full-length prefix without one.
+#[cfg(target_os = "linux")]
+fn prefix_len(addr: IpAddr, netmask: Option<IpAddr>) -> u32 {
+    match netmask {
+        Some(IpAddr::V4(m)) => u32::from(m).count_ones(),
+        Some(IpAddr::V6(m)) => u128::from(m).count_ones(),
+        None if addr.is_ipv4() => 32,
+        None => 128,
+    }
+}
+
+/// On a network one of the worker's interfaces is on: a LAN peer or a
+/// router, also where its address is globally routable.
+fn on_link(own: &[(IpAddr, u8)], ip: IpAddr) -> bool {
+    own.iter().any(|&(net, len)| cidr_contains(net, len, ip))
 }
 
 impl Rule {
@@ -263,17 +332,146 @@ serde_via_str!(PortRange, "a port or port range");
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::sync::Mutex;
+
     use super::*;
 
     fn policy(toml: &str) -> NetPolicy {
         toml::from_str(toml).unwrap()
     }
 
+    /// A worker at 10.0.0.5/24, 203.0.113.5/24 and 2001:db8:1::5/64.
+    fn own() -> Vec<(IpAddr, u8)> {
+        vec![
+            ("10.0.0.5".parse().unwrap(), 24),
+            ("203.0.113.5".parse().unwrap(), 24),
+            ("2001:db8:1::5".parse().unwrap(), 64),
+        ]
+    }
+
+    fn allows(p: &NetPolicy, ip: &str) -> bool {
+        p.allows(&own(), 6, ip.parse().unwrap(), 443)
+    }
+
     #[test]
-    fn default_policy_allows_everything() {
+    fn the_worker_itself_is_refused_whatever_the_rules_say() {
+        let p = policy(
+            r#"
+            [[rules]]
+            action = "allow"
+            dst = "any"
+            "#,
+        );
+        for ip in [
+            "127.0.0.1",
+            "127.9.9.9",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "10.0.0.5",
+            "::ffff:10.0.0.5",
+            "203.0.113.5",
+            "2001:db8:1::5",
+        ] {
+            assert!(!allows(&p, ip), "{ip}");
+        }
+        // its neighbours are the rule's to decide
+        for ip in ["10.0.0.6", "203.0.113.6", "2001:db8:1::6"] {
+            assert!(allows(&p, ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn without_a_rule_only_a_public_destination_gets_the_default() {
         let p = NetPolicy::default();
-        assert!(p.allows(6, "93.184.216.34".parse().unwrap(), 443));
-        assert!(p.allows(17, "::1".parse().unwrap(), 53));
+        for ip in ["93.184.216.34", "2606:4700::1111"] {
+            assert!(allows(&p, ip), "{ip}");
+        }
+        for ip in [
+            "10.1.2.3",
+            "::ffff:10.1.2.3",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "224.0.0.1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(!allows(&p, ip), "{ip}");
+        }
+        // public by class, but on a network the worker is on
+        for ip in ["203.0.113.6", "2001:db8:1::6"] {
+            assert!(!allows(&p, ip), "{ip}");
+        }
+        let deny = policy(r#"default = "deny""#);
+        assert!(!allows(&deny, "93.184.216.34"));
+    }
+
+    #[test]
+    fn a_rule_opens_what_the_default_refuses() {
+        let p = policy(
+            r#"
+            [[rules]]
+            action = "allow"
+            dst = "private"
+
+            [[rules]]
+            action = "allow"
+            dst = "203.0.113.0/24"
+            "#,
+        );
+        assert!(allows(&p, "10.1.2.3"));
+        assert!(allows(&p, "203.0.113.6"));
+        // `private` is a class of addresses: not the worker's public network
+        assert!(!allows(&p, "2001:db8:1::6"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_filter_reads_the_workers_addresses_for_every_flow() {
+        let p = policy(
+            r#"
+            [[rules]]
+            action = "allow"
+            dst = "any"
+            "#,
+        );
+        let own = Arc::new(Mutex::new(Some(Vec::new())));
+        let read = Arc::clone(&own);
+        let filter = p.flow_filter(move || read.lock().unwrap().clone());
+        let flow = |ip: &str| FlowDst {
+            proto: 6,
+            ip: ip.parse().unwrap(),
+            port: 443,
+        };
+        assert!(filter(&flow("10.0.0.5")));
+        *own.lock().unwrap() = Some(vec![("10.0.0.5".parse().unwrap(), 24)]);
+        assert!(!filter(&flow("10.0.0.5")));
+        assert!(filter(&flow("93.184.216.34")));
+        // addresses that cannot be read refuse every flow
+        *own.lock().unwrap() = None;
+        assert!(!filter(&flow("93.184.216.34")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn own_addresses_carry_their_prefix_lengths() {
+        let own = own_addresses().unwrap();
+        let lo = ("127.0.0.1".parse().unwrap(), 8);
+        assert!(own.contains(&lo), "{own:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_netmask_gives_its_prefix_length() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (v4, v6) = (ip("10.0.0.5"), ip("2001:db8:1::5"));
+        assert_eq!(prefix_len(v4, Some(ip("255.255.255.0"))), 24);
+        assert_eq!(prefix_len(v6, Some(ip("ffff:ffff:ffff:ffff::"))), 64);
+        assert_eq!(prefix_len(v4, None), 32);
+        assert_eq!(prefix_len(v6, None), 128);
     }
 
     #[test]
@@ -295,12 +493,12 @@ mod tests {
         );
         let ip: IpAddr = "192.0.2.7".parse().unwrap();
         // first rule matches before the specific deny
-        assert!(p.allows(6, ip, 443));
-        assert!(p.allows(6, ip, 8500));
+        assert!(p.allows(&[], 6, ip, 443));
+        assert!(p.allows(&[], 6, ip, 8500));
         // wrong port, wrong proto, or outside the CIDR fall through
-        assert!(!p.allows(6, ip, 80));
-        assert!(!p.allows(17, ip, 443));
-        assert!(!p.allows(6, "192.0.3.1".parse().unwrap(), 443));
+        assert!(!p.allows(&[], 6, ip, 80));
+        assert!(!p.allows(&[], 17, ip, 443));
+        assert!(!p.allows(&[], 6, "192.0.3.1".parse().unwrap(), 443));
     }
 
     #[test]
@@ -318,16 +516,16 @@ mod tests {
             ports = ["25"]
             "#,
         );
-        assert!(!p.allows(6, "10.1.2.3".parse().unwrap(), 80));
-        assert!(!p.allows(6, "127.0.0.1".parse().unwrap(), 80));
-        assert!(!p.allows(6, "fd00::1".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "10.1.2.3".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "127.0.0.1".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "fd00::1".parse().unwrap(), 80));
         // IPv4-mapped IPv6 addresses classify by their embedded IPv4.
-        assert!(!p.allows(6, "::ffff:10.1.2.3".parse().unwrap(), 80));
-        assert!(!p.allows(6, "::ffff:127.0.0.1".parse().unwrap(), 80));
-        assert!(p.allows(6, "::ffff:93.184.216.34".parse().unwrap(), 80));
-        assert!(!p.allows(6, "2001:db8::5".parse().unwrap(), 25));
-        assert!(p.allows(6, "2001:db8::5".parse().unwrap(), 443));
-        assert!(p.allows(6, "93.184.216.34".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "::ffff:10.1.2.3".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "::ffff:127.0.0.1".parse().unwrap(), 80));
+        assert!(p.allows(&[], 6, "::ffff:93.184.216.34".parse().unwrap(), 80));
+        assert!(!p.allows(&[], 6, "2001:db8::5".parse().unwrap(), 25));
+        assert!(p.allows(&[], 6, "2001:db8::5".parse().unwrap(), 443));
+        assert!(p.allows(&[], 6, "93.184.216.34".parse().unwrap(), 80));
     }
 
     #[test]

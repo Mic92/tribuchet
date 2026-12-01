@@ -268,6 +268,17 @@ fn build_fod() {
         "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9999'",
         30,
     );
+    // A service on every address of the worker: the worker reaches it by
+    // each of its own addresses, the sandbox must not.
+    succeed(
+        Node::Worker,
+        "systemd-run --unit=ownsrv python3 -m http.server 9998 --bind ::",
+    );
+    wait_until_succeeds(
+        Node::Worker,
+        "for a in $(hostname -I); do (exec 3<>/dev/tcp/$a/9998) || exit 1; done",
+        30,
+    );
 
     // A second hub listener on a port the worker's fod-network policy
     // denies; reachable from the worker's host netns, not the sandbox.
