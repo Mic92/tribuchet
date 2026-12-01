@@ -91,6 +91,26 @@ async fn build_goes_elsewhere_once_the_grace_ends() {
     assert!(state.take_job(&caps("w2"), other.id).await.is_some());
 }
 
+/// On the paused clock, moved on past the machine's before the hub
+/// starts: a window not read off that clock opens or ends wrongly.
+#[tokio::test(start_paused = true)]
+async fn windows_end_by_tokio_clock() {
+    let grace = Duration::from_mins(30);
+    tokio::time::advance(2 * grace).await;
+    let hub = HubState::for_test(grace);
+    let seen = || {
+        let s = hub.servability("x86_64-linux", &[]);
+        matches!(s, state::Servability::ExpectedBy(_))
+    };
+    assert!(seen(), "startup window not open at start");
+    tokio::time::advance(grace).await;
+    assert!(!seen(), "startup window still open a grace later");
+    hub.record_departed(caps("w1"));
+    assert!(seen(), "departed worker's platform not awaited");
+    tokio::time::advance(grace).await;
+    assert!(!seen(), "departed worker's platform awaited a grace later");
+}
+
 /// The worker came back without the build (it was still staging):
 /// no reason to keep it from the others any longer.
 #[tokio::test]

@@ -94,7 +94,8 @@ pub(super) struct HubState {
     pub(super) worker_grace: Duration,
     /// Hub start time and the capabilities of workers whose session
     /// ended: together they tell `expected_deadline` which platforms are
-    /// still worth waiting for after a restart or a worker drop.
+    /// still worth waiting for after a restart or a worker drop. Both on
+    /// tokio's clock, the machine's unless a test pauses it.
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     /// worker id -> dedupe keys it can resume
@@ -186,7 +187,7 @@ impl HubState {
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
-            started_at: Instant::now(),
+            started_at: tokio::time::Instant::now().into_std(),
             departed: StdMutex::default(),
             held: StdMutex::default(),
             caps_changed: Notify::default(),
@@ -227,7 +228,7 @@ impl HubState {
     /// platform it served waits for it to reconnect rather than
     /// declining at once.
     pub(super) fn record_departed(&self, caps: WorkerCaps) {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let mut departed = self.departed.lock().unwrap();
         // Prune here: expected_deadline() only runs for unservable
         // submissions, so a healthy fleet would otherwise accumulate
@@ -253,7 +254,7 @@ impl HubState {
     }
 
     fn expected_deadline(&self, system: &str, features: &[String]) -> Option<Instant> {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         // During the startup window no worker has re-registered yet, so
         // every platform is awaited; afterwards only one a worker served
         // until it dropped within the reconnect window (reload/crash).
