@@ -342,6 +342,10 @@ pub(super) struct ResumeState {
     /// When the build runs out its time; none where the worker set no
     /// limit.
     pub(super) deadline_unix: Option<u64>,
+    /// The client's max-silent-time (BuildAssignment's); absent from a
+    /// state persisted before it, 0.
+    #[serde(default)]
+    pub(super) max_silent_secs: u64,
     /// Socket of the agent that owns the build, for re-adoption.
     pub(super) agent_socket: PathBuf,
 }
@@ -527,6 +531,7 @@ mod tests {
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
             deadline_unix: Some(7),
+            max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
         };
         st.persist(dir.path()).unwrap();
@@ -538,5 +543,13 @@ mod tests {
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, Some(7));
         assert!(json.contains(r#""deadline_unix":7,"#), "{json}");
+        assert_eq!(back.max_silent_secs, 60);
+        // A state persisted before the field existed is one without it.
+        let old = json.replace(r#""max_silent_secs":60,"#, "");
+        assert_ne!(old, json);
+        let BuildState::Running(back) = serde_json::from_str(&old).unwrap() else {
+            panic!("expected Running");
+        };
+        assert_eq!(back.max_silent_secs, 0);
     }
 }

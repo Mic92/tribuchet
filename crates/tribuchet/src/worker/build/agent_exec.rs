@@ -30,6 +30,9 @@ use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
 use crate::worker::{WorkerCtx, agents, sandbox};
 
+#[cfg(test)]
+mod wait_note_tests;
+
 impl ActiveBuild {
     /// Lease a per-uid agent and run the build there. The agent
     /// unpacks the tmp dir into its own scratch dir, confines and owns
@@ -138,14 +141,16 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let (socket, build) = self.ctx.agents.start(
+        let started = self.ctx.agents.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
             || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
             || self.tell_waiting(),
-        )?;
+        );
+        self.ctx.wait_for_agent(&a.dedupe_key, false);
+        let (socket, build) = started?;
         drop(log_w);
         tracing::info!(
             id = a.build_id,
@@ -182,7 +187,8 @@ impl ActiveBuild {
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: deadline_at(unix_now(), timeout),
+            deadline_unix: deadline_at(unix_now(), timeout, a.timeout_secs),
+            max_silent_secs: a.max_silent_secs,
             agent_socket: socket.clone(),
         };
         if let Err(e) = resume.persist(&self.dir) {
@@ -195,10 +201,12 @@ impl ActiveBuild {
         Ok(fin)
     }
 
-    /// No agent is free or reachable: say so.
+    /// No agent is free or reachable: say so, here and to the client,
+    /// once to each session that holds the build while it waits.
     fn tell_waiting(&self) {
         let a = &self.assignment;
         tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
+        self.ctx.wait_for_agent(&a.dedupe_key, true);
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
@@ -244,13 +252,20 @@ impl ActiveBuild {
     }
 }
 
-/// When a build started at `now_unix` has run out the worker's
-/// `timeout`; none where the worker sets no limit.
-fn deadline_at(now_unix: u64, timeout: Option<Duration>) -> Option<u64> {
-    timeout.map(|t| now_unix + t.as_secs())
+/// When a build started at `now_unix` has run out its time: the lesser
+/// of the worker's `timeout` and the one its client asked for (`asked`,
+/// 0 for none); none where neither sets one.
+fn deadline_at(now_unix: u64, timeout: Option<Duration>, asked: u64) -> Option<u64> {
+    let asked = Some(Duration::from_secs(asked)).filter(|a| !a.is_zero());
+    let lesser = match (timeout, asked) {
+        (Some(own), Some(asked)) => Some(own.min(asked)),
+        (own, asked) => own.or(asked),
+    };
+    lesser.map(|t| now_unix + t.as_secs())
 }
 
 /// Whether a build has run out its time; never without a deadline.
+#[cfg(test)]
 fn ran_out(deadline_unix: Option<u64>, now_unix: u64) -> bool {
     deadline_unix.is_some_and(|d| now_unix >= d)
 }
@@ -278,15 +293,18 @@ pub(in crate::worker) fn supervise_agent(
     build: agents::AgentBuild,
 ) -> FinishedBuild {
     let log_path = dir.join("build.log");
+    let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
     let waiter = thread::spawn(move || build.wait_exit());
     let mut aborted: Option<String> = None;
     while !waiter.is_finished() {
         if aborted.is_none() {
-            let timed_out =
-                ran_out(st.deadline_unix, unix_now()).then(|| "build timed out".to_string());
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
+            let timed_out = st
+                .deadline_unix
+                .is_some_and(|d| past_deadline(d, unix_now()))
+                .then(|| "build timed out".to_string());
+            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out, max_silent) {
                 aborted = Some(r);
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
@@ -352,5 +370,58 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+    }
+}
+
+/// A build's limit: the lesser of the worker's own and the one its client
+/// asked for (Nix's, through attach and the hub); a 0 leaves the other.
+fn limit(own: Duration, asked: u64) -> Duration {
+    let asked = Duration::from_secs(asked);
+    if own.is_zero() || (!asked.is_zero() && asked < own) {
+        asked
+    } else {
+        own
+    }
+}
+
+/// Whether a build has run out its timeout. `deadline_unix` is its start
+/// plus the timeout, both in whole seconds of the wall clock, so the
+/// start's fraction of a second is lost: only past that second has the
+/// whole timeout run, which ends a build up to a second late, never early.
+fn past_deadline(deadline_unix: u64, now_unix: u64) -> bool {
+    now_unix > deadline_unix
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build's limit is the lesser of the worker's own and its client's;
+    /// a 0 leaves the other, as from a client or hub predating the fields.
+    #[test]
+    fn a_build_is_limited_by_the_lesser_of_the_workers_and_its_clients() {
+        for (own, asked, lesser) in [
+            (600, 0, 600),
+            (600, 60, 60),
+            (60, 600, 60),
+            (0, 60, 60),
+            (0, 0, 0),
+        ] {
+            let secs = Duration::from_secs;
+            assert_eq!(limit(secs(own), asked), secs(lesser), "{own} {asked}");
+        }
+    }
+
+    /// A timeout of 5 s does not end a build before 5 s have passed,
+    /// whatever fraction of a second its builder started at, and ends it
+    /// once 6 s have.
+    #[test]
+    fn a_timeout_does_not_end_a_build_early() {
+        for start_ms in [1_000_000, 1_000_001, 1_000_500, 1_000_999] {
+            let deadline_unix = start_ms / 1000 + 5;
+            let past = |ran_ms| past_deadline(deadline_unix, (start_ms + ran_ms) / 1000);
+            assert!(!past(4_999), "ended early, started at {start_ms} ms");
+            assert!(past(6_000), "not ended, started at {start_ms} ms");
+        }
     }
 }

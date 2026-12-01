@@ -297,7 +297,9 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let mut sess = WorkerSession::new();
+    sess.worker.clone_from(&register.worker_name);
+    let sess = Arc::new(sess);
 
     'outer: loop {
         let job = loop {
@@ -305,7 +307,7 @@ async fn worker_loop(
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
-            if let Some(job) = state.take_job_by_key(worker_id).await {
+            if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 break job;
             }
             if capacity.load(Ordering::SeqCst) > 0

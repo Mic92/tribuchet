@@ -35,7 +35,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,12 +54,15 @@ use crate::config::WorkerConfig;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
+use crate::proto::{BuildAssignment, LogChunk, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
+
+/// The numbers of waits for an agent and their takeovers, none given twice.
+static WAITS: AtomicU64 = AtomicU64::new(1);
 
 /// Per-process context threaded through builds.
 struct WorkerCtx {
@@ -118,12 +121,14 @@ impl WorkerCtx {
     /// max-silent-time): counters fed by a session-bound tailer freeze
     /// when the hub session drops and would kill a healthy build.
     /// `timed_out` carries the caller's deadline check (wall clock vs
-    /// the persisted unix deadline of an adopted build).
+    /// the persisted unix deadline of an adopted build), `max_silent`
+    /// the build's own max-silent-time, zero for none.
     fn abort_reason(
         &self,
         dedupe_key: &str,
         log_path: &Path,
         timed_out: Option<String>,
+        max_silent: Duration,
     ) -> Option<String> {
         let log = fs::metadata(log_path).ok();
         let silent = log
@@ -144,10 +149,10 @@ impl WorkerCtx {
                 self.max_log_size
             ));
         }
-        if !self.max_silent_time.is_zero() && silent > self.max_silent_time {
+        if !max_silent.is_zero() && silent > max_silent {
             return Some(format!(
                 "build produced no output for {}s",
-                self.max_silent_time.as_secs()
+                max_silent.as_secs()
             ));
         }
         None
@@ -177,6 +182,15 @@ impl WorkerCtx {
                     // registry lock held right here.
                     t.done.store(true, Ordering::Relaxed);
                 }
+                // A session taking over a waiting build is told of the
+                // wait, under a new number: a note still pending for the
+                // session before is not. Telling spawns a task: this runs
+                // in a tokio runtime.
+                e.worker_name.clone_from(&a.worker_name);
+                if e.waiting_for_agent {
+                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
+                }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),
                     a.dedupe_key.clone(),
@@ -189,6 +203,59 @@ impl WorkerCtx {
             None => false,
         }
     }
+
+    /// Mark the build keyed `key` as waiting for a build agent, or not,
+    /// numbering the entry anew. A wait that starts is told to the
+    /// session the registry holds the build for, under its build id: not
+    /// the launching session, which a takeover may have replaced before
+    /// the wait; adopt_assignment tells each later one. Both decide under
+    /// the registry lock. A start runs in a tokio runtime (tell_wait).
+    fn wait_for_agent(self: &Arc<Self>, key: &str, waiting: bool) {
+        if let Some(e) = self.resumable.lock().unwrap().get_mut(key) {
+            e.waiting_for_agent = waiting;
+            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = e.out_tx.as_ref().filter(|_| waiting) {
+                self.tell_wait(key, e.wait, tx);
+            }
+        }
+    }
+
+    /// Tell session `tx` once, off the registry lock, that the build keyed
+    /// `key` waits for an agent: a full session holds up neither the build
+    /// nor its cancel and is told once it has room, unless the entry's
+    /// number moved on from `wait` or another session holds the build. A
+    /// closed session never: its end drops the receiver and ends the task.
+    fn tell_wait(self: &Arc<Self>, key: &str, wait: u64, tx: &mpsc::Sender<WorkerMessage>) {
+        let (ctx, key, tx) = (self.clone(), key.to_owned(), tx.clone());
+        tokio::spawn(async move {
+            let Ok(room) = tx.reserve().await else {
+                return;
+            };
+            let map = ctx.resumable.lock().unwrap();
+            let held =
+                |e: &&ResumableBuild| (e.out_tx.as_ref()).is_some_and(|t| t.same_channel(&tx));
+            if let Some(e) = map.get(&key).filter(|e| e.wait == wait).filter(held) {
+                room.send(waiting_note(e));
+            }
+        });
+    }
+}
+
+/// The note on a build's wait for a build agent, for the session in the
+/// registry entry `e`, naming the worker as the hub knows it.
+fn waiting_note(e: &ResumableBuild) -> WorkerMessage {
+    let name = if e.worker_name.is_empty() {
+        hostname()
+    } else {
+        e.worker_name.clone()
+    };
+    let data = format!(
+        "tribuchet: no build agent on worker {name} is free or reachable; waiting for one\n"
+    );
+    msg(worker_message::Msg::Log(LogChunk {
+        build_id: e.build_id.clone(),
+        data: data.into_bytes(),
+    }))
 }
 
 /// 1-minute load average for the heartbeat; informational only, the
