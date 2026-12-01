@@ -415,10 +415,14 @@ async fn a_take_by_key_wakes_the_others_too() {
 /// A session is weighed by the cores its worker registered and by the
 /// builds its own router holds: m, with 2 cores and the build it
 /// resumed, would be fuller than a younger session with two builds on
-/// 4 cores, which is left the next build.
+/// 4 cores, which is left the next build. The record has its dispatch
+/// of the build it resumed as resumed.
 #[tokio::test(start_paused = true)]
 async fn a_session_is_weighed_by_the_cores_its_worker_registered() {
     let state = hub();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("record.sqlite");
+    state.record.open(&path, &state.used);
     let resumed = queue(&state, 0).await;
     let register = Register {
         caps: vec![SystemCaps {
@@ -441,6 +445,11 @@ async fn a_session_is_weighed_by_the_cores_its_worker_registered() {
     let _clients = [resumed, queue(&state, 1).await];
     assert!(take(&state, &a).await.is_none());
     assert!(woken(&y), "weighed by other cores or builds than its own");
+    drop(state.record.close().unwrap().await);
+    let sql = "SELECT resumed FROM dispatch WHERE key = 'k0'";
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let was: bool = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(was, "its dispatch is not recorded as resumed");
 }
 
 /// The first build's client reads nothing and its channel is full, so

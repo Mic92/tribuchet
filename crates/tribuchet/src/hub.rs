@@ -40,6 +40,7 @@ pub use serve::run;
 use crate::errors::{Result, chain};
 use metrics::Metrics;
 use placement::{Room, hand_over, wake_all};
+use record::{Dispatched, Of};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -157,6 +158,9 @@ struct Admission {
     /// The one build `free` held beyond the worker's free slots at its
     /// last declaration. A worker that does not tell them has none.
     lookahead: Option<u32>,
+    /// The last declaration's capacity and assignments, for the record.
+    capacity: u32,
+    assignments: Option<u64>,
 }
 
 impl Admission {
@@ -171,6 +175,7 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
         self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
+        (self.capacity, self.assignments) = (r.capacity, r.assignments);
     }
 
     /// Build slots with no build in them or on its way to them.
@@ -349,14 +354,14 @@ async fn worker_loop(
     let sess = Arc::new(WorkerSession::new());
 
     'outer: loop {
-        let job = loop {
+        let (job, resumed) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
                 admission.lock().unwrap().sent += 1;
-                break job;
+                break (job, true);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -365,7 +370,7 @@ async fn worker_loop(
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break job;
+                break (job, false);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -381,6 +386,21 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
+        let expect = state.used.expect(&job.req);
+        let dispatched = {
+            let a = admission.lock().unwrap();
+            Dispatched {
+                resumed,
+                capacity: a.capacity,
+                assignments: a.assignments,
+                free: a.free,
+                sent: a.sent,
+                expect,
+                cores: register.cores,
+            }
+        };
+        let (of, worker) = (Of::new(&job), &register.worker_name);
+        state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
         let told = job.replay.publish(told);

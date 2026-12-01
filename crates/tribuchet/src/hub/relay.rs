@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::metrics::Metrics;
+use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
@@ -129,9 +130,8 @@ pub(super) async fn run_job(
                         oom_killed = u.oom_killed,
                         "build usage"
                     );
-                }
-                if let Some(u) = &res.usage {
-                    state.record.result(&state.used, req, res.exit_code, u);
+                    let of = &Of::new(job);
+                    state.record.result(&state.used, req, res.exit_code, u, of);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
