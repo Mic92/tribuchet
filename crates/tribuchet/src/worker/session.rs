@@ -245,7 +245,7 @@ async fn advance_staging(
 /// executing: flag its dedupe key for the supervising loop. The key
 /// is the stable identity, the build_id the hub knows may predate a
 /// concurrent resume.
-async fn handle_cancel(
+pub(super) async fn handle_cancel(
     c: CancelBuild,
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
@@ -262,9 +262,15 @@ async fn handle_cancel(
         // set while holding the registry lock so a build finishing
         // concurrently in record_finished cannot slip between the
         // check and the insert.
-        let map = ctx.resumable.lock().unwrap();
-        if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
+        let mut map = ctx.resumable.lock().unwrap();
+        // A run already cancelled gets no second flag, which an assignment
+        // would void to adopt the run its kill ends (adopt_assignment).
+        let open = |e: &&mut ResumableBuild| e.finished.is_none() && !e.cancelled;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(open) {
+            e.cancelled = true;
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
+            // A build held for its agent fails at once (resume::held).
+            e.wake();
         }
     }
     Ok(())
@@ -359,10 +365,13 @@ fn launch_build(
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
             finished: None,
+            adopting: false,
+            adopt_call: None,
             delivering: false,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
+            cancelled: false,
         },
     );
     tokio::task::spawn_blocking(move || {

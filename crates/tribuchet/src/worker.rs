@@ -166,6 +166,17 @@ impl WorkerCtx {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
+                // A Cancel its loop has not taken is void: the run goes on
+                // for this assignment. One it took is a kill on its way: the
+                // key runs anew, and record_finished removes the run's dir.
+                // A held build's is void too: it is killed only once its agent
+                // answers, and the run is still this assignment's then.
+                let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
+                if e.cancelled && !voided && !e.adopting {
+                    map.remove(&a.dedupe_key);
+                    return false;
+                }
+                e.cancelled = false;
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 if let Some(t) = e.log_tail.take() {

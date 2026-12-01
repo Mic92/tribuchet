@@ -2,6 +2,7 @@
 //! does not answer it within AGENT_ANSWER is held, and the worker's
 //! start goes on.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,8 +15,10 @@ use sandbox_proto::framing;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc as tokio_mpsc;
 
-use super::{FinishedBuild, ResumeState, adopt_builds};
+use super::{FinishedBuild, ResumableBuild, ResumeState, adopt_builds};
+use crate::proto::{BuildAssignment, BuildResult, CancelBuild, WorkerMessage, worker_message};
 use crate::sockpath;
+use crate::worker::session::handle_cancel;
 use crate::worker::{WorkerCtx, sandbox, unix_now};
 
 /// Ends a form that would wait for ever. No passing test waits it out.
@@ -307,4 +310,164 @@ fn every_agent_is_asked_at_once() {
     let (a, b) = fin(&ctx).unwrap();
     assert_eq!((a.exit_code, a.error.as_str()), (0, ""));
     assert_eq!((b.exit_code, b.error.as_str()), (0, ""));
+}
+
+/// The session of a held build and the two Adopt calls it was asked,
+/// kept open: the one given up at the start, and the hold's own.
+type Held = (tokio_mpsc::Receiver<WorkerMessage>, [UnixStream; 2]);
+
+/// A held build its session waits on, the hold's call kept for a cancel.
+fn held_for(ctx: &Arc<WorkerCtx>, calls: &Calls) -> Held {
+    start(ctx);
+    let (out_tx, out_rx) = tokio_mpsc::channel(16);
+    ctx.resumable.lock().unwrap().get_mut("k").unwrap().out_tx = Some(out_tx);
+    let asked_twice = [asked(calls), asked(calls)];
+    until(ctx, "the held build's call kept", |ctx| {
+        ctx.resumable.lock().unwrap()["k"].adopt_call.is_some()
+    });
+    (out_rx, asked_twice)
+}
+
+/// The hub's Cancel of the build "b", as its session hands it on.
+fn cancel(ctx: &Arc<WorkerCtx>) {
+    let c = CancelBuild {
+        build_id: "b".into(),
+        dedupe_key: "k".into(),
+    };
+    let (tx, _rx) = tokio_mpsc::channel(1);
+    let rt = Runtime::new().unwrap();
+    rt.block_on(handle_cancel(c, &mut HashMap::new(), &tx, ctx))
+        .unwrap();
+}
+
+/// The verdict the session got; fails after BOUND.
+fn verdict(rx: &mut tokio_mpsc::Receiver<WorkerMessage>) -> BuildResult {
+    let since = Instant::now();
+    loop {
+        let got = rx.try_recv().ok().and_then(|m| m.msg);
+        if let Some(worker_message::Msg::Result(r)) = got {
+            return r;
+        }
+        assert!(since.elapsed() < BOUND, "no verdict 30 s after the cancel");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A hub cancel of a held build fails it to its session at once, its
+/// agent silent; once the agent answers, the build is killed and goes,
+/// with no second verdict.
+#[test]
+fn a_cancelled_held_build_fails_at_once_and_is_killed_once_its_agent_answers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, socket, calls) = worker(tmp.path(), unix_now() + 3600);
+    let (mut out_rx, _asked) = held_for(&ctx, &calls);
+
+    cancel(&ctx);
+
+    let failed = verdict(&mut out_rx);
+    let failed = (failed.build_id.as_str(), failed.error.as_str());
+    assert_eq!(failed, ("b", "build cancelled"));
+    let again = asked(&calls);
+    let adopt = AdoptReply {
+        pid: 1,
+        scratch_dir: String::new(),
+        exit_code: None,
+    };
+    framing::send_reply(&again, reply::Reply::Adopt(adopt), &[]).unwrap();
+    for want in ["Kill", "Cleanup"] {
+        let got = calls.recv_timeout(BOUND);
+        assert!(got.is_ok(), "no {want} within 30 s");
+        let (got, conn) = got.unwrap();
+        assert!(
+            format!("{got:?}").starts_with(want),
+            "asked {got:?}, not {want}"
+        );
+        framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &[]).unwrap();
+    }
+    dropped(&ctx, tmp.path());
+    assert_eq!(ctx.agents.idle_sockets(), [socket]);
+    assert!(out_rx.try_recv().is_err(), "a second verdict");
+}
+
+/// The hub assigns a cancelled held build's key again while the build is
+/// killed: the assignment starts a run of its own, which the killed
+/// build's end leaves alone (entry, dir, no result).
+#[test]
+fn a_key_assigned_again_while_its_cancelled_held_build_is_killed_keeps_the_new_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, _socket, calls) = worker(tmp.path(), unix_now() + 3600);
+    let (mut out_rx, _asked) = held_for(&ctx, &calls);
+    cancel(&ctx);
+    verdict(&mut out_rx);
+    let again = asked(&calls);
+    let adopt = AdoptReply {
+        pid: 1,
+        scratch_dir: String::new(),
+        exit_code: None,
+    };
+    framing::send_reply(&again, reply::Reply::Adopt(adopt), &[]).unwrap();
+    let kill = calls.recv_timeout(BOUND);
+    assert!(kill.is_ok(), "no Kill within 30 s");
+
+    let a = BuildAssignment {
+        build_id: "b2".into(),
+        dedupe_key: "k".into(),
+        ..BuildAssignment::default()
+    };
+    let (tx, _rx) = tokio_mpsc::channel(16);
+    assert!(!ctx.adopt_assignment(&a, &tx), "the dying run was adopted");
+    let new = tmp.path().join("builds/b2");
+    ResumableBuild::insert(&ctx, "k".into(), "b2".into(), new.clone(), None);
+    answer_the_rest(calls);
+    framing::send_reply(&kill.unwrap().1, reply::Reply::Empty(Empty {}), &[]).unwrap();
+
+    until(&ctx, "the killed build's dir gone", |_| {
+        !tmp.path().join("builds/b").exists()
+    });
+    let map = ctx.resumable.lock().unwrap();
+    let kept = map
+        .get("k")
+        .is_some_and(|e| e.dir == new && e.finished.is_none());
+    assert!(
+        kept,
+        "the new run's entry is gone or holds the killed build's end"
+    );
+}
+
+/// An assignment of a held build's key after the hub cancelled it takes
+/// the build over: once its agent answers, it runs on for it.
+#[test]
+fn a_held_build_assigned_again_after_a_cancel_runs_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, _socket, calls) = worker(tmp.path(), unix_now() + 3600);
+    let (mut out_rx, _asked) = held_for(&ctx, &calls);
+    cancel(&ctx);
+    verdict(&mut out_rx);
+
+    let a = BuildAssignment {
+        build_id: "b2".into(),
+        dedupe_key: "k".into(),
+        ..BuildAssignment::default()
+    };
+    let (tx, _rx) = tokio_mpsc::channel(16);
+    assert!(
+        ctx.adopt_assignment(&a, &tx),
+        "the assignment took no build"
+    );
+
+    let again = asked(&calls);
+    answer_the_rest(calls);
+    let adopt = AdoptReply {
+        pid: 1,
+        scratch_dir: String::new(),
+        exit_code: Some(7),
+    };
+    framing::send_reply(&again, reply::Reply::Adopt(adopt), &[]).unwrap();
+    let exit = ExitNotice {
+        exit_code: 7,
+        ..ExitNotice::default()
+    };
+    framing::send_reply(&again, reply::Reply::Exit(exit), &[]).unwrap();
+    let fin = result(&ctx);
+    assert_eq!((fin.exit_code, fin.error.as_str()), (7, ""));
 }
