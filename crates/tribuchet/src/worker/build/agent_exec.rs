@@ -141,14 +141,16 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let (socket, build) = self.ctx.agents.start(
+        let started = self.ctx.agents.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
             || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
             || self.tell_waiting(),
-        )?;
+        );
+        self.ctx.wait_for_agent(&a.dedupe_key, false);
+        let (socket, build) = started?;
         drop(log_w);
         tracing::info!(
             id = a.build_id,
@@ -199,11 +201,12 @@ impl ActiveBuild {
         Ok(fin)
     }
 
-    /// No agent is free or reachable: say so, here and to the client.
+    /// No agent is free or reachable: say so, here and to the client,
+    /// once to each session that holds the build while it waits.
     fn tell_waiting(&self) {
         let a = &self.assignment;
         tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
-        self.ctx.tell_agent_wait(&a.dedupe_key);
+        self.ctx.wait_for_agent(&a.dedupe_key, true);
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent

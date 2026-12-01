@@ -363,6 +363,9 @@ fn launch_build(
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
+            waiting_for_agent: false,
+            wait: 0,
+            worker_name: build.assignment.worker_name.clone(),
         },
     );
     tokio::task::spawn_blocking(move || {
@@ -543,3 +546,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod wait_tests;

@@ -53,6 +53,7 @@ pub(super) async fn run_job(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
             build_id: job.id.clone(),
+            worker_name: sess.worker.clone(),
             system: req.system.clone(),
             builder: req.builder.clone(),
             args: req.args.clone(),

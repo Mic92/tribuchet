@@ -135,6 +135,10 @@ message Heartbeat {
 
 message BuildAssignment {
   string build_id = 1;
+  // The name the hub knows the worker by (in tailscale mode the tailnet
+  // node name, not the worker's hostname), for the notes the worker
+  // sends the client. Empty from hubs predating the field.
+  string worker_name = 14;
   string system = 2;
   string builder = 3;
   repeated string args = 4;
