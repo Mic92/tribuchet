@@ -7,6 +7,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::Duration;
 
 use tokio::sync::Notify;
 
@@ -84,8 +85,9 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether the asking session takes `job` if it comes to it. If
-    /// not, the session it is left to is woken and has a slot less.
-    pub(super) fn keeps(&mut self, job: &Job) -> bool {
+    /// not, the session it is left to has a slot less, and is woken if
+    /// `wake`.
+    pub(super) fn keeps(&mut self, job: &Job, wake: bool) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
         }
@@ -94,7 +96,32 @@ impl<'a> Scan<'a> {
             return true;
         };
         *slots -= 1;
-        room.wake.notify_one();
+        if wake {
+            room.wake.notify_one();
+        }
         false
+    }
+}
+
+/// How long after it was first passed over a build may be passed over
+/// again: the woken session's time to take it, not a wait for room.
+pub(super) const GRACE: Duration = Duration::from_secs(2);
+
+impl Scan<'_> {
+    /// Whether the asking session takes `job`: as `keeps` says until
+    /// GRACE after the build was first passed over, and from then on
+    /// always. A build passed over keeps when that first was; only that
+    /// first pass wakes the session it is left to.
+    pub(super) fn takes(&mut self, job: &mut Job) -> bool {
+        let now = tokio::time::Instant::now().into_std();
+        let over = |at| now.duration_since(at) >= GRACE;
+        if job.deferred.is_some_and(over) {
+            return true;
+        }
+        let keeps = self.keeps(job, job.deferred.is_none());
+        if !keeps {
+            job.deferred.get_or_insert(now);
+        }
+        keeps
     }
 }

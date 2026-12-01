@@ -1,5 +1,7 @@
 use super::*;
 
+use super::super::placement::GRACE;
+
 use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -310,8 +312,9 @@ async fn a_session_whose_hand_over_waits_is_left_nothing() {
     assert!(take(&s.state, &a).await.is_some(), "left to it");
 }
 
-/// The choice reads no clock: a build is left however long it has been
-/// queued, the sessions connected and the hub up.
+/// The choice reads no clock but its first pass over the build: one
+/// never passed over is left however long it has been queued, the
+/// sessions connected and the hub up.
 #[tokio::test]
 async fn a_left_build_is_still_left_however_old_it_the_session_and_the_hub_are() {
     let long_ago = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
@@ -324,4 +327,24 @@ async fn a_left_build_is_still_left_however_old_it_the_session_and_the_hub_are()
     let _client = old.replay.subscribe().await;
     state.queue.lock().await.push_back(old);
     assert!(take(&state, &a).await.is_none(), "not left when old");
+}
+
+/// A build is passed over again only within GRACE of its first pass,
+/// the woken session's time to take it, which is woken at the first
+/// pass alone; back in the queue, the build is passed over afresh.
+#[tokio::test(start_paused = true)]
+async fn a_build_is_left_again_only_within_grace_of_its_first_pass() {
+    let (state, short) = (hub(), GRACE.saturating_sub(Duration::from_millis(1)));
+    let (a, m) = (full(&state), idle(&state, 1));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "not left at first");
+    assert!(woken(&m), "not woken at the first pass");
+    tokio::time::advance(short).await;
+    assert!(take(&state, &a).await.is_none(), "not left again in grace");
+    assert!(!woken(&m), "woken again at a later pass");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let j = take(&state, &a).await.expect("left again after grace");
+    state.requeue(j).await;
+    assert!(take(&state, &a).await.is_none(), "not left afresh");
+    assert!(woken(&m), "not woken at the first pass afresh");
 }

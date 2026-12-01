@@ -57,6 +57,8 @@ pub(super) struct Job {
     pub(super) attempts: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
+    /// When it was first passed over (Scan::takes); none since queued.
+    pub(super) deferred: Option<Instant>,
 }
 
 impl Job {
@@ -279,8 +281,8 @@ impl HubState {
                     held.iter()
                         .any(|(id, keys)| *id != worker && keys.contains(key))
                 };
-                let pos = queue.iter().position(|j| {
-                    caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key) && scan.keeps(j)
+                let pos = queue.iter_mut().position(|j| {
+                    caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key) && scan.takes(j)
                 })?;
                 queue.remove(pos)?
             };
@@ -312,6 +314,7 @@ impl HubState {
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
         job.attempts += 1;
         job.queued_at = Instant::now();
+        job.deferred = None;
         for path in job.req.outputs.values() {
             job.replay
                 .publish(attach_event::Event::OutputRestart(path.clone()))
@@ -406,6 +409,7 @@ mod tests {
             listing: StdMutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
+            deferred: None,
         }
     }
 
