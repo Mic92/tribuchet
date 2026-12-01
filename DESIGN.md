@@ -207,7 +207,9 @@ started on it would; the agent is back once it answers a probe. The
 table lists the sockets of the worker's own network namespace, each
 under the path it was bound by. A live agent bound in another
 namespace, or whose socket file was renamed or is mounted at another
-path, is therefore set aside and returned at every rescan.
+path, is therefore set aside and returned at every rescan. One whose
+path holds whitespace, which the table prints raw, is left to the
+build started on it.
 
 ## Known limitations (MVP)
 

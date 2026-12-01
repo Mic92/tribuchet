@@ -15,7 +15,7 @@ use super::WorkerCtx;
 pub(super) fn set_aside(ctx: &WorkerCtx, table: &str) {
     let listening = listening(table);
     for socket in ctx.agents.idle_sockets() {
-        if !listens(&socket, &listening) && ctx.agents.set_aside(&socket) {
+        if !listens(&socket, &listening) && !spaced(&socket) && ctx.agents.set_aside(&socket) {
             tracing::warn!(
                 "nothing listens on build agent {}; not leasing builds to it",
                 socket.display()
@@ -24,17 +24,22 @@ pub(super) fn set_aside(ctx: &WorkerCtx, table: &str) {
     }
 }
 
-/// Whether one of the `listening` paths is `socket`'s: it has the name
-/// of the file `socket` resolves to, and resolves to that file or is
+/// Whether one of the `listening` paths is `socket`'s: it has
+/// `socket`'s file name, and both resolve to the same file or it is
 /// relative. sockpath binds a path that is too long by its file name
 /// alone, and whose socket such an entry is cannot be told.
 fn listens(socket: &Path, listening: &[PathBuf]) -> bool {
-    let Ok(own) = fs::canonicalize(socket) else {
-        return false;
-    };
-    let named = |l: &&PathBuf| l.file_name() == own.file_name();
-    let same = |l: &PathBuf| l.is_relative() || fs::canonicalize(l).is_ok_and(|p| p == own);
+    let own = fs::canonicalize(socket).ok();
+    let named = |l: &&PathBuf| l.file_name() == socket.file_name();
+    let same = |l: &PathBuf| l.is_relative() || (own.is_some() && fs::canonicalize(l).ok() == own);
     listening.iter().filter(named).any(same)
+}
+
+/// Whether `socket`'s path holds whitespace, which /proc/net/unix
+/// prints raw: a newline splits its line. One not found listening is
+/// left to the build started on it rather than set aside.
+fn spaced(socket: &Path) -> bool {
+    socket.to_string_lossy().contains(char::is_whitespace)
 }
 
 /// The paths of the listening sockets in `table`. A line is `Num
@@ -59,13 +64,33 @@ mod tests {
     use super::*;
     use crate::errors::Result;
 
+    /// The paths of the listening sockets, as they were bound: after
+    /// the inode and one space, leading spaces kept. Not listed: the
+    /// header, a socket that does not listen, one without a path.
+    #[test]
+    fn the_listening_sockets_are_read_as_bound() {
+        let row = |flags: &str, rest: &str| {
+            format!("ffff8881: 00000002 00000000 {flags} 0001 01 {rest}\n")
+        };
+        let table = [
+            "Num       RefCount Protocol Flags    Type St Inode Path\n".to_owned(),
+            row("00010000", "12345 /run/a/1.sock"),
+            row("00000000", "12345 /run/a/2.sock"),
+            row("00010000", " 1234 /run/a/3 x.sock"),
+            row("00010000", "12345  5.sock"),
+            row("00010000", "12345"),
+        ]
+        .concat();
+        let want = ["/run/a/1.sock", "/run/a/3 x.sock", " 5.sock"].map(PathBuf::from);
+        assert_eq!(listening(&table), want, "listening paths");
+    }
+
     /// Six free agents under real/ and a table as /proc/net/unix
-    /// writes it. Set aside: 2 (its socket does not listen), 3 (a
+    /// writes it. Set aside: 2 (its socket does not listen) and 3 (a
     /// socket of its name listens in another directory; that inode is
-    /// padded) and 6 (its file is gone, though a socket of its name
-    /// listens). Free: 1 (bound through the symlink alias/), 4 and
-    /// " 5" (bound by their file names alone). The header and a socket
-    /// without a path are passed over.
+    /// padded). Free: 1 (bound through the symlink alias/), 4, " 5"
+    /// and 6 (bound by their file names alone; 6's file is gone). The
+    /// header and a socket without a path are passed over.
     #[test]
     fn free_agents_nothing_listens_on_are_set_aside() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -95,28 +120,46 @@ mod tests {
         .concat();
         let ctx = WorkerCtx::for_test(dir.path(), 6, agents.to_vec())?;
         set_aside(&ctx, &table);
-        let aside = [1, 2, 5].map(|i| agents[i].clone());
+        let aside = [1, 2].map(|i| agents[i].clone());
         assert_eq!(ctx.agents.down_sockets(), aside, "agents set aside");
         Ok(())
     }
 
     /// An agent configured as a symlink of another name than the socket
     /// file it points to. The table lists the socket under its own
-    /// name: the agent is not set aside.
+    /// name, not the agent's: the agent is set aside (and the rescan's
+    /// probe returns it).
     #[test]
-    fn an_agent_that_is_a_symlink_of_another_name_is_kept() -> Result<()> {
+    fn an_agent_that_is_a_symlink_of_another_name_is_set_aside() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (bound, agent) = (dir.path().join("a.sock"), dir.path().join("1.sock"));
         fs::write(&bound, "")?;
         symlink(&bound, &agent)?;
         let listed = bound.display();
         let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent.clone()])?;
+        set_aside(&ctx, &table);
+        assert_eq!(ctx.agents.down_sockets(), [agent], "symlinked agent kept");
+        Ok(())
+    }
+
+    /// An agent whose path holds a newline, which the table prints raw,
+    /// so its line is split and no entry matches it: the agent is left
+    /// to the build started on it, not set aside.
+    #[test]
+    fn an_agent_whose_path_holds_a_newline_is_left_to_its_start() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let agent = dir.path().join("1\nx.sock");
+        fs::write(&agent, "")?;
+        let listed = agent.display();
+        let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
         let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent])?;
         set_aside(&ctx, &table);
+        let down = ctx.agents.down_sockets();
         assert_eq!(
-            ctx.agents.down_sockets(),
+            down,
             Vec::<PathBuf>::new(),
-            "symlinked agent set aside"
+            "agent with a newline set aside"
         );
         Ok(())
     }
