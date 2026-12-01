@@ -148,6 +148,23 @@ fn a_delivery_to_the_asking_assignment_is_not_repeated() {
     assert_eq!(first, ["filler", "filler", "result first"]);
 }
 
+/// The hub requeues the job and assigns it again under the same build
+/// id, on a new session, while the result is on the way to the session
+/// before: the new session is sent the result as that delivery ends.
+#[test]
+fn a_same_id_takeover_during_a_delivery_is_sent_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first_tx, mut first_rx) = full_channel();
+    let ctx = holding(dir.path(), &first_tx);
+    let delivery = begin_delivery(&ctx);
+    let (again_tx, mut again_rx) = mpsc::channel(8);
+    assert!(ctx.adopt_assignment(&assignment("first"), &again_tx));
+    try_deliver(&ctx, KEY);
+    let first = release(&mut first_rx, delivery);
+    assert_eq!(first, ["filler", "filler", "result first"]);
+    assert_eq!(sent(&mut again_rx), ["result first"], "not sent again");
+}
+
 /// Two assignments adopt the build during one delivery and only the
 /// earlier has asked for the result when that delivery ends: the later
 /// one is sent nothing before it asks, and then the result once.

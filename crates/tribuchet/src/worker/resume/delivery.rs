@@ -72,9 +72,11 @@ pub(in crate::worker) struct ResumableBuild {
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
     pub(in crate::worker) delivering: bool,
-    /// Build id of an assignment that asked for the result while a
+    /// How often an assignment adopted the build (adopt_assignment).
+    pub(in crate::worker) adoption: u64,
+    /// The adoption whose assignment asked for the result while a
     /// delivery was in flight; that delivery serves it when it ends.
-    pub(in crate::worker) asked_by: Option<String>,
+    pub(in crate::worker) asked_by: Option<u64>,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -99,6 +101,7 @@ impl ResumableBuild {
                 out_tx: None,
                 finished,
                 delivering: false,
+                adoption: 0,
                 asked_by: None,
                 dir,
                 log_tail: None,
@@ -417,18 +420,24 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
 /// hub acknowledges the result; a failed or unacknowledged delivery is
 /// retried on the next assignment of the same key.
 pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
-    let (mut build_id, mut out_tx, fin, mut log_tail) = {
+    let (mut build_id, mut adoption, mut out_tx, fin, mut log_tail) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
         if e.delivering {
-            e.asked_by = Some(e.build_id.clone());
+            e.asked_by = Some(e.adoption);
             return;
         }
         let (Some(fin), Some(out_tx)) = (e.finished.clone(), e.out_tx.clone()) else {
             return;
         };
         e.delivering = true;
-        (e.build_id.clone(), out_tx, fin, e.log_tail.take())
+        (
+            e.build_id.clone(),
+            e.adoption,
+            out_tx,
+            fin,
+            e.log_tail.take(),
+        )
     };
     loop {
         // Flush any log replay first so the result arrives after the log.
@@ -445,14 +454,15 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
             if !e.finished.as_ref().is_some_and(|f| Arc::ptr_eq(f, &fin)) {
                 return None;
             }
-            let id = e.asked_by.take()?;
-            // Only the latest assignment is served, and none twice.
-            if id != e.build_id || id == build_id {
+            let n = e.asked_by.take()?;
+            // Only the latest adoption is served, and none twice; a
+            // later one under the same build id is another adoption.
+            if n != e.adoption || n == adoption {
                 return None;
             }
             let out_tx = e.out_tx.clone()?;
             e.delivering = true;
-            Some((id, out_tx, e.log_tail.take()))
+            Some((e.build_id.clone(), n, out_tx, e.log_tail.take()))
         });
         match result {
             Ok(()) => {
@@ -467,6 +477,6 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
             }
         }
         let Some(next) = next else { return };
-        (build_id, out_tx, log_tail) = next;
+        (build_id, adoption, out_tx, log_tail) = next;
     }
 }

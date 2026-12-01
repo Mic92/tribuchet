@@ -363,6 +363,7 @@ fn launch_build(
             out_tx: Some(out_tx.clone()),
             finished: None,
             delivering: false,
+            adoption: 0,
             asked_by: None,
             dir: build.dir.clone(),
             // execute() streams the log live itself
