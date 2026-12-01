@@ -7,6 +7,8 @@ mod delivery;
 #[cfg(test)]
 mod held_tests;
 #[cfg(test)]
+mod orphan_slot_tests;
+#[cfg(test)]
 mod silent_adopt_tests;
 
 use std::fs;
