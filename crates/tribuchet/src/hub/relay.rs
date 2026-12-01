@@ -43,6 +43,7 @@ pub(super) async fn run_job(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    mut quiet: bool,
     dispatched: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
@@ -108,9 +109,11 @@ pub(super) async fn run_job(
         };
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
+            // restart). Its result arrives like any other. It ran under
+            // a load this dispatch did not see.
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                quiet = false;
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
@@ -133,9 +136,7 @@ pub(super) async fn run_job(
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
-                if let Some(u) = &res.usage {
-                    state.used.learn(req, u);
-                }
+                state.used.ran(req, res.usage.as_ref(), &sess.name, quiet);
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;

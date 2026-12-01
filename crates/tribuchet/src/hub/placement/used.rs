@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::follows::Follows;
+use super::speed::Speed;
 use crate::proto::{BuildRequest, BuildUsage};
 
 /// Runs kept per name.
@@ -21,6 +22,7 @@ pub(in crate::hub) struct Used {
     cores: Mutex<HashMap<String, VecDeque<u32>>>,
     /// What the runs that succeeded taught of what follows a build.
     follows: Mutex<Follows>,
+    speed: Mutex<Speed>,
 }
 
 /// The derivation's name, read from an output path: Nix names it
@@ -72,6 +74,45 @@ impl Used {
             runs.pop_front();
         }
         runs.push_back(u32::try_from(milli).unwrap_or(u32::MAX));
+    }
+
+    /// A run that succeeded on the worker named `on`, where the worker
+    /// told what it used: its cores are learned and its running
+    /// seconds kept, and one whose dispatch was quiet is compared with
+    /// the name's runs on other workers.
+    pub(in crate::hub) fn ran(
+        &self,
+        req: &BuildRequest,
+        usage: Option<&BuildUsage>,
+        on: &str,
+        quiet: bool,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        self.learn(req, usage);
+        let (Some(key), true) = (key(req), usage.wall_ms > 0) else {
+            return;
+        };
+        let secs = Duration::from_millis(usage.wall_ms).as_secs_f64();
+        let mut speed = self.speed.lock().unwrap();
+        let worker = speed.worker(on);
+        speed.ran(&key, worker, secs, WINDOW);
+        if quiet {
+            speed.learn(&key, worker, secs);
+        }
+    }
+
+    /// The seconds a build runs on a worker of factor 1, where builds
+    /// of its name ran.
+    pub(in crate::hub) fn secs(&self, req: &BuildRequest) -> Option<f64> {
+        self.speed.lock().unwrap().unit(&key(req)?)
+    }
+
+    /// The speed factor of the worker named `worker`, where its runs
+    /// were compared with another's.
+    pub(in crate::hub) fn speed(&self, worker: &str) -> Option<f64> {
+        self.speed.lock().unwrap().measured(worker)
     }
 
     /// The milli-cores a build is taken to use: the median of its

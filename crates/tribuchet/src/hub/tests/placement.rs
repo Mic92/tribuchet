@@ -1,6 +1,7 @@
 use super::*;
 
 mod order;
+mod speed;
 mod used;
 
 use futures_util::FutureExt;
@@ -52,7 +53,7 @@ fn weighing(state: &Arc<HubState>, slots: u32, cores: Option<u32>, weights: &[u6
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), *weight));
+        drop(router.register(&n.to_string(), *weight, None));
     }
     let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
     let room = Room::new(admission, caps.clone(), &router, cores);

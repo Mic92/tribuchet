@@ -35,11 +35,14 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) serving: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The name its worker registered.
+    pub(super) name: String,
 }
 
 impl WorkerSession {
-    pub(in crate::hub) fn new() -> Self {
+    pub(in crate::hub) fn new(name: String) -> Self {
         Self {
+            name,
             serving: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
         }
@@ -484,7 +487,7 @@ mod tests {
     async fn manifest_survives_full_channel() {
         let state = HubState::for_test(Duration::from_secs(1));
         let job = test_job();
-        let sess = WorkerSession::new();
+        let sess = WorkerSession::new(String::new());
         let mut staging = Staging::new(&state, &job, &sess);
         let path = "/nix/store/00000000000000000000000000000000-x";
         staging.computing.insert(path.into());
