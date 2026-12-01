@@ -65,7 +65,7 @@ impl WorkerSession {
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<(usize, Waits)>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -85,10 +85,13 @@ pub(super) struct Staging<'a> {
     /// Needs that named chunks and were served whole, the chunks sent
     /// for them and what those chunks' frames waited for, logged once,
     /// when the worker says the build starts, else as the staging ends:
-    /// a worker sends a Need for each late manifest.
+    /// a worker sends a Need for each late manifest. The waits count the
+    /// frames of a Need still served too (serve.rs send_frame, report.rs).
     needs: usize,
     chunks: usize,
-    waits: Waits,
+    waits: Arc<Mutex<Waits>>,
+    /// Needs the worker sent, the first included (report.rs).
+    received: usize,
     summed: bool,
     first_need: bool,
     report: report::Ticker,
@@ -115,7 +118,8 @@ impl<'a> Staging<'a> {
             serving: None,
             needs: 0,
             chunks: 0,
-            waits: Waits::default(),
+            waits: Arc::default(),
+            received: 0,
             summed: false,
             first_need: true,
             report: report::Ticker::new(),
@@ -126,11 +130,17 @@ impl<'a> Staging<'a> {
     pub(super) fn summarize(&mut self) {
         if !mem::replace(&mut self.summed, true) {
             let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-            // In µs: waits shorter than a millisecond show.
-            let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-            let (permit_us, send_us) = (us(self.waits.permit), us(self.waits.stream));
+            let (permit_us, send_us) = self.waits_us();
             tracing::info!(id, needs, chunks, permit_us, send_us, "needs served");
         }
+    }
+
+    /// The frames' permit and send waits so far, in µs: waits shorter
+    /// than a millisecond show.
+    fn waits_us(&self) -> (u64, u64) {
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let waits = self.waits.lock().unwrap();
+        (us(waits.permit), us(waits.stream))
     }
 
     /// Inputs for the assignment: a manifest where the recipe is
@@ -201,11 +211,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                let (chunks, waits) = r?;
-                self.chunks += chunks;
+                self.chunks += r?;
                 self.needs += 1;
-                self.waits.permit += waits.permit;
-                self.waits.stream += waits.stream;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -223,8 +230,9 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
+        let waits = self.waits.clone();
         self.serving = Some(Box::pin(async move {
-            let served = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
+            let served = serve_need(cache, job, &sent, needed, &out_tx, sess, &waits).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -248,6 +256,7 @@ impl<'a> Staging<'a> {
                 return Err(err_msg(format!("worker requested unoffered path {p}")));
             }
         }
+        self.received += 1;
         let first = self.first_need;
         self.update_known(&n.paths);
         self.first_need = false;
@@ -311,7 +320,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<(usize, Waits)> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,

@@ -43,15 +43,21 @@ impl Staging<'_> {
         let Some(staging_s) = self.report.due() else {
             return;
         };
+        // Where the Need being served waits: a Need never answered shows
+        // apart from a slow link.
+        let (permit_us, send_us) = self.waits_us();
         tracing::info!(
             id = self.job.id,
             staging_s,
             computing = self.tasks.len(),
             queued = self.queued.len(),
             serving = self.serving.is_some(),
+            needs_received = self.received,
             needs = self.needs,
             chunks = self.chunks,
-            "worker has not said the build started"
+            permit_us,
+            send_us,
+            "build not started"
         );
     }
 }

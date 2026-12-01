@@ -1,5 +1,5 @@
-//! A staging whose worker has not said the build started says where it
-//! stands once per REPORT, on run_job's tick, and no more once it has.
+//! A build not started says where its staging stands once per REPORT, on
+//! run_job's tick, and no more once its worker says it started.
 
 use std::panic::catch_unwind;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use crate::hub::relay::run_job;
 use crate::hub::testlog;
 use crate::proto::{Started, worker_message};
 
-const LINE: &str = "worker has not said the build started";
+const LINE: &str = "build not started";
 
 /// run_job a second past a REPORT, its worker saying the build started
 /// first if `started`, then nothing; run_job is still running then.
@@ -51,6 +51,7 @@ async fn a_build_not_started_is_reported_after_report() {
         "computing=0",
         "queued=0",
         "serving=false",
+        "needs_received=0",
         "needs=0",
         "chunks=0",
     ] {
@@ -83,7 +84,7 @@ async fn a_report_says_where_the_staging_stands() {
     for _ in 0..3 {
         s.queued.push_back(HashSet::new());
     }
-    s.serving = Some(Box::pin(pending::<Result<(usize, Waits)>>()));
+    s.serving = Some(Box::pin(pending::<Result<usize>>()));
     s.needs = 4;
     s.chunks = 5;
     advance(REPORT).await;
@@ -98,6 +99,28 @@ async fn a_report_says_where_the_staging_stands() {
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
+}
+
+/// The line counts the Needs the worker sent, apart from those served:
+/// one received, none served.
+#[tokio::test(start_paused = true)]
+async fn a_report_counts_the_needs_received() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let job = test_job();
+    let sess = WorkerSession::new();
+    let mut s = Staging::new(&state, &job, &sess);
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let need = Need {
+        build_id: job.id.clone(),
+        paths: vec![],
+        hashes: vec![],
+    };
+    s.handle_need(need, &out_tx).await.unwrap();
+    advance(REPORT).await;
+    s.report_if_due();
+    let line = testlog::line(LINE);
+    assert!(line.contains(" needs_received=1 needs=0 "), "{line}");
 }
 
 /// Nothing a second short of a REPORT, the seconds since it began once it
