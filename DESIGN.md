@@ -60,7 +60,11 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    was waited for, so the maker's name is followed by the running time
    of the build that listed it and by what follows that build's name,
    over a chain of distinct names. A build's own running time is not
-   counted. With nothing learned (a name never seen, a restarted hub,
+   counted. Where a run consumed content-addressed inputs (sources,
+   fixed outputs), which the hub asks its nix-daemon for as the run
+   succeeds, its time is the median of the name's runs that consumed
+   the same ones (the run alone the first time); else of the name's
+   runs. With nothing learned (a name never seen, a restarted hub,
    an input the hub did not build) builds are taken in the order they
    entered the queue. A later build goes before an earlier one only if
    it enters within the difference of their learned times.

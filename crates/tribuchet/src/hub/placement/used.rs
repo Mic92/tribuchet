@@ -56,15 +56,21 @@ fn key(req: &BuildRequest) -> Option<String> {
 
 impl Used {
     /// A run that succeeded: its CPU time over its wall time, in
-    /// milli-cores. One without wall time measured nothing.
-    pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {
+    /// milli-cores. One without wall time measured nothing. `sources`
+    /// is the digest of the content-addressed inputs it consumed.
+    pub(in crate::hub) fn learn(
+        &self,
+        req: &BuildRequest,
+        usage: &BuildUsage,
+        sources: Option<&str>,
+    ) {
         let milli = usage.cpu_usec.checked_div(usage.wall_ms);
         let (Some(key), Some(milli)) = (key(req), milli) else {
             return;
         };
         let outputs = req.outputs.values().cloned().collect();
         let mut follows = self.follows.lock().unwrap();
-        follows.learn(&key, usage.wall_ms, outputs, &req.input_paths);
+        follows.learn(&key, sources, usage.wall_ms, outputs, &req.input_paths);
         drop(follows);
         let mut cores = self.cores.lock().unwrap();
         let runs = cores.entry(key).or_default();

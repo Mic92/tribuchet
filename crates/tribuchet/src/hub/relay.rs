@@ -18,8 +18,8 @@ use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck, attach_event,
+    hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -36,7 +36,8 @@ pub(super) async fn send(
         .map_err(|_| err_msg("worker connection lost"))
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// Drive one dispatched build to its verdict. A failed build is not an
+/// `Err`; a delivered one gives what its worker measured of it.
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
@@ -44,7 +45,7 @@ pub(super) async fn run_job(
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
     dispatched: &mut bool,
-) -> Result<()> {
+) -> Result<Option<BuildUsage>> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
@@ -131,16 +132,14 @@ pub(super) async fn run_job(
                     );
                 }
                 if res.exit_code != 0 {
-                    return publish_worker_failure(state, out_tx, job, &res).await;
-                }
-                if let Some(u) = &res.usage {
-                    state.used.learn(req, u);
+                    publish_worker_failure(state, out_tx, job, &res).await?;
+                    return Ok(None);
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;
-                return Ok(());
+                return Ok(res.usage);
             }
             other => {
                 return Err(err_msg(format!(

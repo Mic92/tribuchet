@@ -9,9 +9,11 @@
 //! running time of this run's key and by what follows this run's key:
 //!
 //!   below(k) = max over the runs d, ended since k's own last run,
-//!              with an input made by k, of ms(key(d)) + below(key(d))
+//!              with an input made by k, of ms(d) + below(key(d))
 //!
-//! where ms is the median running time of a key's last WINDOW runs.
+//! where ms(d) is the median running time of the last WINDOW runs of
+//! d's key that consumed the same content-addressed inputs as d
+//! (hub/sources.rs), or of d's key where d's are not known.
 //! Where no such run has ended since k last ran, below(k) is what the
 //! runs before left. Keys are names without versions and a closure
 //! lists every input beneath it, so keys can name each other: a chain
@@ -55,6 +57,15 @@ pub(super) struct Follows {
     made: HashMap<String, Arc<str>>,
     /// Each key's last WINDOW runs, oldest first.
     runs: HashMap<Arc<str>, VecDeque<Run>>,
+    /// The last WINDOW running times of each key and digest of the
+    /// content-addressed inputs its runs consumed. Never dropped.
+    sourced: HashMap<(Arc<str>, String), VecDeque<u64>>,
+}
+
+fn median(runs: &VecDeque<u64>) -> u64 {
+    let mut all: Vec<u64> = runs.iter().copied().collect();
+    all.sort_unstable();
+    u64::midpoint(all[(all.len() - 1) / 2], all[all.len() / 2])
 }
 
 impl Follows {
@@ -64,11 +75,34 @@ impl Follows {
         self.below.get(key).map_or(0, |b| b.ms)
     }
 
-    /// A build of `key` succeeded after `ms`, making `outputs` from
-    /// `inputs`.
-    pub(super) fn learn(&mut self, key: &str, ms: u64, outputs: Vec<String>, inputs: &[String]) {
+    /// A build of `key` that consumed `sources` succeeded after `ms`,
+    /// making `outputs` from `inputs`.
+    pub(super) fn learn(
+        &mut self,
+        key: &str,
+        sources: Option<&str>,
+        ms: u64,
+        outputs: Vec<String>,
+        inputs: &[String],
+    ) {
         let key: Arc<str> = key.into();
-        let ms = self.ran(&key, ms, outputs);
+        let run = ms;
+        let mut ms = self.ran(&key, run, outputs);
+        if let Some(sources) = sources {
+            tracing::info!(
+                key = &*key,
+                sources,
+                "run learned by its content-addressed inputs"
+            );
+            let runs = (self.sourced)
+                .entry((key.clone(), sources.to_owned()))
+                .or_default();
+            if runs.len() == WINDOW {
+                runs.pop_front();
+            }
+            runs.push_back(run);
+            ms = median(runs);
+        }
         let mine = self.below.entry(key.clone()).or_default();
         mine.ran = true;
         let (after, tail) = (mine.ms, mine.chain.clone());
@@ -109,8 +143,6 @@ impl Follows {
                 }
             }
         }
-        let mut all: Vec<u64> = runs.iter().map(|r| r.ms).collect();
-        all.sort_unstable();
-        u64::midpoint(all[(all.len() - 1) / 2], all[all.len() / 2])
+        median(&runs.iter().map(|r| r.ms).collect())
     }
 }

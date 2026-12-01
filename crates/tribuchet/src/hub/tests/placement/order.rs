@@ -40,7 +40,13 @@ fn took(secs: u64) -> BuildUsage {
 /// A build named `name` succeeded after `secs` seconds, with the
 /// outputs of the builds named in `inputs` in its closure.
 fn ran(used: &Used, name: &str, secs: u64, inputs: &[&str]) {
-    used.learn(&request(name, inputs), &took(secs));
+    used.learn(&request(name, inputs), &took(secs), None);
+}
+
+/// As `ran`, by a build that consumed the content-addressed inputs
+/// whose digest is `sources`.
+fn read(used: &Used, name: &str, sources: &str, secs: u64, inputs: &[&str]) {
+    used.learn(&request(name, inputs), &took(secs), Some(sources));
 }
 
 /// The seconds learned to follow a build named `name`.
@@ -181,12 +187,39 @@ fn a_path_of_more_time_than_is_counted_is_the_most_that_is() {
         ..Default::default()
     };
     ran(&used, "a-1", 1, &[]);
-    used.learn(&request("b-1", &["a-1"]), &most);
-    used.learn(&request("c-1", &["b-1"]), &most);
+    used.learn(&request("b-1", &["a-1"]), &most, None);
+    used.learn(&request("c-1", &["b-1"]), &most, None);
     ran(&used, "a-1", 1, &[]);
-    used.learn(&request("b-1", &["a-1"]), &most);
+    used.learn(&request("b-1", &["a-1"]), &most, None);
     let path = used.path(&request("a-1", &[]));
     assert_eq!(path, Duration::from_millis(u64::MAX));
+}
+
+/// Builds of one name that read other files run for other times: what
+/// follows the tool they all wait for is the time of the files the
+/// latest one read, not of the name's runs.
+#[test]
+fn a_run_counts_the_time_of_what_it_read() {
+    let used = Used::default();
+    ran(&used, "tool-1", 1, &[]);
+    read(&used, "report", "big", 600, &["tool-1"]);
+    ran(&used, "tool-1", 1, &[]);
+    read(&used, "report", "small", 2, &["tool-1"]);
+    assert_eq!(follows(&used, "tool-1"), 2, "the name's runs, 301 s");
+    read(&used, "report", "big", 400, &["tool-1"]);
+    assert_eq!(follows(&used, "tool-1"), 500, "the file's two runs");
+}
+
+/// The same files read by builds of another name are not the same
+/// runs.
+#[test]
+fn the_same_files_under_another_name_are_other_runs() {
+    let used = Used::default();
+    ran(&used, "tool-1", 1, &[]);
+    read(&used, "slow", "file", 600, &["tool-1"]);
+    ran(&used, "tool-1", 1, &[]);
+    read(&used, "fast", "file", 2, &["tool-1"]);
+    assert_eq!(follows(&used, "tool-1"), 2, "the other name's 600 s");
 }
 
 /// Nothing follows a build whose name cannot be read.
