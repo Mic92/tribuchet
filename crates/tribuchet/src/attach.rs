@@ -243,6 +243,9 @@ async fn attempt_build(
                 if !unpackers.is_empty() {
                     return Err(err_msg("hub closed build with unfinished output transfers"));
                 }
+                if code == DECLINE_EXIT_CODE {
+                    refuse_decline_over_output(expected_outputs)?;
+                }
                 if code == 0 && !added_paths.is_empty() {
                     write_result_json(top_tmp_dir, &added_paths)?;
                 }
@@ -256,6 +259,19 @@ async fn attempt_build(
         }
     }
 }
+
+/// A patched Nix builds a declined build locally without first clearing
+/// its output paths, so a decline once anything was unpacked there (by
+/// this attempt or one before a hub restart) is a plain failure.
+fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
+    match expected.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
+        Some(p) => Err(err_msg(format!("hub declined after {p} was unpacked"))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod decline_tests;
 
 /// Deliberate hub rejections (no capable worker, bad request, output
 /// path conflict) are final; everything else is the transport dying

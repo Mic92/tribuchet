@@ -1,10 +1,10 @@
-//! Which worker-session losses fail a build.
+//! Which worker-session losses fail or decline a build.
 
 use super::*;
 
 use state::Replay;
 
-use crate::proto::{BuildRequest, Resumed, Started};
+use crate::proto::{BuildRequest, DECLINE_EXIT_CODE, Resumed, Started};
 
 fn job(replay: Arc<Replay>) -> Job {
     Job {
@@ -52,8 +52,10 @@ async fn lose(state: &Arc<HubState>, job: Job, said: Option<worker_message::Msg>
 
 /// Lose a build to one session after another, the n-th of which said
 /// `said(n)`: the number of losses it was requeued after. The next one
-/// failed it.
-async fn requeues(said: impl Fn(u32) -> Option<worker_message::Msg>) -> u32 {
+/// ended it with what its client is told last.
+async fn requeues(
+    said: impl Fn(u32) -> Option<worker_message::Msg>,
+) -> (u32, Option<attach_event::Event>) {
     let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
     let caps = WorkerCaps {
         name: "w1".into(),
@@ -68,13 +70,11 @@ async fn requeues(said: impl Fn(u32) -> Option<worker_message::Msg>) -> u32 {
     for n in 0..=MAX_TRANSPORT_LOSSES + MAX_JOB_ATTEMPTS {
         lose(&state, job, said(n)).await;
         let Some(requeued) = state.take_job(&worker.caps, worker.id).await else {
-            let told = client.recv().await.and_then(Result::ok);
-            let told = told.and_then(|e| e.event);
-            assert!(
-                matches!(told, Some(attach_event::Event::Error(_))),
-                "not failed by an error: {told:?}"
-            );
-            return n;
+            let mut told = None;
+            while let Ok(Ok(e)) = client.try_recv() {
+                told = e.event;
+            }
+            return (n, told);
         };
         job = requeued;
     }
@@ -93,11 +93,20 @@ fn resumed() -> worker_message::Msg {
     })
 }
 
+fn failed(told: Option<&attach_event::Event>) -> bool {
+    matches!(told, Some(attach_event::Event::Error(_)))
+}
+
 /// A session that ends before its worker said the build started says
-/// nothing about the build: such losses have a cap of their own.
+/// nothing about the build: such losses have a cap of their own, past
+/// which the build goes back to its clients' Nix.
 #[tokio::test]
-async fn losses_before_a_start_fail_a_build_at_the_transport_cap() {
-    assert_eq!(requeues(|_| None).await, MAX_TRANSPORT_LOSSES);
+async fn losses_before_a_start_decline_a_build_at_the_transport_cap() {
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    assert_eq!(
+        requeues(|_| None).await,
+        (MAX_TRANSPORT_LOSSES, Some(declined))
+    );
 }
 
 /// A session that ends after its worker said the build started counts
@@ -105,13 +114,53 @@ async fn losses_before_a_start_fail_a_build_at_the_transport_cap() {
 #[tokio::test]
 async fn losses_after_started_fail_a_build_at_the_attempt_cap() {
     let said = |n: u32| (n >= MAX_JOB_ATTEMPTS).then(started);
-    assert_eq!(requeues(said).await, 2 * MAX_JOB_ATTEMPTS);
+    let (n, told) = requeues(said).await;
+    assert_eq!(n, 2 * MAX_JOB_ATTEMPTS);
+    assert!(failed(told.as_ref()), "not failed by an error");
 }
 
 /// A worker that resumed the build holds a run of it.
 #[tokio::test]
 async fn losses_after_resumed_fail_a_build_at_the_attempt_cap() {
-    assert_eq!(requeues(|_| Some(resumed())).await, MAX_JOB_ATTEMPTS);
+    let (n, told) = requeues(|_| Some(resumed())).await;
+    assert_eq!(n, MAX_JOB_ATTEMPTS);
+    assert!(failed(told.as_ref()), "not failed by an error");
+}
+
+/// Lose `job` once more at the transport cap: what its client is told.
+async fn lose_at_the_cap(state: &Arc<HubState>, mut job: Job) -> Vec<attach_event::Event> {
+    let mut client = job.replay.subscribe().await;
+    job.transport_losses = MAX_TRANSPORT_LOSSES;
+    lose(state, job, None).await;
+    let mut told = Vec::new();
+    while let Ok(Ok(e)) = client.try_recv() {
+        told.extend(e.event);
+    }
+    told
+}
+
+/// A decline says why, hands the build back and ends its clients'
+/// streams; it is counted as declined.
+#[tokio::test]
+async fn a_decline_says_why_and_ends_the_build() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut client = replay.subscribe().await;
+    let told = lose_at_the_cap(&state, job(replay.clone())).await;
+
+    let why = format!(
+        "tribuchet: {} worker sessions ended before the build started; declining it\n",
+        MAX_TRANSPORT_LOSSES + 1
+    );
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    assert_eq!(told, [attach_event::Event::Log(why.into_bytes()), declined]);
+    while let Ok(Ok(_)) = client.try_recv() {}
+    let ended = client.try_recv();
+    let closed = matches!(ended, Err(mpsc::error::TryRecvError::Disconnected));
+    assert!(closed, "the stream stayed open");
+    let m = &state.metrics;
+    let counts = [&m.declined, &m.failed].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(counts, [1, 0], "declined, failed");
 }
 
 /// A dispatch that fails on a live session, before the assignment is
