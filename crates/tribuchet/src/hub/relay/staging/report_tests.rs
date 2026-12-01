@@ -69,14 +69,27 @@ async fn a_started_build_is_not_reported() {
 }
 
 /// The line carries the staging's own counts: two recipes computing,
-/// three Needs queued, one being served, four served, five chunks.
+/// three Needs queued, one being served, four served, five chunks; its
+/// worker, and what was served so far: six chunks cached, seven
+/// repacked, eight and nine bytes plain and on the wire, ten µs.
 #[tokio::test(start_paused = true)]
 async fn a_report_says_where_the_staging_stands() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
-    let sess = WorkerSession::new();
+    let mut sess = WorkerSession::new();
+    sess.worker = "w1".into();
     let mut s = Staging::new(&state, &job, &sess);
+    let sums = [
+        &s.served.cached,
+        &s.served.repacked,
+        &s.served.plain_bytes,
+        &s.served.wire_bytes,
+        &s.served.serve_us,
+    ];
+    for (sum, n) in sums.into_iter().zip(6..) {
+        sum.store(n, Relaxed);
+    }
     for _ in 0..2 {
         s.tasks.push(Box::pin(pending::<Result<(Info, Recipe)>>()));
     }
@@ -90,11 +103,17 @@ async fn a_report_says_where_the_staging_stands() {
     s.report_if_due();
     let line = testlog::line(LINE);
     for field in [
+        r#"worker="w1""#,
         "computing=2",
         "queued=3",
         "serving=true",
         "needs=4",
         "chunks=5",
+        "cached=6",
+        "repacked=7",
+        "plain_bytes=8",
+        "wire_bytes=9",
+        "serve_us=10",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
