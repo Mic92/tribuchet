@@ -340,6 +340,24 @@ in
             "tribuchet-agent-2:1325400062",
         ], users
 
+    with subtest("the worker refuses to start without its agents' users"):
+        # on a first start too: agent 1's user unit runs before the check
+        for prop in ["Wants", "After"]:
+            ordered = worker.succeed(f"systemctl show tribuchet-worker.service -P {prop}")
+            assert "tribuchet-agent-user@1.service" in ordered.split(), prop
+        # and after user lookups are up
+        after = worker.succeed("systemctl show tribuchet-worker.service -P After")
+        assert "nss-user-lookup.target" in after.split(), after
+        worker.succeed("systemctl start tribuchet-agent-user@1.service")
+        worker.succeed("mv /run/userdb/tribuchet-agent-1.user /run/")
+        worker.succeed("systemctl start --no-block tribuchet-worker")
+        worker.wait_until_succeeds(
+            "journalctl -u tribuchet-worker | grep -q 'not in passwd: .* systemd 249 or later with systemd (nss-systemd)'"
+        )
+        worker.succeed("systemctl stop tribuchet-worker")
+        worker.succeed("mv /run/tribuchet-agent-1.user /run/userdb/")
+        worker.succeed("systemctl reset-failed tribuchet-worker")
+
     with subtest("worker registers at hub over mTLS"):
         hub.succeed("systemctl start tribuchet-hub.socket")
         hub.succeed("systemctl start tribuchet-hub")

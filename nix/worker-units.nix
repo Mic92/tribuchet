@@ -42,6 +42,17 @@ let
     ${pkgs.coreutils}/bin/ln -sf "$name.user" "/run/userdb/$id.user" &&
       ${pkgs.coreutils}/bin/ln -sf "$name.group" "/run/userdb/$id.group"
   '';
+  # The agents' users are userdb records: without nss-systemd no agent
+  # could start. Refuse to start the worker instead, saying why.
+  firstAgentUserUnit = lib.replaceStrings [ "%i" ] [ "1" ] agentUserUnit;
+  checkAgentUser = pkgs.writeShellScript "${workerUnit}-check-agent-user" ''
+    for db in passwd group; do
+      ${lib.getExe' pkgs.getent "getent"} "$db" tribuchet-agent-1 >/dev/null || {
+        echo "agent user tribuchet-agent-1 not in $db: the agents' users are systemd userdb records in /run/userdb, which resolve only on systemd 249 or later with systemd (nss-systemd) on the $db line of /etc/nsswitch.conf" >&2
+        exit 1
+      }
+    done
+  '';
 in
 {
   # Not under a RuntimeDirectory: systemd creates the socket parents and
@@ -133,14 +144,24 @@ in
   workerServiceConfig = {
     description = "tribuchet build worker";
     wantedBy = [ "multi-user.target" ];
-    # the agent sockets must exist before the worker leases builds
-    wants = lib.optionals (!auto) (map agentSocket agentIds);
-    after = lib.optionals (!auto) (map agentSocket agentIds);
+    # the agent sockets must exist before the worker leases builds;
+    # checkAgentUser needs agent 1's record and user lookups up,
+    # NixOS's nscd included (systemd.special(7))
+    wants = [
+      firstAgentUserUnit
+    ]
+    ++ lib.optionals (!auto) (map agentSocket agentIds);
+    after = [
+      firstAgentUserUnit
+      "nss-user-lookup.target"
+    ]
+    ++ lib.optionals (!auto) (map agentSocket agentIds);
     serviceConfig = {
       Type = "notify";
       DynamicUser = true;
       User = "tribuchet";
       WatchdogSec = "30";
+      ExecStartPre = checkAgentUser;
       ExecStart = "${lib.getExe' package "tribuchet"} worker --config ${workerToml}";
       # Running builds live in the agent services and are re-adopted by
       # the next worker instance.
