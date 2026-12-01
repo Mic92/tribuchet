@@ -5,7 +5,7 @@ mod extras;
 mod outputs;
 mod serve;
 mod staging;
-pub(super) use daemon::ANSWER as DAEMON_ANSWER;
+pub(super) use daemon::{ANSWER as DAEMON_ANSWER, Evidence as DaemonEvidence};
 use outputs::{deliver_outputs, parse_extras, verify_set};
 pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};

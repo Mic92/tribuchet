@@ -15,7 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
-use super::relay::DAEMON_ANSWER;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -80,6 +80,9 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
@@ -179,6 +182,7 @@ impl HubState {
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,

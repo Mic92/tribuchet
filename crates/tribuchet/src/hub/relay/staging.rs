@@ -342,9 +342,9 @@ pub(super) fn order_by_references(infos: Vec<Info>) -> Vec<Info> {
 /// have fails; its failing or not answering is DaemonWait's to settle.
 async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) -> Result<Vec<Info>> {
     let store_dir = StoreDir::default();
-    let mut wait = DaemonWait::new(job);
+    let mut wait = DaemonWait::new(job, state);
     'attempt: loop {
-        let mut guard = wait.connect(&state.daemon_pool).await?;
+        let (mut guard, began) = wait.connect(&state.daemon_pool).await?;
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
             let sp: StorePath = store_dir.parse(p)?;
@@ -363,7 +363,7 @@ async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) ->
             // Its slot is free during the backoff.
             drop(guard);
             let what = format!("querying path info for {p}: {why}");
-            wait.failed(failure, p, &what).await?;
+            wait.failed(failure, began, p, &what).await?;
             continue 'attempt;
         }
         return Ok(out);

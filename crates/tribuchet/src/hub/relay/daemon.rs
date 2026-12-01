@@ -1,22 +1,34 @@
 //! A build's wait for the hub's own nix-daemon. run(c, r) counts the
 //! failures in a row of class c on request r that end the wait's
 //! attempts: a failure of another class, or at another request, starts
-//! it again, and so does a failure waited on. The build fails, naming
-//! the cause, once run(c, r) reaches θ(c); otherwise it waits, its
-//! clients told once, for every failure waiting can clear. θ is 1 for a
-//! refusal of the request and a handshake the hub cannot speak; 2 for a
-//! message it cannot read, which a connection left mid-answer gives once
-//! (harmonia discards a connection whose operation failed, so the next
-//! attempt is on another); and none for anything else: a shortage, an
-//! interruption, an I/O error, a refused handshake, a frame out of place,
-//! an error the hub does not know, a drop or a close, and no answer or
+//! it again, and so does a failure waited on, a drop the journal does
+//! not explain among them. The build fails, naming the cause, once
+//! run(c, r) reaches θ(c); otherwise it waits, its clients told once,
+//! for every failure waiting can clear. θ is 1 for a refusal of the
+//! request, a handshake the hub cannot speak, and a new connection the
+//! daemon closes before the handshake as its journal says it refuses the
+//! hub's user; 2 for a message it cannot read, which a connection left
+//! mid-answer gives once (harmonia discards a connection whose operation
+//! failed, so the next attempt is on another); 3 for a request the
+//! daemon drops as its journal says a worker crashed (evidence.rs); and
+//! none for anything else: a shortage, an interruption, an I/O error, a
+//! refused handshake, a frame out of place, an error the hub does not
+//! know, a drop or close with no such evidence, and no answer or
 //! progress in ANSWER, an overloaded or silent daemon's included. Each
-//! wait counts its own run; a build has one per chunk of its query
-//! (staging.rs, up to 8). A wait ends too, failing the build, once the
+//! wait counts its own run and its own crash lines; a build has one per
+//! chunk of its query (staging.rs, up to 8). So a request that crashes
+//! the daemon's worker every time crashes it 3 times per chunk that asks
+//! for it, and one crash line can count in several waits at once. θ 3
+//! for crashes: the journal is read by time, so one crash of another
+//! client's worker can read as the hub's; three in a row of the same
+//! request make that rare. A wait ends too, failing the build, once the
 //! build has had no attach client for CANCEL_GRACE, the rule run_job
 //! applies to a dispatched build (relay.rs), which cannot run while the
 //! build waits here.
 
+mod evidence;
+
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -26,9 +38,12 @@ use harmonia_store_remote::{
 };
 use tokio::time::{Instant, interval, sleep, timeout};
 
+pub(in crate::hub) use evidence::Evidence;
+
 use super::CANCEL_GRACE;
 use crate::errors::{Result, err_msg};
-use crate::hub::state::{Job, Wait};
+use crate::hub::state::{HubState, Job, Wait};
+use crate::worker::unix_now;
 
 /// Backoff between attempts: the first retry comes a second after the
 /// failure, about as long as a nix-daemon takes to come back from a
@@ -57,12 +72,14 @@ pub(in crate::hub) enum Failure {
     Retried,
     /// The daemon closed the connection mid-request (end of file, a
     /// reset or a broken pipe), as its worker for the connection does
-    /// when it crashes.
+    /// when it crashes. Counted as such only with its journal's word
+    /// that a worker crashed.
     Dropped,
     /// The daemon closed a new connection before answering the
     /// handshake at all, as Nix's daemon does to a user it does not
     /// allow (daemon.cc:234-235), and when it cannot fork a worker or
-    /// its worker cannot open the store (daemon.cc:380-401).
+    /// its worker cannot open the store (daemon.cc:380-401). Counted as
+    /// such only with its journal's refusal of the hub's user.
     Closed,
     /// The daemon answered the handshake as no nix-daemon the hub can
     /// speak to: another magic number, or a protocol version older than
@@ -134,6 +151,7 @@ pub(in crate::hub) fn classify(e: &DaemonError) -> Failure {
 
 pub(in crate::hub) struct DaemonWait<'a> {
     job: &'a Job,
+    state: &'a HubState,
     delay: Duration,
     failures: u32,
     /// run(c, r): the class and request of the failures in a row that
@@ -142,25 +160,34 @@ pub(in crate::hub) struct DaemonWait<'a> {
     /// Since when the build has had no attach client, as seen by the
     /// checks of every wait so far.
     unheard: Mutex<Option<Instant>>,
+    /// The journal's crash lines counted so far: an attempt reads the
+    /// journal from the second it began, which can reach a crash an
+    /// earlier attempt counted.
+    crashes: HashSet<String>,
 }
 
 impl<'a> DaemonWait<'a> {
-    pub(in crate::hub) fn new(job: &'a Job) -> Self {
+    pub(in crate::hub) fn new(job: &'a Job, state: &'a HubState) -> Self {
         Self {
             job,
+            state,
             delay: RETRY_FIRST,
             failures: 0,
             run: None,
             unheard: Mutex::new(None),
+            crashes: HashSet::new(),
         }
     }
 
-    /// A connection, however long the wait for a free one takes.
+    /// A connection, however long the wait for a free one takes, and
+    /// when the attempt began: that wait is not the attempt's, so it began
+    /// at most ANSWER, the connect's bound, before the connection came.
     pub(in crate::hub) async fn connect(
         &mut self,
         pool: &ConnectionPool,
-    ) -> Result<PooledConnectionGuard> {
+    ) -> Result<(PooledConnectionGuard, Instant)> {
         loop {
+            let began = Instant::now();
             let acquire = pool.acquire();
             tokio::pin!(acquire);
             let acquired = if let Ok(acquired) = self.heed(timeout(ANSWER, &mut acquire)).await? {
@@ -170,15 +197,18 @@ impl<'a> DaemonWait<'a> {
                 self.tell(&why).await;
                 self.heed(acquire).await?
             };
+            let began = Instant::now()
+                .checked_sub(ANSWER)
+                .map_or(began, |answer| began.max(answer));
             let (failure, why) = match acquired.map_err(|e| (classify(&e), e.to_string())) {
-                Ok(conn) => return Ok(conn),
+                Ok(conn) => return Ok((conn, began)),
                 // No request has been made yet: what the daemon refuses
                 // in the handshake is about itself.
                 Err((Failure::Refused, why)) => (Failure::Retried, why),
                 Err(failed) => failed,
             };
             let what = format!("connecting to the local nix-daemon: {why}");
-            self.failed(failure, CONNECT, &what).await?;
+            self.failed(failure, began, CONNECT, &what).await?;
         }
     }
 
@@ -224,16 +254,18 @@ impl<'a> DaemonWait<'a> {
         }
     }
 
-    /// The attempt failed at `request` with `what`, which `failure`
-    /// classes: fail the build once the run reaches θ, else tell the
-    /// clients, warn, and back off before the next attempt, unless the
-    /// build is abandoned meanwhile.
+    /// The attempt that began at `began` failed at `request` with `what`,
+    /// which `failure` classes: fail the build once the run reaches θ,
+    /// else tell the clients, warn, and back off before the next attempt,
+    /// unless the build is abandoned meanwhile.
     pub(in crate::hub) async fn failed(
         &mut self,
         failure: Failure,
+        began: Instant,
         request: &str,
         what: &str,
     ) -> Result<()> {
+        let (failure, shown) = self.shown(failure, began, request).await?;
         let run = match &mut self.run {
             Some((f, r, n)) if *f == failure && r == request => {
                 *n += 1;
@@ -244,7 +276,7 @@ impl<'a> DaemonWait<'a> {
                 1
             }
         };
-        if let Some(why) = verdict(failure, run, what) {
+        if let Some(why) = verdict(failure, run, request, what, &shown) {
             return Err(err_msg(why));
         }
         self.failures += 1;
@@ -260,17 +292,60 @@ impl<'a> DaemonWait<'a> {
         Ok(())
     }
 
+    /// `failure` as its evidence classes it: a close is one only with the
+    /// journal's refusal of the hub's user, a drop only with a crash it
+    /// tells of that no earlier attempt counted, each with that line;
+    /// without it, either is waited on. The journal is read from the
+    /// second the attempt began.
+    async fn shown(
+        &mut self,
+        failure: Failure,
+        began: Instant,
+        request: &str,
+    ) -> Result<(Failure, String)> {
+        let since = unix_now().saturating_sub(began.elapsed().as_secs());
+        let evidence = &self.state.daemon_evidence;
+        let shown = match failure {
+            Failure::Closed => self.heed(evidence.refused(&hub_user(), since)).await?,
+            Failure::Dropped => self.heed(evidence.crashed(since, &self.crashes)).await?,
+            _ => return Ok((failure, String::new())),
+        };
+        Ok(match shown {
+            Ok(line) => {
+                if failure == Failure::Dropped {
+                    self.crashes.insert(line.clone());
+                }
+                (failure, line)
+            }
+            Err(why) => {
+                tracing::warn!(id = self.job.id, request, "{why}: waiting");
+                (Failure::Retried, String::new())
+            }
+        })
+    }
+
     async fn tell(&self, why: &str) {
         let note = format!("tribuchet: waiting for the hub's nix-daemon: {why}\n");
         self.job.replay.tell_waiting(Wait::Daemon, note).await;
     }
 }
 
-/// What a build whose run of `n` failures of `failure` reached θ fails
-/// with: `what` the last attempt saw. θ is the guard of each class's
-/// arm, 1 where there is none; below θ, and for a class waited on
-/// however many, None.
-fn verdict(failure: Failure, n: u32, what: &str) -> Option<String> {
+/// The hub's own user, as Nix's daemon names a peer: by its effective
+/// uid's name, or the uid when it has none (authPeer, daemon.cc:218-221
+/// at Nix 7587788).
+pub(in crate::hub) fn hub_user() -> String {
+    let uid = nix::unistd::geteuid();
+    nix::unistd::User::from_uid(uid)
+        .ok()
+        .flatten()
+        .map_or_else(|| uid.to_string(), |u| u.name)
+}
+
+/// What a build whose run of `n` failures of `failure` at `request`
+/// reached θ fails with: `what` the last attempt saw, and `shown`, its
+/// evidence. θ is the guard of each class's arm, 1 where there is none;
+/// below θ, and for a class waited on however many, None.
+fn verdict(failure: Failure, n: u32, request: &str, what: &str, shown: &str) -> Option<String> {
     Some(match failure {
         Failure::Refused => what.to_owned(),
         Failure::Unspoken => format!(
@@ -280,7 +355,18 @@ fn verdict(failure: Failure, n: u32, what: &str) -> Option<String> {
             "{what}: the hub's nix-daemon sent a message the hub does not know, again on \
              another connection, and waiting does not change that"
         ),
-        Failure::Unknown | Failure::Closed | Failure::Dropped | Failure::Retried => return None,
+        Failure::Closed => format!(
+            "{what}: the hub's nix-daemon closed the connection before answering the \
+             handshake: it does not let the hub's user {} connect, as its journal says \
+             ({shown}); allowed-users and trusted-users decide",
+            hub_user()
+        ),
+        Failure::Dropped if n >= 3 => format!(
+            "{what}: the hub's nix-daemon dropped {request} {n} times in a row, each time as its \
+             journal tells of a worker that crashed (the last: {shown}): the request crashes \
+             its worker every time; its journal (journalctl -u nix-daemon) says why"
+        ),
+        Failure::Unknown | Failure::Dropped | Failure::Retried => return None,
     })
 }
 

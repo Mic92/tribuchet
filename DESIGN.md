@@ -181,9 +181,10 @@ all been gone 10 s it fails, as a dispatched build is cancelled
 
 | class | θ |
 |---|---|
-| a refusal of the request, a handshake the hub cannot speak | 1 |
+| a refusal of the request, a handshake the hub cannot speak, a new connection closed before the handshake as the daemon's journal says it refuses the hub's user | 1 |
 | a message the hub cannot read | 2 |
-| anything else: a drop or close, no answer within a minute, a silent daemon's included | ∞ |
+| a request the daemon drops as its journal says a worker crashed | 3 |
+| anything else: a drop or close with no such word in the journal, no answer within a minute, a silent daemon's included | ∞ |
 
 Both sides back this with an on-disk chunk store (hub:
 `chunk-cache-bytes`, worker: `chunk-store-bytes`, 10 GiB default): append-only packs with S3-FIFO eviction, chosen over LRU

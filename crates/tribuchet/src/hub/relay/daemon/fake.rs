@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::super::staging::tests::test_job;
+use super::Evidence;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{AttachEvent, attach_event};
 use crate::sockpath;
@@ -241,6 +242,8 @@ pub(in crate::hub) fn hub_scripted(
         ..PoolConfig::default()
     };
     state.daemon_pool = ConnectionPool::new(socket, config);
+    // No test reads the host's journal.
+    state.daemon_evidence = Evidence::Unread;
     (state, conns)
 }
 
