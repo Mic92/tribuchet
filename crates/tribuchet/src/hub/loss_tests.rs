@@ -4,7 +4,11 @@ use super::*;
 
 use state::Replay;
 
-use crate::proto::{BuildRequest, BuildResult, DECLINE_EXIT_CODE, Manifest, Resumed, Started};
+use crate::proto::{
+    BuildRequest, BuildResult, DECLINE_EXIT_CODE, Manifest, Need, Resumed, Started,
+};
+use Said::{Delivered, Done, Holds, Nothing, Runs, Staged};
+use Take::{Back, Fresh};
 
 fn job(replay: Arc<Replay>) -> Job {
     Job {
@@ -21,15 +25,26 @@ fn job(replay: Arc<Replay>) -> Job {
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
     }
 }
 
-/// Supervise `job` on a session whose worker said `said` of the build
-/// and nothing else before it was gone.
+/// Supervise `job` on a session of worker w1 whose worker said `said` of
+/// the build and nothing else before it was gone.
 async fn lose(
     state: &Arc<HubState>,
     job: Job,
     said: impl IntoIterator<Item = worker_message::Msg>,
+) {
+    lose_as(state, job, said, (u64::MAX, "w1".to_owned())).await;
+}
+
+/// `lose` on `worker`'s session (its id and name).
+async fn lose_as(
+    state: &Arc<HubState>,
+    job: Job,
+    said: impl IntoIterator<Item = worker_message::Msg>,
+    worker: (u64, String),
 ) {
     let router = Router::default();
     let in_rx = router.register(&job.id);
@@ -43,7 +58,7 @@ async fn lose(
     drop(worker_tx);
     route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
     let sess = Arc::new(WorkerSession::new());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
     let first = out_rx.try_recv().ok().and_then(Result::ok);
     assert!(
         matches!(
@@ -54,26 +69,53 @@ async fn lose(
     );
 }
 
-/// Lose a build to one session after another, the n-th of which said
-/// `said(n)`: the number of losses it was requeued after. The next one
-/// ended it with what its client is told last.
-async fn requeues(
-    said: impl Fn(u32) -> Option<worker_message::Msg>,
-) -> (u32, Option<attach_event::Event>) {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+/// A session of worker `name`, registered holding `keys`.
+fn register(state: &Arc<HubState>, name: &str, keys: &[&str]) -> CapsGuard {
     let caps = WorkerCaps {
-        name: "w1".into(),
+        name: name.into(),
         connected_at: Instant::now(),
         systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
         max_jobs: 1,
     };
     let worker = CapsGuard::new(state.clone(), caps);
+    let keys = keys.iter().map(|&k| k.to_owned()).collect();
+    state.held.lock().unwrap().insert(worker.id, keys);
+    worker
+}
+
+/// The queued build taken for `worker`, by key if `by_key`, with the
+/// loss pending on it settled.
+async fn take(state: &Arc<HubState>, worker: &CapsGuard, by_key: bool) -> Option<Job> {
+    let job = if by_key {
+        state.take_job_by_key(worker.id).await
+    } else {
+        state.take_job(&worker.caps, worker.id).await
+    };
+    losses::settle(state, job?, &worker.caps.name, by_key).await
+}
+
+/// Lose a build to one session after another of w1, the n-th of which
+/// said `said(n)`, w1 back each time, holding the build if `by_key`: the
+/// number of losses it was requeued after. The next one ended it with
+/// what its client is told last.
+async fn requeues(
+    said: impl Fn(u32) -> Option<worker_message::Msg>,
+    by_key: bool,
+) -> (u32, Option<attach_event::Event>) {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let worker = register(&state, "w1", &[]);
     let replay = Arc::new(Replay::default());
     let mut client = replay.subscribe().await;
     let mut job = job(replay);
     for n in 0..=MAX_TRANSPORT_LOSSES + MAX_JOB_ATTEMPTS {
         lose(&state, job, said(n)).await;
-        let Some(requeued) = state.take_job(&worker.caps, worker.id).await else {
+        let keys = if by_key {
+            HashSet::from(["k1".to_owned()])
+        } else {
+            HashSet::new()
+        };
+        state.held.lock().unwrap().insert(worker.id, keys);
+        let Some(requeued) = take(&state, &worker, by_key).await else {
             let mut told = None;
             while let Ok(Ok(e)) = client.try_recv() {
                 told = e.event;
@@ -94,6 +136,7 @@ fn started() -> worker_message::Msg {
 fn resumed() -> worker_message::Msg {
     worker_message::Msg::Resumed(Resumed {
         build_id: "j1".into(),
+        finished: false,
     })
 }
 
@@ -108,7 +151,7 @@ fn failed(told: Option<&attach_event::Event>) -> bool {
 async fn losses_before_a_start_decline_a_build_at_the_transport_cap() {
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(
-        requeues(|_| None).await,
+        requeues(|_| None, false).await,
         (MAX_TRANSPORT_LOSSES, Some(declined))
     );
 }
@@ -121,7 +164,10 @@ async fn losses_before_a_start_decline_a_build_at_the_transport_cap() {
 async fn losses_after_started_decline_a_build_at_the_attempt_cap() {
     let said = |n: u32| (n >= MAX_JOB_ATTEMPTS).then(started);
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    assert_eq!(requeues(said).await, (2 * MAX_JOB_ATTEMPTS, Some(declined)));
+    assert_eq!(
+        requeues(said, false).await,
+        (2 * MAX_JOB_ATTEMPTS, Some(declined))
+    );
 }
 
 /// A worker that resumed the build may run it still, whatever happens
@@ -130,7 +176,7 @@ async fn losses_after_started_decline_a_build_at_the_attempt_cap() {
 async fn losses_after_resumed_count_in_transport() {
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(
-        requeues(|_| Some(resumed())).await,
+        requeues(|_| Some(resumed()), true).await,
         (MAX_TRANSPORT_LOSSES, Some(declined))
     );
 }
@@ -213,7 +259,8 @@ async fn an_error_on_a_live_session_declines_the_build() {
         .unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let sess = Arc::new(WorkerSession::new());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess).await;
+    let worker = (0, "w1".to_owned());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
     let mut told = Vec::new();
     while let Ok(Ok(e)) = client.try_recv() {
         told.extend(e.event);
@@ -271,4 +318,172 @@ async fn a_loss_while_a_result_is_delivered_counts_in_transport() {
     let queue = state.queue.lock().await;
     let lost = queue.front().expect("not requeued");
     assert_eq!((lost.attempts, lost.transport_losses), (0, 1));
+}
+
+/// How a dispatch of the build is taken: fresh by a new session of the
+/// worker named, or by key by one that holds the build.
+#[derive(Clone, Copy)]
+enum Take {
+    Fresh(&'static str),
+    Back(&'static str),
+}
+
+/// What the worker says of the build before its session dies.
+#[derive(Clone, Copy)]
+enum Said {
+    Nothing,
+    /// It asks for its inputs: it starts the build over.
+    Staged,
+    /// Its run starts (Started).
+    Runs,
+    /// It holds a run of the build, unfinished (Resumed).
+    Holds,
+    /// It holds a run of the build, finished (Resumed).
+    Done,
+    /// Its run starts and succeeds; the delivery is under way.
+    Delivered,
+}
+
+const OUT: &str = "/nix/store/00000000000000000000000000000000-o";
+
+fn said(said: Said) -> Vec<worker_message::Msg> {
+    let resumed = |finished| {
+        let build_id = "j1".into();
+        worker_message::Msg::Resumed(Resumed { build_id, finished })
+    };
+    let need = Need {
+        build_id: "j1".into(),
+        ..Default::default()
+    };
+    let output = Manifest {
+        store_path: OUT.into(),
+        hashes: vec![7; 32],
+        sizes: vec![1],
+        ..Default::default()
+    };
+    let result = BuildResult {
+        build_id: "j1".into(),
+        outputs: vec![output],
+        ..Default::default()
+    };
+    match said {
+        Nothing => vec![],
+        Staged => vec![worker_message::Msg::Need(need)],
+        Runs => vec![started()],
+        Holds => vec![resumed(false)],
+        Done => vec![resumed(true)],
+        Delivered => vec![started(), worker_message::Msg::Result(result)],
+    }
+}
+
+/// The queued build taken as `how`, and the new session it went to.
+async fn taken(state: &Arc<HubState>, how: Take) -> Option<(Job, CapsGuard)> {
+    let (name, keys): (_, &[&str]) = match how {
+        Fresh(name) => (name, &[]),
+        Back(name) => (name, &["k1"]),
+    };
+    let worker = register(state, name, keys);
+    let job = take(state, &worker, !keys.is_empty()).await?;
+    Some((job, worker))
+}
+
+/// The queued build, taken as `last` after dispatches taken and lost as
+/// `lost`: its genuine losses, losses in transport and whether a loss is
+/// pending; or, once it is no longer handed out, what its client was
+/// told last.
+async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bool), String> {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let mut job = job(Arc::default());
+    job.req.outputs = [("out".to_owned(), OUT.to_owned())].into();
+    let mut client = job.replay.subscribe().await;
+    state.queue.lock().await.push_back(job);
+    for &(how, s) in lost {
+        let Some((job, worker)) = taken(&state, how).await else {
+            break;
+        };
+        let session = (worker.id, worker.caps.name.clone());
+        lose_as(&state, job, said(s), session).await;
+    }
+    if let Some((job, _)) = taken(&state, last).await {
+        return Ok((job.attempts, job.transport_losses, job.loss.is_some()));
+    }
+    let mut told = None;
+    while let Ok(Ok(e)) = client.try_recv() {
+        told = e.event;
+    }
+    Err(format!("{told:?}"))
+}
+
+/// Which loss counts how, settled by the dispatch after it. A run that
+/// started, its worker back without it, is genuine; its worker not back,
+/// or another holding the build, may run it still: in transport, as a
+/// loss before a start, while a run was resumed, or while a result was
+/// delivered. Its worker resuming it costs nothing. Each session's end
+/// counts once.
+#[tokio::test]
+async fn each_sequence_of_losses_counts_as_decided() {
+    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    let told = format!("{:?}", Some(exit));
+    let declined = || Err(told.clone());
+    let rows = [
+        (
+            vec![(Fresh("w"), Staged); 12],
+            Fresh("w"),
+            Ok((0, 12, false)),
+        ),
+        (vec![(Fresh("w"), Staged); 13], Fresh("w"), declined()),
+        (vec![(Fresh("w"), Nothing); 13], Fresh("w"), declined()),
+        (vec![(Fresh("w"), Runs)], Fresh("w"), Ok((1, 0, false))),
+        (vec![(Fresh("w"), Runs); 4], Fresh("w"), declined()),
+        (vec![(Fresh("w1"), Runs)], Fresh("w2"), Ok((0, 1, false))),
+        (vec![(Fresh("w1"), Runs)], Back("w2"), Ok((0, 1, false))),
+        (vec![(Fresh("w1"), Runs)], Back("w1"), Ok((0, 0, true))),
+        (vec![(Back("w1"), Holds)], Back("w2"), Ok((0, 1, false))),
+        (vec![(Back("w1"), Holds)], Fresh("w2"), Ok((0, 1, false))),
+        (
+            vec![(Fresh("w1"), Runs), (Back("w1"), Nothing)],
+            Back("w2"),
+            Ok((0, 1, false)),
+        ),
+        (
+            vec![(Back("w1"), Holds), (Back("w1"), Staged)],
+            Back("w1"),
+            Ok((1, 2, true)),
+        ),
+        (
+            vec![(Fresh("w1"), Delivered), (Back("w1"), Staged)],
+            Back("w1"),
+            Ok((0, 2, true)),
+        ),
+        (
+            vec![(Back("w1"), Done), (Back("w1"), Staged)],
+            Back("w1"),
+            Ok((0, 2, true)),
+        ),
+        (
+            [vec![(Fresh("w1"), Delivered)], vec![(Back("w1"), Done); 12]].concat(),
+            Back("w1"),
+            declined(),
+        ),
+        (vec![(Back("w1"), Holds); 12], Back("w1"), Ok((0, 12, true))),
+        (vec![(Back("w1"), Holds); 13], Back("w1"), declined()),
+        (
+            [
+                vec![(Back("w1"), Holds); 7],
+                vec![(Fresh("w2"), Staged)],
+                vec![(Back("w2"), Holds); 5],
+            ]
+            .concat(),
+            Back("w2"),
+            declined(),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (lost, last, counted)) in rows.into_iter().enumerate() {
+        let after = after_losses(&lost, last).await;
+        if after != counted {
+            wrong.push(format!("row {n}: {after:?}, not {counted:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

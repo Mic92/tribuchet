@@ -474,6 +474,7 @@ mod tests {
             attempts: 0,
             transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 

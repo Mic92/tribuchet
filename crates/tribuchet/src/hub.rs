@@ -29,6 +29,7 @@ use crate::proto::{
 mod chunkcache;
 #[cfg(test)]
 mod loss_tests;
+mod losses;
 mod metrics;
 mod relay;
 mod serve;
@@ -38,6 +39,7 @@ pub use serve::run;
 
 use crate::errors::{Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
+use losses::Dispatch;
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -46,11 +48,11 @@ use state::{HubState, Job, WorkerCaps};
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-/// A worker-session loss requeues a job at most this many times.
+/// Losses of a started run (hub/losses.rs), and failures before an
+/// assignment went out on a live session, that a build survives.
 const MAX_JOB_ATTEMPTS: u32 = 3;
-/// A session lost before the worker said a run of the job started, while
-/// it resumed a run, or while a run's result was delivered says nothing
-/// about the build: such losses are counted apart, to this cap.
+/// A loss in transport (hub/losses.rs) says nothing about the build:
+/// such losses are counted apart, to this cap.
 const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
@@ -303,13 +305,20 @@ async fn worker_loop(
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
+            let name = &register.worker_name;
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
+                let Some(job) = losses::settle(&state, job, name, true).await else {
+                    continue;
+                };
                 break job;
             }
             if capacity.load(Ordering::SeqCst) > 0
                 && let Some(job) = state.take_job(&caps, worker_id).await
             {
+                let Some(job) = losses::settle(&state, job, name, false).await else {
+                    continue;
+                };
                 capacity.fetch_sub(1, Ordering::SeqCst);
                 break job;
             }
@@ -343,6 +352,7 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
+            (worker_id, register.worker_name.clone()),
         ));
     }
     // Builds in flight fail through their closed router channels.
@@ -405,6 +415,7 @@ async fn decline(state: &HubState, job: &Job, why: &str) {
 }
 
 /// Run one dispatched job and settle it: finish, requeue, decline or fail.
+/// `worker` is the session's id and worker name.
 async fn supervise_job(
     state: Arc<HubState>,
     mut job: Job,
@@ -412,20 +423,11 @@ async fn supervise_job(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    worker: (u64, String),
 ) {
     let _running = state.metrics.running(&job.req.system);
-    let mut dispatched = false;
-    let mut started = false;
-    let res = run_job(
-        &state,
-        &job,
-        &out_tx,
-        in_rx,
-        sess,
-        &mut dispatched,
-        &mut started,
-    )
-    .await;
+    let mut dispatch = Dispatch::default();
+    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatch).await;
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
@@ -435,11 +437,21 @@ async fn supervise_job(
     };
     let err = chain(&err);
     let session_dead = router.is_closed() || out_tx.is_closed();
-    let why = if session_dead || !dispatched {
+    if session_dead && dispatch.sent {
+        // What the dispatch said settles how its loss counts (losses.rs).
+        let Some(job) = losses::lost(&state, job, &dispatch, worker).await else {
+            return;
+        };
+        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+        return;
+    }
+    let why = if session_dead || !dispatch.sent {
         // Neither a dead session nor a failure before the worker saw the
         // assignment is a build verdict: requeue so this worker (by dedupe
         // key) or another one picks it up.
-        match count(&mut job, session_dead && !started) {
+        match count(&mut job, session_dead) {
             Ok(()) => {
                 tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
                 Metrics::inc(&state.metrics.requeued);

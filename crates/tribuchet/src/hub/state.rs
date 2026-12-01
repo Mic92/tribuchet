@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::losses::Loss;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -51,15 +52,15 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Losses of a started run (hub/losses.rs): capped so a crash-looping
+    /// build cannot bounce forever.
     pub(super) attempts: u32,
-    /// Those of them where the session died before a run of the job
-    /// started, while a run was resumed or its result delivered: counted
-    /// here instead, with a cap of their own.
+    /// Losses in transport (hub/losses.rs), with a cap of their own.
     pub(super) transport_losses: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
+    /// The loss the next dispatch settles (hub/losses.rs).
+    pub(super) loss: Option<Loss>,
 }
 
 impl Job {
@@ -405,6 +406,7 @@ mod tests {
             attempts: 0,
             transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 

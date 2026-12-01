@@ -38,6 +38,8 @@ message WorkerMessage {
 
 message Resumed {
   string build_id = 1;
+  // The run has finished: what follows is its result.
+  bool finished = 2;
 }
 
 message Started {
