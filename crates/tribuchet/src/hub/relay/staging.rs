@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
@@ -15,7 +16,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
-use super::serve::{compute_recipe, serve_need};
+use super::serve::{Served, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -41,6 +42,8 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
 }
 
 impl WorkerSession {
@@ -48,6 +51,7 @@ impl WorkerSession {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            worker: String::new(),
         }
     }
 
@@ -87,6 +91,8 @@ pub(super) struct Staging<'a> {
     needs: usize,
     chunks: usize,
     summed: bool,
+    /// How its chunks were served, logged with those.
+    served: Arc<Served>,
     first_need: bool,
     report: report::Ticker,
 }
@@ -113,6 +119,7 @@ impl<'a> Staging<'a> {
             needs: 0,
             chunks: 0,
             summed: false,
+            served: Arc::default(),
             first_need: true,
             report: report::Ticker::new(),
         }
@@ -122,7 +129,19 @@ impl<'a> Staging<'a> {
     pub(super) fn summarize(&mut self) {
         if !mem::replace(&mut self.summed, true) {
             let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-            tracing::info!(id, needs, chunks, "needs served");
+            let s = &*self.served;
+            tracing::info!(
+                id,
+                worker = self.sess.worker.as_str(),
+                needs,
+                chunks,
+                cached = s.cached.load(Relaxed),
+                repacked = s.repacked.load(Relaxed),
+                plain_bytes = s.plain_bytes.load(Relaxed),
+                wire_bytes = s.wire_bytes.load(Relaxed),
+                serve_us = s.serve_us.load(Relaxed),
+                "needs served"
+            );
         }
     }
 
@@ -213,8 +232,10 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
+        let served = self.served.clone();
         self.serving = Some(Box::pin(async move {
-            let chunks = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
+            let to = (sess, &*served);
+            let chunks = serve_need(cache, job, &sent, needed, &out_tx, to).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
