@@ -39,7 +39,7 @@ pub(in crate::hub) struct WorkerSession {
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
     /// The session's channel for chunk frames and tmp dirs.
-    pub(super) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
+    pub(in crate::hub) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
 
 impl WorkerSession {

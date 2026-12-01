@@ -322,7 +322,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         state.clone(),
         worker_id,
     ));
-    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone()));
+    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone(), bulk_tx.clone()));
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk_tx)));
 
     'outer: loop {
@@ -393,6 +393,7 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
+    let bulk = sess.bulk.0.clone();
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
@@ -404,8 +405,9 @@ async fn supervise_job(
     let err = chain(&err);
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
-    let session_dead = router.is_closed() || out_tx.is_closed();
+    // key) or another one picks it up. Either half of the session failing
+    // is its death.
+    let session_dead = router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);

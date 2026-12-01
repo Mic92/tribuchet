@@ -87,10 +87,20 @@ impl Pending {
     }
 }
 
-/// Route the session's bulk until it closes or says nothing for
-/// WORKER_SILENCE_TIMEOUT: the worker beats on it as on its Control.
-pub(super) async fn route_bulk(mut in_rx: mpsc::Receiver<WorkerMessage>, router: Router) {
-    while let Ok(Some(m)) = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()).await {
+/// Route the session's bulk until either of its halves closes or it says
+/// nothing for WORKER_SILENCE_TIMEOUT: the worker beats on it as on its
+/// Control.
+pub(super) async fn route_bulk(
+    mut in_rx: mpsc::Receiver<WorkerMessage>,
+    router: Router,
+    out: mpsc::Sender<Result<HubMessage, Status>>,
+) {
+    loop {
+        let m = tokio::select! {
+            m = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()) => m.ok().flatten(),
+            () = out.closed() => None,
+        };
+        let Some(m) = m else { break };
         if let Some(m) = m.msg {
             router.route(m).await;
         }

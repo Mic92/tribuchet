@@ -227,3 +227,103 @@ async fn the_hub_beats_and_ends_a_session_silent_on_its_session() {
     let ended = tokio::time::timeout(2 * WORKER_SILENCE_TIMEOUT, closed).await;
     assert!(ended.is_err(), "the session ended though its Session beat");
 }
+
+/// A worker serving x86_64-linux, so that a requeued build stays queued.
+fn capable_worker(state: &Arc<HubState>) -> CapsGuard {
+    let caps = WorkerCaps {
+        name: "w".into(),
+        connected_at: Instant::now(),
+        systems: HashMap::from([("x86_64-linux".into(), HashSet::new())]),
+        max_jobs: 1,
+    };
+    CapsGuard::new(state.clone(), caps)
+}
+
+/// A dispatch whose Session cannot take its bulk (the tmp dir, at the
+/// first Need), its Control alive, lost its session: the build is
+/// requeued, and its client is never failed.
+#[tokio::test(start_paused = true)]
+async fn a_bulk_send_that_fails_loses_the_session_not_the_build() {
+    // The Session's hub-to-worker half is gone; nothing else is.
+    let bulk = mpsc::channel(1).0;
+    lose_bulk(bulk).await;
+}
+
+async fn lose_bulk(bulk: mpsc::Sender<Result<HubMessage, Status>>) {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let _worker = capable_worker(&state);
+    let j = job(1, 1);
+    let _client = j.replay.subscribe().await;
+    let router = Router::default();
+    let in_rx = router.register(&j.id);
+    let (out_tx, mut from_hub) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
+    let settled = tokio::spawn(supervise_job(
+        state.clone(),
+        j,
+        router.clone(),
+        out_tx,
+        in_rx,
+        sess,
+    ));
+    let m = tokio::time::timeout(Duration::from_mins(1), from_hub.recv()).await;
+    let m = m.ok().flatten().and_then(|m| m.ok()?.msg);
+    assert!(
+        matches!(m, Some(hub_message::Msg::Assignment(_))),
+        "no assignment"
+    );
+    let need = Need {
+        build_id: "b1".into(),
+        ..Default::default()
+    };
+    router.route(worker_message::Msg::Need(need)).await;
+    let ended = tokio::time::timeout(2 * WORKER_SILENCE_TIMEOUT, settled).await;
+    assert!(ended.is_ok(), "the dispatch outlived its Session");
+    let m = &state.metrics;
+    let counts = [&m.failed, &m.requeued].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(counts, [0, 1], "failed, requeued");
+    assert_eq!(state.queue.lock().await.len(), 1, "not queued");
+}
+
+/// A session whose Session's hub-to-worker half closes, its Control and
+/// the worker-to-hub half alive, ends at once; its build is requeued, not
+/// failed. The bound ends a form that waits for the Session's silence.
+#[tokio::test(start_paused = true)]
+async fn a_session_whose_bulk_closes_ends() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let j = job(1, 0);
+    let _client = j.replay.subscribe().await;
+    state.queue.lock().await.push_back(j);
+    let register = Register {
+        worker_name: "w".into(),
+        caps: vec![SystemCaps {
+            system: "x86_64-linux".into(),
+            features: vec![],
+        }],
+        resumable_keys: vec!["k1".into()],
+        ..Default::default()
+    };
+    let (out_tx, mut from_hub) = mpsc::channel(64);
+    let (_to_hub, in_rx) = mpsc::channel(64);
+    let (bulk_tx, from_bulk) = mpsc::channel(64);
+    let (_to_bulk, bulk_rx) = mpsc::channel(64);
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    let hub = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
+    let assigned = async {
+        while let Some(m) = from_hub.recv().await {
+            if let Some(hub_message::Msg::Assignment(_)) = m.unwrap().msg {
+                return true;
+            }
+        }
+        false
+    };
+    let assigned = tokio::time::timeout(Duration::from_mins(1), assigned).await;
+    assert!(matches!(assigned, Ok(true)), "no assignment");
+    drop(from_bulk);
+    let ended = tokio::time::timeout(Duration::from_secs(5), hub).await;
+    assert!(ended.is_ok(), "the session lives on");
+    settled().await;
+    let m = &state.metrics;
+    let counts = [&m.failed, &m.requeued].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(counts, [0, 1], "failed, requeued");
+}
