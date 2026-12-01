@@ -24,7 +24,7 @@ use crate::proto::{
 
 /// How long a dispatched build may run with no attach client listening
 /// before the hub cancels it on the worker.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
+pub(super) const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
