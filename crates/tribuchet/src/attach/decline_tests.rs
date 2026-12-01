@@ -39,7 +39,16 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
         tokio::spawn(hub.serve_with_incoming(incoming));
     }
     let expected = [out.to_string_lossy().into_owned()];
-    attempt_build(&BuildRequest::default(), &[], &socket, &expected, dir).await
+    let mut written = HashSet::new();
+    attempt_build(
+        &BuildRequest::default(),
+        &[],
+        &socket,
+        &expected,
+        dir,
+        &mut written,
+    )
+    .await
 }
 
 /// Nix clears nothing before building a declined build: one whose output

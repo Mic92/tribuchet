@@ -48,8 +48,9 @@ use state::{HubState, Job, WorkerCaps};
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
-/// A session lost before the worker said a run of the job started says
-/// nothing about the build: such losses are counted apart, to this cap.
+/// A session lost before the worker said a run of the job started, while
+/// it resumed a run, or while a run's result was delivered says nothing
+/// about the build: such losses are counted apart, to this cap.
 const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
