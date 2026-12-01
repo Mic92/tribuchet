@@ -1,9 +1,12 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::time::Instant;
 
 use super::*;
+use crate::hub::testlog;
 
 /// A request for a build named `name`, with its one output.
 fn named(name: &str) -> BuildRequest {
@@ -123,13 +126,14 @@ fn row(name: &str) -> Row {
 }
 
 /// Hand `names` to `write` as one batch, the channel then closed.
-fn batch(conn: &Connection, dropped: &AtomicU64, names: &[&str]) {
+fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
     let (tx, rx) = mpsc::channel();
     for name in names {
+        tally.uncommitted.fetch_add(1, Ordering::Relaxed);
         tx.send(row(name)).unwrap();
     }
     drop(tx);
-    write(conn, &rx, dropped);
+    write(conn, &rx, tally);
 }
 
 /// A hub's stop commits the rows queued, and the hub that opens the
@@ -155,7 +159,7 @@ fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
         &Of::default(),
     );
     closed(&record);
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert_eq!(used.expect(&named("hello-2.13")), 4000);
     assert_eq!(expected(&path, "hello-2.13"), 4000);
     let run_of = |(exit_code, milli): (i32, i64)| -> Fields {
@@ -210,7 +214,7 @@ fn a_record_that_is_missing_is_made_and_its_commits_are_synced() {
     let (_dir, path) = nowhere();
     let (conn, lock, _used) = take(&path).unwrap().unwrap();
     assert_eq!(pragma::<i64>(&conn, "synchronous"), 2, "FULL");
-    batch(&conn, &AtomicU64::new(0), &["hello-2.12"]);
+    batch(&conn, &Tally::default(), &["hello-2.12"]);
     release(conn, lock);
     assert_eq!(names(&path), ["hello-2.12"]);
     assert_eq!(expected(&path, "hello-2.13"), 3000);
@@ -310,26 +314,34 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
 }
 
-/// While one hub writes a record, another that opens it records
-/// nothing and learns nothing from it.
+/// While one hub writes a record, another that opens it folds what it
+/// reads and records nothing, and says so; the writer says what it
+/// folded.
 #[test]
-fn a_second_opener_records_nothing() {
+fn a_second_opener_folds_and_records_nothing() {
     let (_dir, path) = nowhere();
-    let (first, learned) = opened(&path);
-    first.result(
+    let (earlier, learned) = opened(&path);
+    earlier.result(
         &learned,
         &named("hello-2.12"),
         0,
         &ran(4000),
         &Of::default(),
     );
+    closed(&earlier);
+    testlog::capture();
+    let (first, _learned) = opened(&path);
+    let folded = testlog::line("build record folded");
+    assert!(folded.contains("rows=1 keys=1"), "{folded}");
     let (second, used) = opened(&path);
     assert!(writes(&first) && !writes(&second));
+    assert_eq!(used.expect(&named("hello-2.12")), 4000, "not folded");
+    let line = testlog::line("not written by this hub");
+    assert!(line.contains("rows=1"), "{line}");
     second.result(&used, &named("other-1.0"), 0, &ran(4000), &Of::default());
-    assert_eq!(used.expect(&named("hello-2.12")), 1000);
     closed(&second);
     closed(&first);
-    assert_eq!(second.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(second.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert_eq!(names(&path), ["hello-2.12"]);
     let (third, _used) = opened(&path);
     assert!(writes(&third), "the lock outlived its writer");
@@ -348,28 +360,39 @@ fn a_released_record_is_free_while_a_copy_of_its_lock_lives() {
     drop(copy);
 }
 
-/// A batch whose commit fails is dropped whole and counted, and not
-/// tried again: the file refuses one row of two (a trigger of the
-/// test's), then takes a later batch, then is opened read-only.
+/// A batch whose commit fails is kept, in order, and committed with
+/// the next rows, the failure counted: the file refuses rows while a
+/// flag of the test's is set (a trigger), then takes them. Rows still
+/// not committed as the writer's channel closes are said lost.
 #[test]
-fn a_batch_whose_commit_fails_is_dropped_and_counted() {
+fn a_failed_batch_is_kept_and_committed_with_the_next() {
     let (_dir, path) = nowhere();
     let (conn, _lock, _used) = take(&path).unwrap().unwrap();
-    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON result WHEN NEW.name = 'refused-1' \
+    let refuse = "CREATE TABLE flag (fail INTEGER); INSERT INTO flag VALUES (1); \
+                  CREATE TRIGGER refuse BEFORE INSERT ON result WHEN (SELECT fail FROM flag) \
                   BEGIN SELECT RAISE(ABORT, 'refused'); END;";
     run(&path, refuse);
-    let dropped = AtomicU64::new(0);
-    batch(&conn, &dropped, &["first-1", "refused-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    let tally = Tally::default();
+    tally.uncommitted.store(2, Ordering::Relaxed);
+    let mut pending = vec![row("first-1"), row("second-1")];
+    commit(&conn, &mut pending, &tally, "kept");
+    let counts = |t: &Tally| {
+        let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        (load(&t.uncommitted), load(&t.failed))
+    };
+    assert_eq!((pending.len(), counts(&tally)), (2, (2, 1)));
     assert!(names(&path).is_empty());
-    batch(&conn, &dropped, &["later-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(names(&path), ["later-1"]);
-    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
-    let read_only = Connection::open_with_flags(&path, read_only).unwrap();
-    batch(&read_only, &dropped, &["unwritable-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 3);
-    assert_eq!(names(&path), ["later-1"]);
+    run(&path, "UPDATE flag SET fail = 0");
+    tally.uncommitted.store(3, Ordering::Relaxed);
+    pending.push(row("third-1"));
+    commit(&conn, &mut pending, &tally, "kept");
+    assert_eq!((pending.len(), counts(&tally)), (0, (0, 1)));
+    assert_eq!(names(&path), ["first-1", "second-1", "third-1"]);
+    run(&path, "UPDATE flag SET fail = 1");
+    testlog::capture();
+    batch(&conn, &tally, &["fourth-1"]);
+    assert_eq!(counts(&tally), (1, 3));
+    testlog::line("rows not committed, lost as the hub stops");
 }
 
 /// A record whose writer's channel is `rows`, the writer's end told
@@ -382,12 +405,12 @@ fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
 }
 
 /// A result is a row where it has a name and the record is written;
-/// one the writer is not there to take is counted.
+/// one the writer is not there to take stays uncommitted.
 #[test]
-fn a_row_the_writer_is_not_there_to_take_is_counted() {
+fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     let (never_opened, used) = (Record::default(), Used::default());
     never_opened.result(&used, &named("hello-2.12"), 0, &ran(4000), &Of::default());
-    assert_eq!(never_opened.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(never_opened.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert!(never_opened.close().is_none());
     let (tx, rx) = mpsc::channel();
     let (record, _done) = written_to(tx);
@@ -403,31 +426,46 @@ fn a_row_the_writer_is_not_there_to_take_is_counted() {
     assert_eq!(sent.len(), 1, "a result without a name is no row");
     let now = matches!(sent[0].values[0], Value::Integer(t) if t > 1_700_000_000_000);
     assert!(now, "the time is now");
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 1);
     drop(rx);
     record.result(&used, &named("hello-2.12"), 0, &ran(4000), &Of::default());
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 1);
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 2);
 }
 
-/// The hub's stop waits for the writer's last commit and no longer
-/// than five seconds: a writer that never ends holds it that long on
-/// tokio's clock, one that ended not at all, and none not at all.
+/// The hub's stop waits for the writer's last commit however long it
+/// takes: an hour on tokio's clock, then as long as the writer has not
+/// ended; and not at all once it has, or where there is none.
 #[tokio::test(start_paused = true)]
-async fn the_stop_waits_for_the_last_commit_and_for_no_more_than_its_bound() {
-    let (tx, _rx) = mpsc::channel();
-    let (record, _never) = written_to(tx);
-    let start = Instant::now();
-    record.stop().await;
-    let waited = start.elapsed();
-    let bound = Duration::from_secs(5);
-    let late = bound + Duration::from_millis(2);
-    assert!(bound <= waited && waited < late, "{waited:?}");
-    assert!(!writes(&record));
+async fn the_stop_waits_for_the_last_commit_however_long() {
     let (tx, _rx) = mpsc::channel();
     let (record, done) = written_to(tx);
+    let stop = record.stop();
+    tokio::pin!(stop);
+    tokio::select! {
+        () = &mut stop => panic!("the stop did not wait for the last commit"),
+        () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+    }
     drop(done);
     let start = Instant::now();
-    record.stop().await;
+    stop.await;
     record.stop().await;
     assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!writes(&record));
+}
+
+/// A lock file left as another user's, which this one cannot write,
+/// still locks the record and is taken.
+#[test]
+fn a_lock_file_this_user_cannot_write_still_locks() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lock = path.with_extension("sqlite.lock");
+    File::create(&lock).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    let (first, _used) = opened(&path);
+    assert!(writes(&first), "a lock file it cannot write refused");
+    let (second, _used) = opened(&path);
+    assert!(!writes(&second), "not locked");
+    closed(&second);
+    closed(&first);
 }

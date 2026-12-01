@@ -1,9 +1,10 @@
 //! The hub's build record: a SQLite file with a row for every build
 //! result that carries usage and for every dispatch, appended to and
 //! never changed. What the hub learned of builds' cores
-//! (placement::Used) is its fold, taken as the hub starts. One writer thread commits the rows; handing it
-//! one never waits. A batch whose commit fails is dropped and counted;
-//! a crash loses the rows handed over and not yet committed.
+//! (placement::Used) is its fold, taken as the hub starts. One writer
+//! thread commits the rows; handing it one never waits. A batch whose
+//! commit fails is kept and committed with the next; a crash loses the
+//! rows handed over and not yet committed.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -12,12 +13,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
 
 use super::placement::{Used, name_of};
 use super::state::Job;
@@ -53,9 +53,6 @@ const WIDE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER N
     peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL, build TEXT, key TEXT, \
     declared INTEGER, out_path TEXT, frozen_ms INTEGER)";
 const VERSION: i64 = 3;
-
-/// How long the hub's stop waits for the writer's last commit.
-const STOP: Duration = Duration::from_secs(5);
 
 /// A row: the insert, naming its columns, and its values.
 struct Row {
@@ -122,8 +119,7 @@ type Writer = (mpsc::Sender<Row>, oneshot::Receiver<()>);
 #[derive(Default)]
 pub(in crate::hub) struct Record {
     writer: Mutex<Option<Writer>>,
-    /// Rows that were handed over and are not in the file.
-    pub(in crate::hub) dropped: Arc<AtomicU64>,
+    pub(in crate::hub) tally: Arc<Tally>,
 }
 
 /// An unsigned count as SQLite's signed integer, saturating.
@@ -136,7 +132,10 @@ fn int(x: u64) -> Value {
 fn lock(path: &Path) -> io::Result<Option<File>> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
-    let file = File::create(&name)?;
+    // Opened to read where it exists: one another user left locks too.
+    let file = (File::open(&name))
+        .or_else(|_| File::create_new(&name))
+        .or_else(|_| File::open(&name))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -156,9 +155,8 @@ fn release(conn: Connection, lock: File) {
 /// What the rows of the record at `path` teach, in the order they
 /// were written: each run that succeeded, as `Used::learn` took it
 /// from its request and usage. None where the file holds nothing.
-/// Reads only: a file that is not this record is left as it is. With
-/// whether the record is of `user_version` 3 (else 2, to be widened).
-fn fold(path: &Path) -> Result<Option<(Used, bool)>> {
+/// Reads only: a file that is not this record is left as it is.
+fn fold(path: &Path) -> Result<Option<Folded>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let (entries, ours): (i64, i64) = conn.query_row(
@@ -177,12 +175,13 @@ fn fold(path: &Path) -> Result<Option<(Used, bool)>> {
             )));
         }
     };
-    let used = Used::default();
+    let (used, mut read) = (Used::default(), 0);
     let mut rows = conn.prepare(
         "SELECT system, name, wall_ms, cpu_usec FROM result WHERE exit_code = 0 ORDER BY id",
     )?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
+        read += 1;
         let count = |i: usize| -> rusqlite::Result<u64> {
             let x: i64 = r.get(i)?;
             u64::try_from(x).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, x))
@@ -199,7 +198,16 @@ fn fold(path: &Path) -> Result<Option<(Used, bool)>> {
         };
         used.learn(&req, &usage);
     }
-    Ok(Some((used, wide)))
+    Ok(Some(Folded { used, wide, read }))
+}
+
+/// A record's fold, the rows it read, and whether the record is of
+/// `user_version` 3 (else 2, to be widened).
+#[derive(Default)]
+struct Folded {
+    used: Used,
+    wide: bool,
+    read: u64,
 }
 
 /// The record at `path` with its writer's lock held, and its fold;
@@ -207,7 +215,7 @@ fn fold(path: &Path) -> Result<Option<(Used, bool)>> {
 /// gets the tables, and one of `user_version` 2 WIDEN's, its rows kept.
 /// Only once it folds is the file asked for WAL (a reader does not wait
 /// for the writer), with every commit synced.
-fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
+fn take(path: &Path) -> Result<Option<(Connection, File, Folded)>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -216,10 +224,10 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
     };
     let folded = if path.exists() { fold(path)? } else { None };
     let conn = Connection::open(path)?;
-    let tables = match folded {
+    let tables = match &folded {
         None => format!("{TABLE}; {WIDEN}"),
-        Some((_, false)) => WIDEN.to_owned(),
-        Some((_, true)) => String::new(),
+        Some(f) if !f.wide => WIDEN.to_owned(),
+        Some(_) => String::new(),
     };
     if !tables.is_empty() {
         let schema =
@@ -228,42 +236,76 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
     }
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    let used = folded.map(|(used, _)| used).unwrap_or_default();
-    Ok(Some((conn, lock, used)))
+    Ok(Some((conn, lock, folded.unwrap_or_default())))
 }
 
 /// Commit the rows `rx` brings, all those waiting in one transaction,
 /// until every sender is gone: by then the last are in. A batch whose
-/// commit fails is dropped and counted in `dropped`, never tried again.
-fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, dropped: &AtomicU64) {
+/// commit fails is kept, in order, and committed with the next rows, so
+/// the record stays the fold of what the hub learned; what is still
+/// not committed as the hub stops is lost, and said so.
+fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, tally: &Tally) {
+    let mut pending = Vec::new();
     while let Ok(first) = rx.recv() {
-        let batch: Vec<Row> = iter::once(first).chain(rx.try_iter()).collect();
-        let done = conn.unchecked_transaction().and_then(|tx| {
-            for row in &batch {
-                tx.prepare_cached(row.sql)?
-                    .execute(params_from_iter(&row.values))?;
-            }
-            tx.commit()
-        });
-        if let Err(e) = done {
-            let rows = batch.len() as u64;
-            dropped.fetch_add(rows, Ordering::Relaxed);
-            tracing::error!(rows, "build record: rows not committed, dropped: {e}");
+        pending.extend(iter::once(first).chain(rx.try_iter()));
+        commit(conn, &mut pending, tally, "kept for the next commit");
+    }
+    if !pending.is_empty() {
+        commit(conn, &mut pending, tally, "lost as the hub stops");
+    }
+}
+
+/// Commit `pending` in one transaction, emptying it; or count the
+/// failure and say what becomes of its rows.
+fn commit(conn: &Connection, pending: &mut Vec<Row>, tally: &Tally, then: &str) {
+    let done = conn.unchecked_transaction().and_then(|tx| {
+        for row in pending.iter() {
+            tx.prepare_cached(row.sql)?
+                .execute(params_from_iter(&row.values))?;
+        }
+        tx.commit()
+    });
+    match done {
+        Ok(()) => {
+            let rows = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+            tally.uncommitted.fetch_sub(rows, Ordering::Relaxed);
+            pending.clear();
+        }
+        Err(e) => {
+            tally.failed.fetch_add(1, Ordering::Relaxed);
+            let rows = pending.len();
+            tracing::error!(rows, "build record: rows not committed, {then}: {e}");
         }
     }
 }
 
+/// What the writer has not done: rows handed to it and not committed,
+/// and commits that failed (the hub's metrics show both).
+#[derive(Default)]
+pub(in crate::hub) struct Tally {
+    pub(in crate::hub) uncommitted: AtomicU64,
+    pub(in crate::hub) failed: AtomicU64,
+}
+
 impl Record {
     /// Fold the record at `path` into `used` and start its writer.
-    /// Where the file is not readable as a record, or another process
-    /// writes it, `used` is left as it is, nothing is recorded and the
-    /// file is not written to. Blocking: called before the hub serves.
+    /// Where another process writes it, `used` is its fold as read and
+    /// nothing is recorded; where the file is not readable as a record,
+    /// `used` is left as it is, nothing is recorded and the file is not
+    /// written to. Blocking: called before the hub serves.
     pub(in crate::hub) fn open(&self, path: &Path, used: &Used) {
         let at = path.display();
         let (conn, lock, folded) = match take(path) {
             Ok(Some(taken)) => taken,
             Ok(None) => {
-                tracing::error!(path = %at, "build record written by another process: nothing recorded");
+                let rows = match fold(path) {
+                    Ok(Some(folded)) => {
+                        used.set(folded.used);
+                        folded.read
+                    }
+                    Ok(None) | Err(_) => 0,
+                };
+                tracing::error!(path = %at, rows, "build record not written by this hub: folded, nothing recorded");
                 return;
             }
             Err(e) => {
@@ -271,14 +313,16 @@ impl Record {
                 return;
             }
         };
-        used.set(folded);
+        let (rows, keys) = (folded.read, folded.used.keys());
+        tracing::info!(path = %at, rows, keys, "build record folded");
+        used.set(folded.used);
         let (tx, rx) = mpsc::channel();
         let (done, written) = oneshot::channel();
-        let dropped = self.dropped.clone();
+        let tally = self.tally.clone();
         thread::Builder::new()
             .name("build-record".into())
             .spawn(move || {
-                write(&conn, &rx, &dropped);
+                write(&conn, &rx, &tally);
                 // The file is closed and unlocked before `done` tells of it.
                 release(conn, lock);
                 drop(done);
@@ -289,8 +333,7 @@ impl Record {
 
     /// A result of `req` with usage: `used` learns from a run that
     /// succeeded, as the fold does, and the writer is handed its row.
-    /// Never waits: the channel is unbounded. A row the writer is not
-    /// there to take is counted as dropped.
+    /// Never waits: the channel is unbounded.
     pub(in crate::hub) fn result(
         &self,
         used: &Used,
@@ -353,14 +396,22 @@ impl Record {
         self.send(writer.as_ref(), INSERT_DISPATCH, values);
     }
 
-    /// Hand a row to `writer`, where the record is written.
+    /// Hand a row to `writer`, where the record is written: it is
+    /// uncommitted until the writer commits it, which it never does
+    /// where the writer is gone.
     fn send(&self, writer: Option<&Writer>, sql: &'static str, values: Vec<Value>) {
         let Some((rows, _)) = writer else {
             return;
         };
+        self.tally.uncommitted.fetch_add(1, Ordering::Relaxed);
         if rows.send(Row { sql, values }).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+            tracing::error!("build record's writer is gone: a row not recorded");
         }
+    }
+
+    /// Whether this hub writes the record.
+    pub(in crate::hub) fn writing(&self) -> bool {
+        self.writer.lock().unwrap().is_some()
     }
 
     /// Stop recording: the writer commits what is queued and ends.
@@ -370,14 +421,15 @@ impl Record {
         Some(written)
     }
 
-    /// Close, and wait for the writer's last commit, at most STOP: a
-    /// commit that the file blocks does not hold the hub's exit, and
-    /// the rows it had not committed are lost.
+    /// Close, and wait for the writer's last commit, however long it
+    /// takes: the record stays the fold of what the hub learned. The
+    /// writer may still try up to three commits (one in flight, the rows
+    /// queued, a last); rusqlite bounds each one's wait for SQLite's lock
+    /// (its busy timeout, 5 s), not its sync; the service manager's stop
+    /// timeout bounds the rest.
     pub(in crate::hub) async fn stop(&self) {
-        if let Some(written) = self.close()
-            && timeout(STOP, written).await.is_err()
-        {
-            tracing::error!("build record: the last commit has not ended, its rows are lost");
+        if let Some(written) = self.close() {
+            drop(written.await);
         }
     }
 }

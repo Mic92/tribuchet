@@ -237,15 +237,17 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
     // replacement instance from worker re-registration (resumable
     // build keys), attach resubmission (deterministic dedupe keys)
     // and the build record, so exiting cancels nothing. The exit
-    // waits only for the record's last commit, and that for a bound.
-    tokio::select! {
+    // waits only for the record's last commit, as do the servers'
+    // failure's; an activated socket listens on meanwhile.
+    let res = tokio::select! {
         res = servers => res.map(|_| ()),
         () = sd::stop_requested() => {
             tracing::info!("SIGTERM: exiting, builds resume against the replacement instance");
-            state.record.stop().await;
             Ok(())
         }
-    }
+    };
+    state.record.stop().await;
+    res
 }
 
 fn open_chunk_cache(cfg: &HubConfig) -> Result<Arc<ChunkCache>> {

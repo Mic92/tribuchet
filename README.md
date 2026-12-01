@@ -225,7 +225,9 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_build_peak_memory_bytes` | histogram | system | peak memory of a build |
 | `tribuchet_worker_messages_total` | counter | type | messages received from workers |
 | `tribuchet_worker_message_bytes_total` | counter | type | encoded bytes of those messages |
-| `tribuchet_hub_record_dropped_rows_total` | counter | | build results handed to the build record that are not in its file |
+| `tribuchet_hub_record_writing` | gauge | | 1 while the hub writes its build record |
+| `tribuchet_hub_record_uncommitted_rows` | gauge | | rows handed to the build record and not yet committed |
+| `tribuchet_hub_record_failed_commits_total` | counter | | commits of the build record that failed (their rows are kept) |
 
 `GET /workers` on the same port lists the connected workers as indented
 JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`

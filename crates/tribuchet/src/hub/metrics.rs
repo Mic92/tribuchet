@@ -247,13 +247,29 @@ async fn render(state: &HubState) -> String {
         }
     }
     render_histograms(&mut out, m);
-    metric(
-        &mut out,
-        "tribuchet_hub_record_dropped_rows_total",
-        "counter",
-        "Build results handed to the build record that are not in its file.",
-        state.record.dropped.load(Ordering::Relaxed),
-    );
+    let tally = &state.record.tally;
+    for (name, kind, help, value) in [
+        (
+            "tribuchet_hub_record_writing",
+            "gauge",
+            "1 while the hub writes its build record; 0 where it could not take it.",
+            u64::from(state.record.writing()),
+        ),
+        (
+            "tribuchet_hub_record_uncommitted_rows",
+            "gauge",
+            "Rows handed to the build record's writer and not yet committed.",
+            tally.uncommitted.load(Ordering::Relaxed),
+        ),
+        (
+            "tribuchet_hub_record_failed_commits_total",
+            "counter",
+            "Commits of the build record that failed; their rows are kept for the next.",
+            tally.failed.load(Ordering::Relaxed),
+        ),
+    ] {
+        metric(&mut out, name, kind, help, value);
+    }
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {
@@ -488,7 +504,8 @@ mod tests {
                 },
             );
         }
-        state.record.dropped.store(3, Ordering::Relaxed);
+        state.record.tally.uncommitted.store(3, Ordering::Relaxed);
+        state.record.tally.failed.store(2, Ordering::Relaxed);
         let out = render(&state).await;
         let has = |l: &str| out.lines().any(|x| x == l);
         assert!(
@@ -507,7 +524,9 @@ mod tests {
             has("tribuchet_system_slots{system=\"x86_64-linux\"} 12"),
             "{out}"
         );
-        assert!(has("tribuchet_hub_record_dropped_rows_total 3"), "{out}");
+        assert!(has("tribuchet_hub_record_writing 0"), "{out}");
+        assert!(has("tribuchet_hub_record_uncommitted_rows 3"), "{out}");
+        assert!(has("tribuchet_hub_record_failed_commits_total 2"), "{out}");
     }
 
     #[test]

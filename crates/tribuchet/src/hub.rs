@@ -35,6 +35,8 @@ mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
