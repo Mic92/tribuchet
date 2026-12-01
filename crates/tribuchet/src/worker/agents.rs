@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::Shutdown;
 use std::thread;
 use std::time::Duration;
 
@@ -316,6 +317,12 @@ impl AgentBuild {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
         Ok(notice)
+    }
+
+    /// Stop waiting on the lease: a `wait_exit` blocked on it returns
+    /// an error.
+    pub(super) fn close(&self) {
+        let _ = self.conn.shutdown(Shutdown::Both);
     }
 }
 

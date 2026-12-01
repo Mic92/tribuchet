@@ -4,8 +4,12 @@ use std::os::fd::IntoRawFd;
 use std::sync::mpsc;
 use std::{env, thread};
 
+use sandbox_proto::agent::{Empty, StartReply};
+
 use crate::tmpdir::pack_zstd_dir;
-use crate::worker::agent;
+use crate::worker::build::supervise_agent;
+use crate::worker::resume::ResumeState;
+use crate::worker::{WorkerCtx, agent, sandbox};
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -187,6 +191,66 @@ fn a_silent_agent_does_not_hold_a_kill() {
         panic!("a silent agent answered the kill");
     };
     assert!(unreachable(&e), "{}", chain(&e));
+}
+
+/// An agent that starts a build and never reports its exit, as for a
+/// builder in uninterruptible sleep. Kill gets an error when
+/// `kill_fails`, every other call an empty reply.
+fn spawn_stuck_agent(socket: &Path, kill_fails: bool) {
+    let listener = sockpath::bind(socket).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming().flatten() {
+            let Ok((call, _)) = framing::recv_call(&conn) else {
+                continue;
+            };
+            let _ = match call {
+                call::Call::Start(_) => {
+                    framing::send_reply(&conn, reply::Reply::Start(StartReply::default()), &[])
+                }
+                call::Call::Kill(_) if kill_fails => framing::send_error(&conn, "kill failed"),
+                _ => framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &[]),
+            };
+            held.push(conn);
+        }
+    });
+}
+
+/// A killed build whose builder never exits fails AGENT_ANSWER after
+/// the kill, whether the kill failed or was answered.
+#[test]
+fn a_killed_build_that_never_exits_fails() {
+    for kill_fails in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stuck.sock");
+        spawn_stuck_agent(&socket, kill_fails);
+        let pack = fs::File::create(dir.path().join("pack")).unwrap();
+        let log = fs::File::create(dir.path().join("build.log")).unwrap();
+        let req = start_request("b1", "true".into(), vec![]);
+        let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+        // Read as an adopted build's state is; its deadline has passed.
+        let st: ResumeState = serde_json::from_value(serde_json::json!({
+            "dedupe_key": "key-b1",
+            "build_id": "b1",
+            "pid": build.pid,
+            "spec": sandbox::SandboxSpec::default(),
+            "deadline_unix": 0,
+            "agent_socket": &socket,
+        }))
+        .unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+        let build_dir = dir.path().to_path_buf();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(supervise_agent(&ctx, &st, build_dir, &socket, build));
+        });
+        let fin = finished
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!("still waits on a killed builder after 30 s ({kill_fails})")
+            });
+        assert_eq!((fin.exit_code, fin.error.as_str()), (1, "build timed out"));
+    }
 }
 
 /// The generated seatbelt profile, applied by a real agent: the

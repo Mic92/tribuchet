@@ -257,7 +257,14 @@ pub(in crate::worker) fn supervise_agent(
     let log_path = dir.join("build.log");
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
-    let waiter = thread::spawn(move || build.wait_exit());
+    let build = Arc::new(build);
+    let waiter = thread::spawn({
+        let build = build.clone();
+        move || build.wait_exit()
+    });
+    // Set at the kill: from then the builder has AGENT_ANSWER to exit,
+    // or the worker stops waiting and the build fails.
+    let mut killed: Option<Instant> = None;
     let mut aborted: Option<String> = None;
     while !waiter.is_finished() {
         if aborted.is_none() {
@@ -271,7 +278,15 @@ pub(in crate::worker) fn supervise_agent(
                         chain(&e)
                     );
                 }
+                killed = Some(Instant::now());
             }
+        } else if killed.is_some_and(|at| at.elapsed() >= agents::AGENT_ANSWER) {
+            tracing::warn!(
+                id = st.build_id,
+                "the builder did not exit after its kill; the build fails"
+            );
+            build.close();
+            killed = None;
         }
         thread::sleep(Duration::from_millis(200));
     }
