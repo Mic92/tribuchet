@@ -13,6 +13,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::{Router, WORKER_SILENCE_TIMEOUT};
+use crate::chunkio;
 use crate::proto::{HubMessage, Register, WorkerMessage, worker_message};
 
 /// What the hub sends on a stream of a worker session, what it reads.
@@ -95,6 +96,19 @@ pub(super) async fn route_bulk(mut in_rx: mpsc::Receiver<WorkerMessage>, router:
         }
     }
     router.close_all();
+}
+
+/// An empty message on the worker's Control every chunkio::HEARTBEAT, whose
+/// silence the worker takes to mean the hub may be gone, until the session
+/// lets go of its Control. None while the queue is full: the worker has
+/// those to read.
+pub(super) async fn beat(out_tx: mpsc::WeakSender<Result<HubMessage, Status>>) {
+    let mut tick = tokio::time::interval(chunkio::HEARTBEAT);
+    loop {
+        tick.tick().await;
+        let Some(tx) = out_tx.upgrade() else { break };
+        drop(tx.try_send(Ok(HubMessage::default())));
+    }
 }
 
 /// The messages of `inbound`, as they come; closed with it.

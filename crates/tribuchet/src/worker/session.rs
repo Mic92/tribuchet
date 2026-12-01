@@ -31,6 +31,8 @@ pub const CONNECTED_STATUS: &str = "connected to hub";
 
 #[cfg(test)]
 mod bulk_tests;
+#[cfg(test)]
+mod connect_tests;
 
 pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result<()> {
     let mut endpoint = Endpoint::from_shared(opts.hub.clone())?;
@@ -47,17 +49,8 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     }
     // Control and bulk each on a connection of its own, so that no chunk
     // is queued ahead of control in a send buffer.
-    let connect = async |endpoint: Endpoint| {
-        let channel = endpoint
-            // Detect a silently dead hub connection instead of waiting on a
-            // half-open TCP session forever.
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(20))
-            .keep_alive_while_idle(true)
-            .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
-            .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
-            .connect()
-            .await
+    let connect = async |endpoint| {
+        let channel = (chunkio::session_endpoint(endpoint).connect().await)
             .map_err(err_ctx("connecting to hub"))?;
         Ok::<_, Error>(
             WorkerHubClient::new(channel)
@@ -133,11 +126,16 @@ async fn session_loop(
     };
     // Builds staged to completion but waiting for a free slot.
     let mut ready: VecDeque<String> = VecDeque::new();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let mut heartbeat = tokio::time::interval(chunkio::HEARTBEAT);
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<Wake>();
     declare_capacity(active, &ready, &env).await?;
+    // When the hub last said anything on the Control, where it beats.
+    let mut heard = tokio::time::Instant::now();
     loop {
         let m = tokio::select! {
+            () = tokio::time::sleep_until(heard + chunkio::SILENCE_TIMEOUT) => {
+                return Err(err_msg("the hub sent nothing for too long; assuming it is gone"));
+            }
             () = ctx.slot_freed.notified() => {
                 grant_slots(active, &mut ready, &env);
                 declare_capacity(active, &ready, &env).await?;
@@ -163,6 +161,7 @@ async fn session_loop(
                 continue;
             }
             m = inbound.message() => {
+                heard = tokio::time::Instant::now();
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
             m = bulk_in.message() => {

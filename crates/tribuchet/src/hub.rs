@@ -40,7 +40,7 @@ mod submit;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
-use link::{Half, Pending, route_bulk};
+use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -48,7 +48,7 @@ use state::{HubState, Job, WorkerCaps};
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
-const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
+const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
@@ -289,6 +289,7 @@ impl WorkerHub for WorkerSvc {
 /// A worker session: its Control, and its Session.
 async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),

@@ -314,3 +314,25 @@ async fn an_assignment_for_a_build_not_held_keeps_no_room() {
     let sent = out_rx.try_recv().unwrap().msg;
     assert!(matches!(sent, Some(worker_message::Msg::Result(_))));
 }
+
+/// A session whose hub says nothing on its Control for as long as the
+/// hub waits for a silent worker ends. The bound ends a form that waits
+/// on.
+#[tokio::test(start_paused = true)]
+async fn a_silent_hub_ends_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let (_to_worker, from_hub) = mpsc::channel(1);
+    let mut inbound = hub_stream(from_hub).await;
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let (bulk, _bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let ended = tokio::time::timeout(2 * chunkio::SILENCE_TIMEOUT, session).await;
+    let silent = matches!(&ended, Ok(Err(e)) if e.to_string().contains("sent nothing"));
+    assert!(silent, "the session lived on: {ended:?}");
+}

@@ -114,9 +114,32 @@ async fn a_tmp_dir_follows_the_first_need_on_the_session() {
         let m = tokio::time::timeout(Duration::from_mins(1), from_hub.recv()).await;
         match m.expect("no second assignment").unwrap().unwrap().msg {
             Some(hub_message::Msg::Assignment(a)) if a.build_id == "b2" => break,
-            Some(hub_message::Msg::Assignment(_)) => {}
+            Some(hub_message::Msg::Assignment(_)) | None => {}
             other => panic!("the hub sent on the Control {other:?}"),
         }
+    }
+}
+
+/// The hub says something on a worker's Control every HEARTBEAT, so that
+/// the worker can take its silence to mean the hub is gone. The bound on
+/// each read ends a form that says nothing.
+#[tokio::test(start_paused = true)]
+async fn the_hub_beats_on_the_control() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let register = Register {
+        worker_name: "w".into(),
+        ..Default::default()
+    };
+    let (out_tx, mut from_hub) = mpsc::channel(64);
+    let (_to_hub, in_rx) = mpsc::channel(64);
+    let (bulk_tx, _from_bulk) = mpsc::channel(1);
+    let (_to_bulk, bulk_rx) = mpsc::channel(1);
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    tokio::spawn(worker_loop(state, register, ctl, bulk));
+    for _ in 0..2 {
+        let m = tokio::time::timeout(2 * chunkio::HEARTBEAT, from_hub.recv()).await;
+        let beat = matches!(m, Ok(Some(Ok(HubMessage { msg: None }))));
+        assert!(beat, "no beat: {m:?}");
     }
 }
 
