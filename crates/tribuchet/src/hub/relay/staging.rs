@@ -35,6 +35,8 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) serving: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
 }
 
 impl WorkerSession {
@@ -42,6 +44,7 @@ impl WorkerSession {
         Self {
             serving: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            worker: String::new(),
         }
     }
 }
