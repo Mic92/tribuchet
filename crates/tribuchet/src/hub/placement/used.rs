@@ -188,17 +188,19 @@ impl Used {
     }
 
     /// A result of `req` with usage. A run that succeeded teaches its
-    /// CPU time over its wall time, in milli-cores, and its wall time,
-    /// where it measured one; and its peak of memory, where it measured
-    /// one. One OOM-killed teaches its peak alone, a bound below what
-    /// it needed, and counts. Any other failed run teaches nothing.
+    /// CPU time over its running time (wall time less frozen time), in
+    /// milli-cores, and that time, where it measured one; and its peak
+    /// of memory, where it measured one. One OOM-killed teaches its peak
+    /// alone, a bound below what it needed, and counts. Any other failed
+    /// run teaches nothing.
     pub(in crate::hub) fn result(&self, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
         let oom = usage.oom_killed;
         let Some(stem) = name_of(req).map(stem).filter(|_| exit_code == 0 || oom) else {
             return;
         };
-        let milli = usage.cpu_usec.checked_div(usage.wall_ms).filter(|_| !oom);
-        let timed = milli.map(|m| (u32::try_from(m).unwrap_or(u32::MAX), usage.wall_ms));
+        let running = usage.wall_ms.saturating_sub(usage.frozen_ms);
+        let milli = usage.cpu_usec.checked_div(running).filter(|_| !oom);
+        let timed = milli.map(|m| (u32::try_from(m).unwrap_or(u32::MAX), running));
         let peak = Some(usage.peak_memory_bytes).filter(|p| *p > 0);
         if timed.is_none() && peak.is_none() {
             return;

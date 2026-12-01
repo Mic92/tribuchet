@@ -61,8 +61,8 @@ struct Row {
 }
 
 const INSERT_RESULT: &str = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, \
-    cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path, frozen_ms) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 const INSERT_DISPATCH: &str = "INSERT INTO dispatch (at_ms, build, key, worker, name, resumed, \
     capacity, assignments, free, sent, features, learned, expect_mem, expect_cores, expect_secs, \
     oom_runs, cores) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
@@ -176,11 +176,16 @@ fn fold(path: &Path) -> Result<Option<Folded>> {
         }
     };
     let (used, mut read) = (Used::default(), 0);
-    // Rows of version 2 do not say if they declared big-parallel: not.
-    let big = if wide { "declared" } else { "NULL" };
+    // Rows of version 2 do not say if they declared big-parallel or were
+    // frozen, nor rows written before frozen time was: not.
+    let wider = if wide {
+        "declared, coalesce(frozen_ms, 0)"
+    } else {
+        "NULL, 0"
+    };
     let mut rows = conn.prepare(&format!(
-        "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, {big} \
-         FROM result ORDER BY id"
+        "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, \
+         {wider} FROM result ORDER BY id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -202,7 +207,7 @@ fn fold(path: &Path) -> Result<Option<Folded>> {
             cpu_usec: count(4)?,
             peak_memory_bytes: count(5)?,
             oom_killed: r.get(6)?,
-            frozen_ms: 0,
+            frozen_ms: count(8)?,
         };
         used.result(&req, r.get(2)?, &usage);
     }
@@ -368,6 +373,7 @@ impl Record {
             of.key.to_owned().into(),
             declared(req).into(),
             out_path(req).into(),
+            int(usage.frozen_ms),
         ];
         self.send(writer.as_ref(), INSERT_RESULT, values);
     }

@@ -94,7 +94,7 @@ async fn a_dispatch_and_its_result_are_rows_naming_the_build() {
         text("k0"),
         Value::Integer(0),
         output,
-        Value::Null,
+        Value::Integer(0),
     ];
     assert_eq!(values(&path, sql), ran);
 }

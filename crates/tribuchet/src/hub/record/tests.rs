@@ -119,6 +119,7 @@ fn row(name: &str) -> Row {
         text("k"),
         int(0),
         Value::Null,
+        Value::Null,
     ];
     Row {
         sql: INSERT_RESULT,
@@ -317,7 +318,8 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
 }
 
 /// The next hub expects what this one learned: from every result, its
-/// peak too, one killed for memory and one declaring big-parallel.
+/// peak too, one frozen, one killed for memory and one declaring
+/// big-parallel.
 #[test]
 fn the_fold_learns_what_the_hub_learned_live() {
     let (_dir, path) = nowhere();
@@ -330,8 +332,12 @@ fn the_fold_learns_what_the_hub_learned_live() {
         peak_memory_bytes: 9 << 30,
         ..ran(64_000)
     };
+    let frozen = BuildUsage {
+        frozen_ms: 500,
+        ..ran(4000)
+    };
     let results = [
-        (named("hello-2.12"), 0, ran(4000)),
+        (named("hello-2.12"), 0, frozen),
         (named("hello-2.12"), 137, killed),
         (named("other-1.0"), 1, ran(2000)),
         (big.clone(), 0, ran(9000)),

@@ -104,3 +104,17 @@ fn a_run_killed_for_memory_teaches_its_peak_and_counts() {
     assert_eq!((e.milli, e.bytes, e.oom), (2000, 9 * GIB, 1));
     assert_eq!(e.secs, Some(25.0));
 }
+
+/// A run's cores are its CPU time over its running time, its wall time
+/// less the time it was frozen, and its seconds are those it ran.
+#[test]
+fn a_frozen_run_teaches_cores_over_its_running_time() {
+    let (used, hello) = (Used::default(), named("hello-2.12"));
+    let frozen = BuildUsage {
+        frozen_ms: 3000,
+        ..run(1000, 4, 1)
+    };
+    used.learn(&hello, &frozen);
+    let e = used.expected(&hello);
+    assert_eq!((e.milli, e.secs), (4000, Some(1.0)));
+}
