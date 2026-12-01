@@ -129,8 +129,8 @@ pub(super) struct AgentPool(Mutex<Pool>);
 struct Pool {
     all: Vec<PathBuf>,
     free: Vec<PathBuf>,
-    /// Agents nothing answered on, out of `free` until a probe reaches
-    /// them again.
+    /// Agents nothing answered or listens on, out of `free` until a
+    /// probe reaches them again.
     down: Vec<PathBuf>,
 }
 
@@ -206,6 +206,20 @@ impl AgentPool {
             return false;
         }
         pool.down.push(socket.to_path_buf());
+        true
+    }
+
+    /// Set a free agent aside until a probe reaches it again. False,
+    /// and nothing changes, if it is not free: an agent that runs a
+    /// build stays leased.
+    #[cfg(target_os = "linux")]
+    pub(super) fn set_aside(&self, socket: &Path) -> bool {
+        let mut pool = self.0.lock().unwrap();
+        let Some(at) = pool.free.iter().position(|s| s == socket) else {
+            return false;
+        };
+        let socket = pool.free.remove(at);
+        pool.down.push(socket);
         true
     }
 
