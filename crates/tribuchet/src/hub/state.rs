@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
+use super::Loss;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
@@ -51,11 +52,15 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Requeues counted against MAX_JOB_ATTEMPTS (supervise_job counts);
+    /// capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
+    /// The loss of the build with its worker's session, when that is
+    /// why it was requeued. Until the loss's grace ends, or the worker
+    /// is back, the build is kept for that worker (Loss::awaited).
+    pub(super) loss: Option<Loss>,
 }
 
 impl Job {
@@ -274,9 +279,12 @@ impl HubState {
                     held.iter()
                         .any(|(id, keys)| *id != worker && keys.contains(key))
                 };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                let workers = self.worker_caps.lock().unwrap();
+                let pos = queue.iter().position(|j| {
+                    caps.serves(&j.req.system, &j.features)
+                        && !elsewhere(&j.key)
+                        && !(j.loss.as_ref()).is_some_and(|r| r.awaited(&workers, &held))
+                })?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
@@ -305,7 +313,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -401,6 +408,7 @@ mod tests {
             listing: StdMutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 
