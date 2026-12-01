@@ -11,7 +11,7 @@ use crate::hub::state::{HubState, WorkerCaps};
 use crate::hub::{CapsGuard, Router, route_loop};
 use crate::proto::{Heartbeat, WorkerMessage, worker_message};
 
-const GAUGE: &str = "tribuchet_workers_without_slots";
+const GAUGE: &str = "tribuchet_workers_without_agents";
 
 /// The gauge's value in a scrape.
 async fn without_slots(state: &HubState) -> Option<String> {

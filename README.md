@@ -219,7 +219,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_system_slots` | gauge | system | build slots of connected workers. A worker serving several systems counts in each. Free slots are `slots - running` |
 | `tribuchet_workers_connected` | gauge | | workers with an open session |
 | `tribuchet_workers_for_system` | gauge | system | connected workers advertising a system |
-| `tribuchet_workers_without_slots` | gauge | | connected workers with no build slot (`max_jobs` 0 on `/workers`): a worker that reaches none of its build agents. It stays connected and starts no build until it reaches one again |
+| `tribuchet_workers_without_agents` | gauge | | connected workers with no build slot (`max_jobs` 0 on `/workers`): a worker that reaches none of its build agents. It stays connected and starts no build until it reaches one again |
 | `tribuchet_queue_seconds` | histogram | system | time a build waited for a worker, per attempt. Its `_count` is the number of dispatches |
 | `tribuchet_build_seconds` | histogram | system | wall time of a build on its worker |
 | `tribuchet_build_cpu_seconds` | histogram | system | CPU time of a build |

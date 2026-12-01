@@ -322,7 +322,7 @@ fn render_workers(out: &mut String, state: &HubState) {
     );
     metric(
         out,
-        "tribuchet_workers_without_slots",
+        "tribuchet_workers_without_agents",
         "gauge",
         "Connected workers with no build slot: they reach none of their build agents.",
         without_slots,
