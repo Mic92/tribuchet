@@ -87,7 +87,7 @@ impl NetPolicy {
         if ip.is_loopback() || ip.is_unspecified() || own.iter().any(|&(a, _)| a == ip) {
             return false;
         }
-        match self.rules.iter().find(|r| r.matches(proto, ip, port)) {
+        match self.rules.iter().find(|r| r.matches(own, proto, ip, port)) {
             Some(r) => r.action == Action::Allow,
             None => self.default == Action::Allow && is_public(ip) && !on_link(own, ip),
         }
@@ -143,14 +143,14 @@ fn on_link(own: &[(IpAddr, u8)], ip: IpAddr) -> bool {
 }
 
 impl Rule {
-    fn matches(&self, proto: u8, ip: IpAddr, port: u16) -> bool {
+    fn matches(&self, own: &[(IpAddr, u8)], proto: u8, ip: IpAddr, port: u16) -> bool {
         let proto_ok = match self.proto {
             Proto::Any => true,
             Proto::Tcp => proto == 6,
             Proto::Udp => proto == 17,
         };
         proto_ok
-            && self.dst.matches(ip)
+            && self.dst.matches(own, ip)
             && (self.ports.is_empty() || self.ports.iter().any(|r| r.contains(port)))
     }
 }
@@ -160,7 +160,7 @@ impl Rule {
 pub enum Dst {
     Any,
     /// Non-public destinations: loopback, RFC 1918, link-local, ULA,
-    /// CGNAT, multicast, ...
+    /// CGNAT, multicast, ..., and any on a network the worker is on.
     Private,
     Cidr {
         ip: IpAddr,
@@ -169,12 +169,12 @@ pub enum Dst {
 }
 
 impl Dst {
-    fn matches(self, ip: IpAddr) -> bool {
+    fn matches(self, own: &[(IpAddr, u8)], ip: IpAddr) -> bool {
         // ::ffff:a.b.c.d is a.b.c.d for `private` and IPv4 CIDRs.
         let ip = ip.to_canonical();
         match self {
             Self::Any => true,
-            Self::Private => !is_public(ip),
+            Self::Private => !is_public(ip) || on_link(own, ip),
             Self::Cidr { ip: net, prefix } => cidr_contains(net, prefix, ip),
         }
     }
@@ -423,8 +423,29 @@ mod tests {
         );
         assert!(allows(&p, "10.1.2.3"));
         assert!(allows(&p, "203.0.113.6"));
-        // `private` is a class of addresses: not the worker's public network
-        assert!(!allows(&p, "2001:db8:1::6"));
+        // `private` takes in the worker's own networks, public ones too
+        assert!(allows(&p, "2001:db8:1::6"));
+    }
+
+    #[test]
+    fn a_private_rule_takes_in_the_workers_own_networks() {
+        let p = policy(
+            r#"
+            [[rules]]
+            action = "deny"
+            dst = "private"
+
+            [[rules]]
+            action = "allow"
+            dst = "any"
+            "#,
+        );
+        for ip in ["10.1.2.3", "203.0.113.6", "2001:db8:1::6"] {
+            assert!(!allows(&p, ip), "{ip} passed the private deny");
+        }
+        for ip in ["93.184.216.34", "203.0.114.6", "2001:db8:2::6"] {
+            assert!(allows(&p, ip), "{ip}");
+        }
     }
 
     #[cfg(target_os = "linux")]

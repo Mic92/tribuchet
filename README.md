@@ -277,7 +277,8 @@ Without the module the same structure goes into worker.toml as a
 Each rule matches on the destination of a new outbound connection:
 
 - `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
-  link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
+  link-local, ULA, CGNAT, multicast, and any host on a network the
+  worker is on), a single IP, or a CIDR
   like `"192.0.2.0/24"` or `"2001:db8::/32"`. No rule opens loopback
   or an address of the worker itself.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
