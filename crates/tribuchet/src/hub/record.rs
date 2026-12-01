@@ -24,6 +24,8 @@ use crate::errors::{Result, err_msg};
 use crate::proto::{BuildRequest, BuildUsage};
 
 #[cfg(test)]
+mod replay;
+#[cfg(test)]
 mod tests;
 
 /// The record's one table, as `user_version` 2 names it. `id` gives
@@ -159,9 +161,29 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Used>> {
         }
     }
     let used = Used::default();
+    each_run(&conn, ran, |_, run| match &run.on {
+        Some((on, quiet)) => used.ran(&run.req, Some(&run.usage), on, *quiet),
+        None => used.learn(&run.req, &run.usage),
+    })?;
+    Ok(Some(used))
+}
+
+/// A run that succeeded, as the record holds it: its request, what it
+/// used, and the worker it ran on with whether its dispatch was quiet,
+/// where the row has them.
+struct Run {
+    req: BuildRequest,
+    usage: BuildUsage,
+    on: Option<(String, bool)>,
+}
+
+/// Each run that succeeded in the record `conn`, with the unix time
+/// in milliseconds the hub took it, in the order the rows were
+/// written. `ran` names the worker's and quiet's columns, or NULLs.
+fn each_run(conn: &Connection, ran: &str, mut f: impl FnMut(i64, Run)) -> rusqlite::Result<()> {
     let mut rows = conn.prepare(&format!(
-        "SELECT system, name, wall_ms, cpu_usec, {ran} FROM result \
-         WHERE exit_code = 0 ORDER BY id"
+        "SELECT at_ms, system, name, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, {ran} \
+         FROM result WHERE exit_code = 0 ORDER BY id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -170,22 +192,23 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Used>> {
             u64::try_from(x).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, x))
         };
         let req = BuildRequest {
-            system: r.get(0)?,
-            outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(1)?))].into(),
+            system: r.get(1)?,
+            outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(2)?))].into(),
             ..Default::default()
         };
         let usage = BuildUsage {
-            wall_ms: count(2)?,
-            cpu_usec: count(3)?,
-            ..Default::default()
+            wall_ms: count(3)?,
+            cpu_usec: count(4)?,
+            peak_memory_bytes: count(5)?,
+            oom_killed: r.get(6)?,
         };
-        if let Some(on) = r.get::<_, Option<String>>(4)? {
-            used.ran(&req, Some(&usage), &on, r.get(5)?);
-        } else {
-            used.learn(&req, &usage);
-        }
+        let on = match r.get::<_, Option<String>>(7)? {
+            Some(on) => Some((on, r.get(8)?)),
+            None => None,
+        };
+        f(r.get(0)?, Run { req, usage, on });
     }
-    Ok(Some(used))
+    Ok(())
 }
 
 /// The record at `path` with its writer's lock held, and its fold;

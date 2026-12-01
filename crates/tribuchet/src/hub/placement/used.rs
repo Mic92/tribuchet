@@ -49,7 +49,7 @@ fn stem(name: &str) -> String {
     iter::once(first).chain(kept).collect::<Vec<_>>().join("-")
 }
 
-fn key(req: &BuildRequest) -> Option<String> {
+pub(in crate::hub) fn key(req: &BuildRequest) -> Option<String> {
     Some(format!("{}/{}", req.system, stem(name_of(req)?)))
 }
 

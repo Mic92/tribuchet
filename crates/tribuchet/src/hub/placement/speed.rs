@@ -17,7 +17,7 @@ const SHORTEST: f64 = 1.0;
 const PRIOR: f64 = 1.17;
 /// How far from the fit a comparison counts, in ln: one beyond is
 /// clamped to this far.
-const BOUND: f64 = 0.5;
+pub(in crate::hub) const BOUND: f64 = 0.5;
 /// The comparisons a pair of workers is fitted to: each comparison of
 /// either worker weighs the pair's earlier ones (1 - 1/WINDOW)^(1/2).
 const WINDOW: f64 = 1000.0;

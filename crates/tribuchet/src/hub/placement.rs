@@ -8,7 +8,11 @@
 
 mod speed;
 mod used;
+#[cfg(test)]
+pub(super) use speed::BOUND;
 pub(super) use speed::quiet;
+#[cfg(test)]
+pub(super) use used::key;
 pub(super) use used::{Used, name_of};
 
 use std::cmp;
