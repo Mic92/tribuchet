@@ -383,3 +383,42 @@ fn a_cancel_for_an_earlier_adoption_leaves_the_result() {
     let held = held_after_a_heartbeat_and_a_pass(&ctx);
     assert!(held, "reaped by the Cancel of an earlier adoption");
 }
+
+/// The run a Cancel killed is no result. The worker does not tell the
+/// hub it holds the key, and an assignment of the key does not adopt
+/// the run but runs the build anew: the run and its dir go.
+#[test]
+fn a_run_killed_for_a_cancel_is_not_adopted() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+    let mut fin = finished(state.path());
+    let dir = fin.dir.clone();
+    ResumableBuild::insert(&ctx, "k".into(), String::new(), dir.clone(), None);
+    let (tx, _rx) = assign(&ctx, "b");
+    cancel(&ctx, &tx);
+    // The error the supervising loop records for a run it killed for
+    // the Cancel (abort_reason).
+    (fin.exit_code, fin.error) = (1, "build cancelled".into());
+    record_finished(&ctx, "k", fin);
+    let keys = ctx.resumable_keys();
+    assert!(keys.is_empty(), "told the hub it holds the run");
+    let (later, _) = mpsc::channel(8);
+    let adopted = ctx.adopt_assignment(&assignment("later"), &later);
+    assert!(!adopted, "adopted the killed run");
+    let kept = ctx.resumable.lock().unwrap().contains_key("k");
+    assert!(!kept, "kept the killed run");
+    assert!(!dir.exists(), "kept the killed run's dir");
+}
+
+/// A run that failed for another reason is a result like any other:
+/// the hub is told the worker holds it, and an assignment adopts it.
+#[test]
+fn a_run_failed_otherwise_is_adopted() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+    let mut fin = finished(state.path());
+    (fin.exit_code, fin.error) = (1, "build timed out".into());
+    ResumableBuild::insert(&ctx, "k".into(), String::new(), fin.dir.clone(), Some(fin));
+    assert_eq!(ctx.resumable_keys(), ["k"], "hid the run from the hub");
+    let _session = assign(&ctx, "b");
+}

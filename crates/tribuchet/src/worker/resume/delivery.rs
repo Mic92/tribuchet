@@ -22,7 +22,7 @@ use crate::proto::{
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
-use crate::worker::{WorkerCtx, msg, remove_build_dir};
+use crate::worker::{CANCELLED, WorkerCtx, msg, remove_build_dir};
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -114,6 +114,11 @@ impl ResumableBuild {
                 log_tail: None,
             },
         );
+    }
+
+    /// Its run was killed for the hub's Cancel: it holds no result.
+    pub(in crate::worker) fn killed_for_cancel(&self) -> bool {
+        self.finished.as_ref().is_some_and(|f| f.error == CANCELLED)
     }
 
     /// The hub no longer awaits the result: the reaper's TTL starts.
