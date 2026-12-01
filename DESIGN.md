@@ -199,7 +199,12 @@ new build until fewer run. An agent that takes the Adopt call and does
 not answer it within 7 s does not hold up the worker's start. A build
 with a deadline keeps its key, its slot and its agent until the agent
 answers or the deadline passes; one without is dropped like a build
-its agent no longer has.
+its agent no longer has. An agent answers Adopt and Status at once
+whatever Kill or Finish it runs (each on a thread of its own; Kill,
+Finish and Cleanup take turns, so no kill sweep kills another's
+helper), and once a Start has registered its build. It does not while
+a Start stages its build, while it runs a Cleanup, or for up to 10 s
+behind a client that connects and sends nothing.
 The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full
