@@ -91,7 +91,9 @@ pub struct HubConfig {
     /// external-builders and max-jobs settings) whenever the
     /// known or the connected workers change, so a local nix-daemon
     /// hands it the builds of every known worker's systems, even while
-    /// those workers are away.
+    /// those workers are away. Beside it, at the fragment's path with
+    /// `.machines.json` appended, it keeps the connected workers as a
+    /// list of machines with their job slots.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.

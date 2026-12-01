@@ -23,6 +23,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/machines.rs"]
+mod machines;
 #[path = "state/replay.rs"]
 mod replay;
 
@@ -207,19 +209,8 @@ impl HubState {
         self.known.with_systems(|systems| {
             let caps = self.worker_caps.lock().unwrap();
             let content = render_nix_config(systems, &caps, cfg);
-            // Skip the write, and the daemon restart the watching path unit
-            // would trigger, when nothing changed (e.g. a worker reconnects
-            // with the same capabilities).
-            if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
-                return;
-            }
-            if let Err(e) = write_atomic(&cfg.path, &content) {
-                tracing::warn!(
-                    error = %e,
-                    path = %cfg.path.display(),
-                    "failed to write nix.conf fragment"
-                );
-            }
+            machines::write_changed(&machines::path(&cfg.path), &machines::render(&caps, cfg));
+            machines::write_changed(&cfg.path, &content);
         });
     }
 }
