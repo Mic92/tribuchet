@@ -157,6 +157,15 @@ authenticated transport).
   builder, sandbox dir) before using it in filesystem operations — a
   compromised hub does not get filesystem primitives on workers.
 
+## Placement
+
+The worker that asks takes the first queued build it can, in the
+queue's order, unless another connected worker that serves it has an
+idle slot (a free slot, not the one build a worker stages ahead while
+every slot is busy) and the asker has only that lookahead. That worker
+is woken, and takes it when it asks; the asker goes on to the next
+build (`hub/placement.rs`).
+
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
