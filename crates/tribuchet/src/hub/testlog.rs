@@ -50,7 +50,7 @@ fn subscriber() -> Dispatch {
 }
 
 /// Capture this thread's events from now on.
-pub(super) fn capture() {
+pub(crate) fn capture() {
     capture_with(subscriber);
 }
 
@@ -68,7 +68,7 @@ fn capture_with(registered: impl FnOnce() -> Dispatch) {
 }
 
 /// The first line this thread captured that contains `needle`.
-pub(super) fn line(needle: &str) -> String {
+pub(crate) fn line(needle: &str) -> String {
     let log = SINK.with(|s| String::from_utf8(s.borrow().clone()).unwrap());
     log.lines()
         .find(|l| l.contains(needle))

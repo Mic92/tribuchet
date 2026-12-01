@@ -11,6 +11,7 @@ use tokio::time::timeout;
 
 use super::{ActiveBuild, WorkerCtx};
 use crate::errors::Result;
+use crate::hub::testlog;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::worker::resume::ResumableBuild;
 
@@ -24,13 +25,13 @@ fn note(name: &str) -> String {
 
 /// A staged build in its worker's registry for the session behind
 /// `out_tx`, as launch_build leaves it, from a hub that knows the worker
-/// as `name`.
+/// as `name`. Its worker has one agent, at down.sock.
 fn launched(
     dir: &Path,
     out_tx: &mpsc::Sender<WorkerMessage>,
     name: &str,
 ) -> Result<(Arc<WorkerCtx>, ActiveBuild)> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![])?;
+    let ctx = WorkerCtx::for_test(dir, 1, vec![dir.join("down.sock")])?;
     let (wake, _) = mpsc::unbounded_channel();
     let a = BuildAssignment {
         build_id: ID.into(),
@@ -164,4 +165,30 @@ async fn a_wait_is_told_once_to_each_holding() -> Result<()> {
     assert_eq!(rx.recv().await, Some(WorkerMessage::default()));
     assert_eq!(ids(&told(&mut rx).await), [LATER_ID], "told once");
     Ok(())
+}
+
+/// The wait's line says which wait it is: for the one agent leased by
+/// another build, busy; for it down, unreachable. A line that said "free
+/// or reachable" of both told neither.
+#[tokio::test]
+async fn the_wait_line_says_whether_the_agent_is_busy_or_unreachable() {
+    for (down, slots, want) in [(false, 1, "busy"), (true, 0, "unreachable")] {
+        testlog::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(8);
+        let (ctx, build) = launched(dir.path(), &tx, "w").unwrap();
+        // Held to the end, as another build's lease.
+        let other = if down {
+            assert!(ctx.agents.mark_down(&dir.path().join("down.sock")));
+            None
+        } else {
+            ctx.agents.lease()
+        };
+        assert_eq!(other.is_some(), !down);
+        build.tell_waiting();
+        let line = testlog::line("no build agent free or reachable");
+        for field in [format!("slots={slots}"), format!(r#"agent_wait="{want}""#)] {
+            assert!(line.contains(&field), "{field} in {line}");
+        }
+    }
 }
