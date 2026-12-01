@@ -3,6 +3,9 @@
 //! notification. Every function degrades to a no-op outside the
 //! respective service manager, so plain CLI runs are unaffected.
 
+mod extend;
+pub use extend::extending_start;
+
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::io;
