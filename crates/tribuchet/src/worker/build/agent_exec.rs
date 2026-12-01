@@ -259,8 +259,13 @@ pub(in crate::worker) fn supervise_agent(
     while !waiter.is_finished() {
         if aborted.is_none() {
             let timed_out = (unix_now() >= st.deadline_unix).then(|| "build timed out".to_string());
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
+            let cancelled = ctx.with_run(&st.dedupe_key, &dir, |_| ()).is_none();
+            if let Some(r) = ctx.abort_reason(cancelled, &log_path, timed_out) {
                 aborted = Some(r);
+                if cancelled {
+                    // A restarted worker must not adopt the killed run.
+                    let _ = fs::remove_file(dir.join("state.json"));
+                }
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
                         id = st.build_id,
@@ -283,6 +288,11 @@ pub(in crate::worker) fn supervise_agent(
             (1, Usage::default())
         }
     };
+    // From here a cancel comes too late.
+    let kept = ctx.with_run(&st.dedupe_key, &dir, |e| e.exited = true);
+    if kept.is_none() {
+        aborted.get_or_insert("build cancelled".into());
+    }
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
     let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
         (1, reason, vec![], vec![])

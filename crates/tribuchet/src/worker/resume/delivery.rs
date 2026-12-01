@@ -66,6 +66,8 @@ pub(in crate::worker) struct ResumableBuild {
     /// a freshly re-adopted build no session has assigned yet, and once
     /// a delivery has taken it.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
+    /// The builder has exited: the run keeps its key if cancelled now.
+    pub(in crate::worker) exited: bool,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
@@ -89,6 +91,7 @@ impl ResumableBuild {
             Self {
                 build_id,
                 out_tx: None,
+                exited: finished.is_some(),
                 finished,
                 dir,
                 log_tail: None,
@@ -187,24 +190,28 @@ pub(in crate::worker) struct PackedOutput {
 }
 
 /// Record a build's result in the registry (persisted for redelivery
-/// across worker generations) and start delivering it. Shared by the
+/// across worker generations) and start delivering it. That of a
+/// cancelled run only tells the hub that the run is over. Shared by the
 /// normal execute path and re-adopted builds.
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
-    {
-        let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
-            // build_id may have changed via a resume assignment meanwhile
-            persist_finished(key, &e.build_id, &fin);
-            e.finished = Some(Arc::new(fin));
-        }
+    let fin = Arc::new(fin);
+    let kept = ctx.with_run(key, &fin.dir, |e| {
+        // build_id may have changed via a resume assignment meanwhile
+        persist_finished(key, &e.build_id, &fin);
+        e.finished = Some(fin.clone());
+    });
+    if kept.is_some() {
+        try_deliver(ctx, key);
+        return;
     }
-    // A cancel flag the abort loop did not get to consume (the build
-    // beat it to the finish line) must not linger and kill the next
-    // build with this dedupe key. Cleared after `finished` is set: the
-    // Cancel handler only adds the flag while the entry is unfinished
-    // (under the registry lock), so no new flag can appear afterwards.
-    ctx.cancelled.lock().unwrap().remove(key);
-    try_deliver(ctx, key);
+    remove_build_dir(&fin.dir);
+    let canceller = ctx.cancelled.lock().unwrap().remove(&fin.dir);
+    // The hub waits for this before it runs the build again.
+    if let Some((build_id, out_tx)) = canceller
+        && let Err(e) = deliver(&fin, &build_id, &out_tx)
+    {
+        tracing::warn!(id = build_id, "answering a cancel: {}", chain(&e));
+    }
 }
 
 /// Persist for redelivery by a replacement worker; the rename
