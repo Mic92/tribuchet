@@ -121,22 +121,48 @@ async fn a_build_left_in_a_look_fills_the_memory_of_its_session() {
     assert!(woken(&x), "a build left in this look filled no memory");
 }
 
-/// A worker that registered no memory, or none, gives the hub nothing
-/// to weigh its memory by: where it could take the build with an idle
-/// slot, the sessions are weighed by their cores alone. Here all have
-/// 8, and the asker, with the least memory, keeps the heavy build.
+/// A worker that registered no memory gives the hub nothing to weigh
+/// its memory by: where it could take the build with an idle slot, the
+/// sessions are weighed by their cores alone. Here all have 8, and the
+/// asker, with the least memory, keeps the heavy build.
 #[tokio::test]
 async fn memory_is_not_weighed_where_a_free_session_registered_none() {
-    for unknown in [None, Some(0)] {
-        let state = hub();
-        state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
-        let a = sharing(&state, 8, 16, &[]);
-        let _x = holding(&state, 1, (Some(8), unknown), &[]);
-        let _y = sharing(&state, 8, 64, &[]);
-        let _client = queue_named(&state, 0, "heavy-1").await;
-        let kept = take(&state, &a).await;
-        assert!(kept.is_some(), "weighed by memory, {unknown:?}");
-    }
+    let state = hub();
+    state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
+    let a = sharing(&state, 8, 16, &[]);
+    let _x = holding(&state, 1, (Some(8), None), &[]);
+    let _y = sharing(&state, 8, 64, &[]);
+    let _client = queue_named(&state, 0, "heavy-1").await;
+    assert!(take(&state, &a).await.is_some(), "weighed by memory");
+}
+
+/// x, of 64 cores, reported 0 bytes for its builds; y has 8 cores and
+/// 64 GiB. x is full by its memory, so a build is left to y.
+#[tokio::test]
+async fn a_worker_that_reported_no_bytes_is_full_by_memory() {
+    let state = hub();
+    state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
+    let a = full(&state);
+    let x = holding(&state, 1, (Some(64), Some(0)), &[]);
+    let y = sharing(&state, 8, 64, &[]);
+    let _client = queue_named(&state, 0, "heavy-1").await;
+    assert!(take(&state, &a).await.is_none());
+    assert!(woken(&y) && !woken(&x), "left to the worker of 0 bytes");
+}
+
+/// Beside x, which reported 0 bytes, the others are still weighed by
+/// memory: all have 8 cores, and the asker, with 16 GiB, leaves the
+/// heavy build to y, with 64.
+#[tokio::test]
+async fn memory_is_weighed_beside_a_worker_that_reported_no_bytes() {
+    let state = hub();
+    state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
+    let a = sharing(&state, 8, 16, &[]);
+    let _x = holding(&state, 1, (Some(8), Some(0)), &[]);
+    let y = sharing(&state, 8, 64, &[]);
+    let _client = queue_named(&state, 0, "heavy-1").await;
+    assert!(take(&state, &a).await.is_none(), "not weighed by memory");
+    assert!(woken(&y), "left and not woken");
 }
 
 /// A worker may report any peak. The bytes of x's two builds are more
