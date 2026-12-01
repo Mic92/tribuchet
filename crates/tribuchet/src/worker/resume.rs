@@ -102,12 +102,8 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         tokio::task::spawn_blocking(move || {
             let ctx = task_ctx;
             let key = st.dedupe_key.clone();
-            let fin = {
-                let (socket, build) = agent;
-                let fin = supervise_agent(&ctx, &st, dir, &socket, build);
-                ctx.agents.release(socket);
-                fin
-            };
+            let (socket, build) = agent;
+            let fin = supervise_agent(&ctx, &st, dir, &socket, build);
             // Roots live until the outputs are packed.
             drop(gc_roots);
             drop(slot);
@@ -152,7 +148,8 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let _ = agents::kill(&socket, &id);
-            if let Err(e) = agents::cleanup(&socket, &id) {
+            // No record, so no time limit: Cleanup waits as long as it takes.
+            if let Err(e) = agents::cleanup(&socket, &id, None) {
                 tracing::warn!(id, "orphaned build cleanup failed: {}", chain(&e));
             } else if let Err(e) = agents::shutdown(&socket) {
                 tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
