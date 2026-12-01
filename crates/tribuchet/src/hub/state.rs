@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::known::Known;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -92,6 +93,8 @@ pub(super) struct HubState {
     /// still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
+    /// Every worker that registered, kept across hub restarts.
+    pub(super) known: Known,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// Woken when worker capabilities change so waiting submissions
@@ -99,8 +102,8 @@ pub(super) struct HubState {
     pub(super) caps_changed: Notify,
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
-    /// When set, the connected-worker set is mirrored to this nix.conf
-    /// fragment on every register/deregister.
+    /// When set, the known workers' systems and the connected workers'
+    /// capacity are mirrored to this nix.conf fragment.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
 }
@@ -117,15 +120,15 @@ pub(super) struct WorkerCaps {
     pub(super) max_jobs: u32,
 }
 
-/// nix.conf fragment for the connected workers: external-builders over
-/// every served system, and max-jobs at the oversubscribed, capped
-/// aggregate capacity. max-jobs is omitted with no workers, leaving the
-/// base nix.conf default to govern local fallback builds.
-fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String {
-    let systems: BTreeSet<&str> = caps
-        .values()
-        .flat_map(|c| c.systems.keys().map(String::as_str))
-        .collect();
+/// nix.conf fragment: external-builders over `systems`, the known
+/// workers', and max-jobs at the oversubscribed, capped capacity of the
+/// connected ones. max-jobs is omitted with none, leaving the base
+/// nix.conf default to govern local fallback builds.
+fn render_nix_config(
+    systems: &BTreeSet<&str>,
+    caps: &HashMap<u64, WorkerCaps>,
+    cfg: &NixConfig,
+) -> String {
     // System names are peer-supplied; Rust Debug is not valid JSON.
     let builders = serde_json::json!([{
         "systems": systems,
@@ -142,7 +145,7 @@ fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
         let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
@@ -183,6 +186,7 @@ impl HubState {
             worker_grace,
             started_at: Instant::now(),
             departed: StdMutex::default(),
+            known: Known::default(),
             held: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
@@ -191,29 +195,32 @@ impl HubState {
         }
     }
 
-    /// Mirror the connected-worker set to the nix.conf fragment. Called
-    /// after a register/deregister mutates `worker_caps`.
+    /// Mirror the known workers' systems and the connected workers'
+    /// capacity to the nix.conf fragment. Called as the hub starts and
+    /// after a register, deregister or decommission.
     pub(super) fn regen_nix_config(&self) {
         let Some(cfg) = &self.nix_config else {
             return;
         };
-        // Render and write under the lock so concurrent register/
-        // deregister serialize and never leave stale content behind.
-        let caps = self.worker_caps.lock().unwrap();
-        let content = render_nix_config(&caps, cfg);
-        // Skip the write, and the daemon restart the watching path unit
-        // would trigger, when nothing changed (e.g. a worker reconnects
-        // with the same capabilities).
-        if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
-            return;
-        }
-        if let Err(e) = write_atomic(&cfg.path, &content) {
-            tracing::warn!(
-                error = %e,
-                path = %cfg.path.display(),
-                "failed to write nix.conf fragment"
-            );
-        }
+        // Render and write under both locks, in a registration's order, so
+        // concurrent changes serialize and never leave stale content behind.
+        self.known.with_systems(|systems| {
+            let caps = self.worker_caps.lock().unwrap();
+            let content = render_nix_config(systems, &caps, cfg);
+            // Skip the write, and the daemon restart the watching path unit
+            // would trigger, when nothing changed (e.g. a worker reconnects
+            // with the same capabilities).
+            if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
+                return;
+            }
+            if let Err(e) = write_atomic(&cfg.path, &content) {
+                tracing::warn!(
+                    error = %e,
+                    path = %cfg.path.display(),
+                    "failed to write nix.conf fragment"
+                );
+            }
+        });
     }
 }
 
@@ -519,7 +526,8 @@ mod tests {
             c.max_jobs = 50;
             c
         });
-        let out = render_nix_config(&workers, &cfg);
+        let systems = BTreeSet::from(["aarch64-linux", "x86_64-linux"]);
+        let out = render_nix_config(&systems, &workers, &cfg);
         assert!(
             out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
             "{out}"
@@ -539,7 +547,7 @@ mod tests {
         };
         let mut workers = HashMap::new();
         workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-        let out = render_nix_config(&workers, &cfg);
+        let out = render_nix_config(&BTreeSet::from(["x86_64-linux\u{2028}\""]), &workers, &cfg);
         let json = out
             .strip_prefix("external-builders = ")
             .and_then(|s| s.lines().next())
@@ -559,7 +567,7 @@ mod tests {
             oversubscribe_percent: 200,
             max_jobs_cap: 256,
         };
-        let out = render_nix_config(&HashMap::new(), &cfg);
+        let out = render_nix_config(&BTreeSet::new(), &HashMap::new(), &cfg);
         assert!(out.contains(r#""systems":[]"#), "{out}");
         // No worker -> leave max-jobs to the base nix.conf default so a
         // local fallback build is not run at the offload capacity.

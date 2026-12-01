@@ -74,8 +74,9 @@
           config-dir = configDir;
         }
         # Dynamic external-builders: the hub rewrites the host's nix.conf
-        # fragment as workers come and go. The attach program lives in this
-        # flakelet's closure, so generations keep it gc-rooted.
+        # fragment from the workers it knows and those connected. The attach
+        # program lives in this flakelet's closure, so generations keep it
+        # gc-rooted.
         // lib.optionalAttrs (options.nixConfigPath != null) {
           nix-config = {
             path = options.nixConfigPath;
@@ -114,9 +115,12 @@
           RuntimeDirectory = name;
           RuntimeDirectoryPreserve = true;
           CacheDirectory = name;
+          # the known workers, one file per hub instance
+          StateDirectory = name;
           Environment = [
             "RUST_LOG=info"
             "XDG_CACHE_HOME=/var/cache/${name}"
+            "XDG_STATE_HOME=/var/lib/${name}"
           ];
           WatchdogSec = "30";
           Restart = "on-failure";
