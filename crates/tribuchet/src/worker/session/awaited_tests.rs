@@ -422,3 +422,112 @@ fn a_run_failed_otherwise_is_adopted() {
     assert_eq!(ctx.resumable_keys(), ["k"], "hid the run from the hub");
     let _session = assign(&ctx, "b");
 }
+
+/// A worker running "k" for build "b" on the returned session, which the
+/// hub cancelled; with the result the run's kill will record.
+fn cancelled_run(state: &Path) -> (Arc<WorkerCtx>, Session, FinishedBuild) {
+    let ctx = WorkerCtx::for_test(state, 1, vec![]);
+    let mut fin = finished(state);
+    ResumableBuild::insert(&ctx, "k".into(), String::new(), fin.dir.clone(), None);
+    let session = assign(&ctx, "b");
+    cancel(&ctx, &session.0);
+    (fin.exit_code, fin.error) = (1, "build cancelled".into());
+    (ctx, session, fin)
+}
+
+/// The supervising loop takes the Cancel's flag and kills the run
+/// (abort_reason).
+fn take_the_flag(ctx: &WorkerCtx) {
+    ctx.cancelled.lock().unwrap().remove("k");
+}
+
+/// A Cancel the run's loop has not taken is void for an assignment of
+/// the key: the run goes on for it, no flag left to kill it. Until then
+/// the worker does not tell the hub it holds the run; after it, the run
+/// is reported, and a Cancel of it flags it again.
+#[test]
+fn a_cancel_not_yet_taken_is_void_for_an_assignment() {
+    let state = tempfile::tempdir().unwrap();
+    let (ctx, _session, _) = cancelled_run(state.path());
+    let keys = ctx.resumable_keys();
+    assert!(keys.is_empty(), "told the hub it holds the cancelled run");
+    let later = assign(&ctx, "later");
+    let flagged = ctx.cancelled.lock().unwrap().contains("k");
+    assert!(!flagged, "left the flag that kills the adopted run");
+    assert_eq!(ctx.resumable_keys(), ["k"], "hid the adopted run");
+    cancel(&ctx, &later.0);
+    let flagged = ctx.cancelled.lock().unwrap().contains("k");
+    assert!(flagged, "a Cancel of the adopted run set no flag");
+}
+
+/// A Cancel the run's loop took is a kill on its way: an assignment of
+/// the key does not adopt the run but runs the build anew, and the run's
+/// dir goes when the kill ends it.
+#[test]
+fn a_run_whose_kill_is_on_its_way_is_not_adopted() {
+    let state = tempfile::tempdir().unwrap();
+    let (ctx, _session, fin) = cancelled_run(state.path());
+    let dir = fin.dir.clone();
+    take_the_flag(&ctx);
+    let keys = ctx.resumable_keys();
+    assert!(keys.is_empty(), "reported the run being killed");
+    let (later, _) = mpsc::channel(8);
+    let adopted = ctx.adopt_assignment(&assignment("later"), &later);
+    assert!(!adopted, "adopted the run being killed");
+    record_finished(&ctx, "k", fin);
+    let kept = ctx.resumable.lock().unwrap().contains_key("k");
+    assert!(!kept, "kept the killed run");
+    assert!(!dir.exists(), "kept the killed run's dir");
+}
+
+/// A run killed after its key ran anew leaves the new run's entry as it
+/// is, its Cancel flag too; only its own dir goes.
+#[test]
+fn a_killed_run_leaves_the_new_run_of_its_key() {
+    let state = tempfile::tempdir().unwrap();
+    let (ctx, _session, fin) = cancelled_run(state.path());
+    let dir = fin.dir.clone();
+    take_the_flag(&ctx);
+    let (later, _) = mpsc::channel(8);
+    let adopted = ctx.adopt_assignment(&assignment("later"), &later);
+    assert!(!adopted, "adopted the run being killed");
+    // The build of "later" launches (launch_build) before the kill ends.
+    let new = state.path().join("builds/later");
+    fs::create_dir_all(&new).unwrap();
+    ResumableBuild::insert(&ctx, "k".into(), "later".into(), new.clone(), None);
+    // The hub cancels the new run, too, before the kill ends.
+    cancel(&ctx, &later);
+    record_finished(&ctx, "k", fin);
+    let map = ctx.resumable.lock().unwrap();
+    let running = map.get("k").is_some_and(|e| e.finished.is_none());
+    assert!(running, "recorded the killed run as the new run's result");
+    drop(map);
+    assert!(new.exists(), "removed the new run's dir");
+    assert!(!dir.exists(), "kept the killed run's dir");
+    let flagged = ctx.cancelled.lock().unwrap().contains("k");
+    assert!(flagged, "the killed run took the new run's Cancel flag");
+}
+
+/// A second Cancel of a run being killed sets no flag, which an
+/// assignment would void to adopt that run.
+#[test]
+fn a_second_cancel_flags_no_run_being_killed() {
+    let state = tempfile::tempdir().unwrap();
+    let (ctx, session, _) = cancelled_run(state.path());
+    take_the_flag(&ctx);
+    cancel(&ctx, &session.0);
+    let flagged = ctx.cancelled.lock().unwrap().contains("k");
+    assert!(!flagged, "flagged the run being killed again");
+}
+
+/// A run that ended before its loop took the Cancel holds a result like
+/// any other: the hub is told, and an assignment adopts it.
+#[test]
+fn a_run_that_ended_before_its_cancel_is_adopted() {
+    let state = tempfile::tempdir().unwrap();
+    let (ctx, _session, mut fin) = cancelled_run(state.path());
+    (fin.exit_code, fin.error) = (0, String::new());
+    record_finished(&ctx, "k", fin);
+    assert_eq!(ctx.resumable_keys(), ["k"], "hid the result from the hub");
+    let _later = assign(&ctx, "later");
+}

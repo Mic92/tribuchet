@@ -89,6 +89,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// The hub cancelled the run, which has not ended
+    /// (session::handle_cancel); an assignment voids that while the
+    /// run's loop has not taken the flag (adopt_assignment).
+    pub(in crate::worker) cancelled: bool,
 }
 
 impl ResumableBuild {
@@ -112,6 +116,7 @@ impl ResumableBuild {
                 delivering: false,
                 dir,
                 log_tail: None,
+                cancelled: false,
             },
         );
     }
@@ -235,10 +240,16 @@ pub(in crate::worker) struct PackedOutput {
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
     {
         let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
+        if let Some(e) = map.get_mut(key).filter(|e| e.dir == fin.dir) {
             // build_id may have changed via a resume assignment meanwhile
             persist_finished(key, &e.build_id, &fin);
-            e.finished = Some(Arc::new(fin));
+            (e.finished, e.cancelled) = (Some(Arc::new(fin)), false);
+        } else {
+            // A run killed for a Cancel whose key an assignment took
+            // (adopt_assignment): no result, its dir goes.
+            drop(map);
+            remove_build_dir(&fin.dir);
+            return;
         }
     }
     // A cancel flag the abort loop did not get to consume (the build

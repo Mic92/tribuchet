@@ -276,7 +276,11 @@ async fn handle_cancel(
         if let Some(e) = map.get_mut(&c.dedupe_key).filter(latest) {
             e.release();
         }
-        if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
+        // A run already cancelled gets no second flag, which an assignment
+        // would void to adopt the run its kill ends (adopt_assignment).
+        let open = |e: &&mut ResumableBuild| e.finished.is_none() && !e.cancelled;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(open) {
+            e.cancelled = true;
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
         }
     }
@@ -378,6 +382,7 @@ fn launch_build(
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
+            cancelled: false,
         },
     );
     tokio::task::spawn_blocking(move || {

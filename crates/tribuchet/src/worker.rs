@@ -145,11 +145,12 @@ impl WorkerCtx {
         None
     }
 
-    /// Keys of the builds it holds, a run killed for a Cancel left out:
-    /// no assignment adopts that one.
+    /// Keys of the builds it holds, a run the hub cancelled left out: no
+    /// assignment adopts it once its kill is on its way.
     fn resumable_keys(&self) -> Vec<String> {
         let map = self.resumable.lock().unwrap();
-        let held = map.iter().filter(|(_, e)| !e.killed_for_cancel());
+        let cancelled = |e: &ResumableBuild| e.killed_for_cancel() || e.cancelled;
+        let held = map.iter().filter(|(_, e)| !cancelled(e));
         held.map(|(key, _)| key.clone()).collect()
     }
 
@@ -174,6 +175,15 @@ impl WorkerCtx {
                     remove_build_dir(&dir);
                     return false;
                 }
+                // A Cancel its loop has not taken is void: the run goes on
+                // for this assignment. One it took is a kill on its way: the
+                // key runs anew, and record_finished removes the run's dir.
+                let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
+                if e.cancelled && !voided {
+                    map.remove(&a.dedupe_key);
+                    return false;
+                }
+                e.cancelled = false;
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 e.awaited = true;
