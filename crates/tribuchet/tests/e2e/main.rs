@@ -215,6 +215,9 @@ fn build_kvm_emulated() {
         "nix-build /etc/tt/kvm-emulated.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exit code 222"), "{err}");
+    // The hub's note is in the failed build's log.
+    let note = "worker builds for system aarch64-linux with the required features kvm";
+    assert!(err.contains(note), "{err}");
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
