@@ -194,14 +194,18 @@ per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
 dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
-results. A worker runs min(`max-jobs`, reachable agents) builds. The
-builds it adopts all count, also those past that bound: it starts no
-new build until fewer run. The cleanup of an orphaned agent build
-counts in the same way while it runs. An agent that takes the Adopt
-call and does not answer it within 7 s does not hold up the worker's
-start. A build with a deadline keeps its key, its slot and its agent
-until the agent answers or the deadline passes; one without is dropped
-like a build its agent no longer has.
+results. A build leases a slot and its agent together, only while
+fewer than min(`max-jobs`, reachable agents) leases are held. The
+builds it adopts all lease their own agent, also past that bound: it
+starts no new build until fewer run. The cleanup of an orphaned agent
+build counts in the same way while it runs. A build whose agent does
+not answer its start keeps its lease without an agent (that agent set
+down) until another is free or the build is cancelled; a lease given
+back, an agent back from down and a cancel each wake it. An agent that
+takes the Adopt call and does not answer it within 7 s does not hold
+up the worker's start. A build with a deadline keeps its key and its
+lease until the agent answers or the deadline passes, its agent then
+set down; one without is dropped like a build its agent no longer has.
 The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full

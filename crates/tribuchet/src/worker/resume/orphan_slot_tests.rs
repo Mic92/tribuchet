@@ -40,13 +40,13 @@ fn an_orphans_cleanup_holds_a_slot_when_none_is_free() -> Result<()> {
         }
     });
     let ctx = WorkerCtx::for_test(dir.path(), 1, sockets.clone())?;
-    let _slot = ctx.try_slot().expect("a free slot");
+    let _lease = ctx.agents.lease().expect("a free slot");
     let rt = Runtime::new()?;
     {
         let _rt = rt.enter();
         sweep_orphaned_agent_builds(&ctx, vec![sockets[1].clone()]);
     }
-    let held = *ctx.held.lock().unwrap();
+    let held = ctx.agents.room().leases;
     drop(end);
     assert_eq!(held, 2, "slots held by a build and an orphan's cleanup");
     Ok(())

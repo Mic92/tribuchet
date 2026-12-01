@@ -40,7 +40,7 @@ fn a_live_agent_set_aside_is_back_with_a_wake() -> Result<()> {
     rescan_agents(&ctx, None);
     let seen = (ctx.agents.idle_sockets(), ctx.agents.down_sockets());
     assert_eq!(seen, (vec![new], vec![]), "free agents, down agents");
-    let mut notified = pin!(ctx.slot_freed.notified());
+    let mut notified = pin!(ctx.agents.changed.notified());
     let mut cx = Context::from_waker(Waker::noop());
     let woken = notified.as_mut().poll(&mut cx);
     assert!(woken.is_ready(), "no wake for the agent that is back");
@@ -54,8 +54,9 @@ fn an_agent_that_runs_a_build_is_not_set_aside() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("1.sock");
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket.clone()])?;
-    ctx.agents.reserve(&socket);
-    let aside = ctx.agents.set_aside(&socket);
-    assert_eq!((aside, ctx.agents.usable()), (false, 1), "aside, usable");
+    let _running = ctx.agents.lease_this(&socket);
+    let aside = ctx.agents.mark_down(&socket);
+    let up = ctx.agents.room().capacity;
+    assert_eq!((aside, up), (false, 1), "aside, agents up");
     Ok(())
 }

@@ -21,8 +21,10 @@ const KEY: &str = "test-key";
 struct Launched(Arc<WorkerCtx>);
 
 impl Launched {
+    /// As the hub's cancel comes (handle_cancel): flagged, then a wake.
     fn cancel(&self) {
         self.0.cancelled.lock().unwrap().insert(KEY.into());
+        self.0.agents.wake();
     }
 }
 
@@ -32,10 +34,11 @@ impl Drop for Launched {
     }
 }
 
-/// A build of a worker with no build agent, from a hub that knows the
-/// worker as "w-from-hub", launched for the session behind `out_tx`.
+/// A build of a worker whose one build agent does not answer, from a hub
+/// that knows the worker as "w-from-hub", launched for the session behind
+/// `out_tx`.
 fn launch(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> Result<Launched> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![])?;
+    let ctx = WorkerCtx::for_test(dir, 1, vec![dir.join("down.sock")])?;
     let a = BuildAssignment {
         build_id: "0123456789abcdef0123456789abcdef".into(),
         dedupe_key: KEY.into(),
@@ -53,12 +56,13 @@ fn launch(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> Result<Launched> 
     };
     let (wake, _) = mpsc::unbounded_channel();
     let build = ActiveBuild::new(a, ctx.clone(), wake)?;
-    launch_build(&ctx, build, out_tx, Some(Duration::from_secs(3600)));
+    let lease = ctx.agents.lease().expect("a free slot");
+    launch_build(&ctx, build, lease, out_tx, Some(Duration::from_secs(3600)));
     Ok(Launched(ctx))
 }
 
-/// `what` within a minute: the build's thread answers within its start
-/// loop's one-second poll, so only a broken form reaches the bound.
+/// `what` within a minute: a cancel wakes the build's start at once, so
+/// only a broken form reaches the bound.
 async fn bounded<T>(what: &str, f: impl Future<Output = T>) -> T {
     let bound = Duration::from_secs(60);
     tokio::time::timeout(bound, f)

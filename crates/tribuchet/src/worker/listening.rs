@@ -15,7 +15,7 @@ use super::WorkerCtx;
 pub(super) fn set_aside(ctx: &WorkerCtx, table: &str) {
     let listening = listening(table);
     for socket in ctx.agents.idle_sockets() {
-        if !listens(&socket, &listening) && ctx.agents.set_aside(&socket) {
+        if !listens(&socket, &listening) && ctx.agents.mark_down(&socket) {
             tracing::warn!(
                 "nothing listens on build agent {}; not leasing builds to it",
                 socket.display()

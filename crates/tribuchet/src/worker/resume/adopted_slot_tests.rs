@@ -72,7 +72,7 @@ fn builds_adopted_beyond_max_jobs_each_hold_a_slot() -> Result<()> {
     ];
     rt.block_on(adopt_builds(&ctx));
     let adopted = ctx.resumable.lock().unwrap().len();
-    let held = *ctx.held.lock().unwrap();
+    let held = ctx.agents.room().leases;
     assert_eq!((adopted, held), (2, 2), "builds adopted, slots they hold");
     Ok(())
 }
