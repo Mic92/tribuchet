@@ -87,7 +87,8 @@ pub(super) struct HubState {
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
     /// What each connected session may still take, for the others' scans.
     pub(super) rooms: Rooms,
-    /// The cores finished builds used, by name, and their record.
+    /// The cores and the memory finished builds used, by name, and their
+    /// record.
     pub(super) used: Used,
     pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,

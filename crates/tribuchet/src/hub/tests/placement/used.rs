@@ -1,5 +1,6 @@
 use super::*;
 
+mod memory;
 mod record;
 
 use crate::hub::placement::Used;

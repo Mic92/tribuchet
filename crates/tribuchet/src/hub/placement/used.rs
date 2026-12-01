@@ -1,5 +1,6 @@
-//! The cores builds of a name used, as their workers measured them:
-//! what a queued or running build of that name is taken to weigh.
+//! The cores and the memory builds of a name used, as their workers
+//! measured them: what a queued or running build of that name is taken
+//! to weigh.
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
@@ -11,12 +12,28 @@ use crate::proto::{BuildRequest, BuildUsage};
 const WINDOW: usize = 8;
 /// What a build weighs whose name has no run: one core.
 const UNSEEN: u64 = 1000;
+/// The bytes of a build whose name has no measured peak: 1 GiB.
+const UNSEEN_BYTES: u64 = 1 << 30;
 
-/// The milli-cores of the last runs that succeeded, by system and
-/// stem. An entry is never dropped.
+/// The last runs of a name, by system and stem.
+type Runs<T> = Mutex<HashMap<String, VecDeque<T>>>;
+
+/// The milli-cores, and the peaks of memory in bytes, of the last
+/// runs that succeeded. An entry is never dropped.
 #[derive(Default)]
 pub(in crate::hub) struct Used {
-    cores: Mutex<HashMap<String, VecDeque<u32>>>,
+    cores: Runs<u32>,
+    peaks: Runs<u64>,
+}
+
+/// `run` is the last of `key`, and the ninth before it is forgotten.
+fn keep<T>(runs: &Runs<T>, key: String, run: T) {
+    let mut runs = runs.lock().unwrap();
+    let runs = runs.entry(key).or_default();
+    if runs.len() == WINDOW {
+        runs.pop_front();
+    }
+    runs.push_back(run);
 }
 
 /// The derivation's name, read from an output path: Nix names it
@@ -62,18 +79,27 @@ impl Used {
     }
 
     /// A run that succeeded: its CPU time over its wall time, in
-    /// milli-cores. One without wall time measured nothing.
+    /// milli-cores, and its peak of memory. One without wall time
+    /// measured no cores, and one without a peak no memory.
     pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {
-        let milli = usage.cpu_usec.checked_div(usage.wall_ms);
-        let (Some(key), Some(milli)) = (key(req), milli) else {
+        let Some(key) = key(req) else {
             return;
         };
-        let mut cores = self.cores.lock().unwrap();
-        let runs = cores.entry(key).or_default();
-        if runs.len() == WINDOW {
-            runs.pop_front();
+        if usage.peak_memory_bytes > 0 {
+            keep(&self.peaks, key.clone(), usage.peak_memory_bytes);
         }
-        runs.push_back(u32::try_from(milli).unwrap_or(u32::MAX));
+        if let Some(milli) = usage.cpu_usec.checked_div(usage.wall_ms) {
+            keep(&self.cores, key, u32::try_from(milli).unwrap_or(u32::MAX));
+        }
+    }
+
+    /// The bytes a build is taken to use: the largest peak of its
+    /// name's runs.
+    pub(in crate::hub) fn peak(&self, req: &BuildRequest) -> u64 {
+        let peaks = self.peaks.lock().unwrap();
+        let runs = key(req).and_then(|k| peaks.get(&k));
+        let largest = runs.and_then(|r| r.iter().copied().max());
+        largest.unwrap_or(UNSEEN_BYTES)
     }
 
     /// The milli-cores a build is taken to use: the median of its
