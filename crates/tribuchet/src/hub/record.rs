@@ -25,12 +25,13 @@ use crate::proto::{BuildRequest, BuildUsage};
 #[cfg(test)]
 mod tests;
 
-/// The record's one table, as `user_version` 1 names it.
-const TABLE: &str = "CREATE TABLE result (at_ms INTEGER NOT NULL, system TEXT NOT NULL, \
-    name TEXT NOT NULL, exit_code INTEGER NOT NULL, wall_ms INTEGER NOT NULL, \
-    cpu_usec INTEGER NOT NULL, peak_memory_bytes INTEGER NOT NULL, \
-    oom_killed INTEGER NOT NULL)";
-const VERSION: i64 = 1;
+/// The record's one table, as `user_version` 2 names it. `id` gives
+/// the rows their order: VACUUM keeps it, and may renumber a rowid.
+const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
+    system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
+    wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
+    peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL)";
+const VERSION: i64 = 2;
 
 /// How long the hub's stop waits for the writer's last commit.
 const STOP: Duration = Duration::from_secs(5);
@@ -46,7 +47,7 @@ struct Row {
 }
 
 impl Row {
-    /// Its values, in the order of the table's columns.
+    /// Its values, in the order of the table's columns after `id`.
     fn values(&self) -> (i64, &str, &str, i32, i64, i64, i64, bool) {
         let u = &self.usage;
         (
@@ -125,7 +126,7 @@ fn fold(path: &Path) -> Result<Option<Used>> {
     }
     let used = Used::default();
     let mut rows = conn.prepare(
-        "SELECT system, name, wall_ms, cpu_usec FROM result WHERE exit_code = 0 ORDER BY rowid",
+        "SELECT system, name, wall_ms, cpu_usec FROM result WHERE exit_code = 0 ORDER BY id",
     )?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -177,7 +178,7 @@ fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, dropped: &AtomicU64) {
     while let Ok(first) = rx.recv() {
         let batch: Vec<Row> = iter::once(first).chain(rx.try_iter()).collect();
         let done = conn.unchecked_transaction().and_then(|tx| {
-            let sql = "INSERT INTO result VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+            let sql = "INSERT INTO result VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)";
             for row in &batch {
                 tx.prepare_cached(sql)?.execute(row.values())?;
             }

@@ -185,16 +185,23 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
 /// A file that is not this hub's record is left byte for byte, and
 /// the hub starts from nothing learned and records nothing: a file
 /// that is no database, a database with another table, the record's
-/// table under another `user_version`, and a `result` table with the
-/// record's columns and one more.
+/// table under another `user_version`, a `result` table with the
+/// record's columns and one more, and a record of `user_version` 1,
+/// whose table had no `id`, with a row.
 #[test]
 fn a_file_of_another_schema_is_left_byte_for_byte() {
     let wider = TABLE.replace("oom_killed INTEGER NOT NULL", "oom_killed, worker");
+    let version_1 = "CREATE TABLE result (at_ms INTEGER NOT NULL, system TEXT NOT NULL, \
+        name TEXT NOT NULL, exit_code INTEGER NOT NULL, wall_ms INTEGER NOT NULL, \
+        cpu_usec INTEGER NOT NULL, peak_memory_bytes INTEGER NOT NULL, \
+        oom_killed INTEGER NOT NULL); PRAGMA user_version = 1; \
+        INSERT INTO result VALUES (1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 0, 0);";
     let others = [
         "",
         "CREATE TABLE other (x);",
-        &format!("{TABLE}; PRAGMA user_version = 2;"),
-        &format!("{wider}; PRAGMA user_version = 1;"),
+        &format!("{TABLE}; PRAGMA user_version = {};", VERSION + 1),
+        &format!("{wider}; PRAGMA user_version = {VERSION};"),
+        version_1,
     ];
     for (n, other) in others.into_iter().enumerate() {
         let (_dir, path) = nowhere();
@@ -226,7 +233,7 @@ fn a_record_with_a_row_that_does_not_read_teaches_nothing() {
         record.result(&used, &named("hello-2.12"), 0, &ran(4000));
         closed(&record);
         assert_eq!(expected(&path, "hello-2.12"), 4000);
-        let odd = "INSERT INTO result VALUES (1, 'x86_64-linux', 'hello-2.12', 0, ";
+        let odd = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, ";
         run(&path, &format!("{odd}{wall_ms}, 4000000, 0, 0)"));
         let before = fs::read(&path).unwrap();
         let (record, used) = opened(&path);
