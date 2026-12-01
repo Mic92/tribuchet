@@ -60,7 +60,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         return Ok(DECLINE_EXIT_CODE);
     }
     let attrs = build.attrs();
-    let fixed_output = build.network_allowed(attrs.as_ref());
+    let told = build.fixed_output(attrs.as_ref());
+    let fixed_output = sends_fixed_output(told);
     let required_features = required_system_features(&build.env, attrs.as_ref());
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
     tracing::info!(fixed_output, system = %build.system, "submitting build");
@@ -119,6 +120,15 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         }
     }
 }
+
+/// Whether attach sends a build build_json `told` of as fixed-output:
+/// only one at the path of the hash it declares (BuildJson::fixed_output).
+fn sends_fixed_output(told: Option<bool>) -> bool {
+    told == Some(true)
+}
+
+#[cfg(test)]
+mod fod_tests;
 
 enum Outcome {
     Done(i32),
