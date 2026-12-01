@@ -1,9 +1,10 @@
 //! Which clientless builds the decider gives up.
 
-use std::sync::atomic::AtomicU32;
 use std::time::Instant as Now;
 
 use super::*;
+use crate::hub::placement::Room;
+use crate::hub::{Admission, Router};
 use crate::proto::{BuildRequest, attach_event};
 use Queued::{Clientless, Held, Waiting};
 
@@ -131,9 +132,14 @@ async fn decided(workers: &[(u32, bool)], runs: &[Run], queued: &[Queued]) -> Ve
             systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
             max_jobs: slots,
         };
-        state.worker_caps.lock().unwrap().insert(id, caps);
-        let free = Arc::new(AtomicU32::new(u32::from(free)));
-        state.clientless.free.lock().unwrap().insert(id, free);
+        state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        let admission = Admission {
+            free: u32::from(free),
+            ..Default::default()
+        };
+        let admission = Arc::new(StdMutex::new(admission));
+        let room = Room::new(admission, caps, &Router::default(), None);
+        state.rooms.lock().unwrap().insert(id, Arc::new(room));
     }
     let mut clients = Vec::new();
     for (n, q) in queued.iter().enumerate() {

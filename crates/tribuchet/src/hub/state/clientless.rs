@@ -10,7 +10,7 @@
 //! restart that no dispatch claims is never given up.
 
 use std::sync::MutexGuard;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
@@ -31,8 +31,6 @@ pub(in crate::hub) struct Clientless {
     dispatched: StdMutex<HashMap<String, Dispatched>>,
     /// The decider runs, from the first dispatch on.
     deciding: AtomicBool,
-    /// Worker session -> the free slots it last declared, while it lives.
-    pub(in crate::hub) free: StdMutex<HashMap<u64, Arc<AtomicU32>>>,
 }
 
 /// A build dispatched to a worker session, as giving it up weighs it.
@@ -185,14 +183,14 @@ impl HubState {
             let queue = self.queue.lock().await;
             let held = self.held.lock().unwrap();
             let workers = self.worker_caps.lock().unwrap();
-            let free = self.clientless.free.lock().unwrap();
+            let rooms = self.rooms.lock().unwrap();
             let serving = |j: &Job| -> Vec<u64> {
                 let serves = workers
                     .iter()
                     .filter(|(_, c)| c.serves(&j.req.system, &j.features));
                 serves.map(|(id, _)| *id).collect()
             };
-            let has_free = |id: &u64| free.get(id).is_some_and(|f| f.load(Ordering::SeqCst) > 0);
+            let has_free = |id: &u64| rooms.get(id).is_some_and(|r| r.has_free());
             queue
                 .iter()
                 .filter(|j| !held.values().any(|keys| keys.contains(&j.key)))

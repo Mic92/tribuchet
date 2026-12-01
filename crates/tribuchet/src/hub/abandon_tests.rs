@@ -112,7 +112,11 @@ async fn a_build_whose_clients_left_is_cancelled_for_a_clients_build_that_waits(
         ..Default::default()
     };
     tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
-    let slot = worker_message::Msg::RequestJob(RequestJob { capacity: 1 });
+    let slot = RequestJob {
+        capacity: 1,
+        ..Default::default()
+    };
+    let slot = worker_message::Msg::RequestJob(slot);
     let slot = WorkerMessage { msg: Some(slot) };
     in_tx.send(slot).await.unwrap();
     // The first message to the worker is the build's assignment: the

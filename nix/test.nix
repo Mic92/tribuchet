@@ -316,6 +316,8 @@ in
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
+        # the worker reports this VM's two cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=2'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(

@@ -45,7 +45,11 @@ async fn send(w: &Worker, msg: worker_message::Msg) {
 
 /// `w` asks for `capacity` builds.
 async fn ask(w: &Worker, capacity: u32) {
-    send(w, worker_message::Msg::RequestJob(RequestJob { capacity })).await;
+    let ask = RequestJob {
+        capacity,
+        ..Default::default()
+    };
+    send(w, worker_message::Msg::RequestJob(ask)).await;
 }
 
 /// Queue build `id` with key `key` and a client; the client.

@@ -15,6 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
+use super::placement::{Rooms, Scan};
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -88,6 +89,8 @@ pub(super) struct HubState {
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// What each connected session may still take, for the others' scans.
+    pub(super) rooms: Rooms,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -185,6 +188,7 @@ impl HubState {
                 },
             ),
             worker_caps: StdMutex::default(),
+            rooms: Rooms::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),
@@ -277,9 +281,10 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
+                let mut scan = Scan::new(&self.rooms, worker, held.get(&worker));
                 let pos = queue
                     .iter()
-                    .position(|j| may_take(caps, &held, worker, j))?;
+                    .position(|j| may_take(caps, &held, worker, j) && scan.keeps(j))?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
