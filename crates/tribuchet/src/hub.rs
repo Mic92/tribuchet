@@ -392,15 +392,17 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
-    // No finished result under the build's id: the run is lost.
+    // No finished result under the build's id: its run had an outcome,
+    // which the farm lost, as a dead session would. A loss in transport.
     let gone = matches!(err, Error::ResultGone);
+    started &= !gone;
     let err = chain(&err);
     // Neither a dead session, a lost result nor a failure before the
     // worker saw the assignment is a build verdict: requeue so this
     // worker (by dedupe key) or another one picks it up.
-    let session_dead = router.is_closed() || out_tx.is_closed();
+    let session_dead = gone || router.is_closed() || out_tx.is_closed();
     let (count, cap) = loss_count(&mut job, session_dead, started);
-    if (session_dead || !dispatched || gone) && *count < cap {
+    if (session_dead || !dispatched) && *count < cap {
         *count += 1;
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);

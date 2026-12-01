@@ -2,7 +2,9 @@ use super::*;
 
 use state::Replay;
 
-use crate::proto::{AttachEvent, BuildRequest, BuildResult, Manifest, ResultGone, SystemCaps};
+use crate::proto::{
+    AttachEvent, BuildRequest, BuildResult, Manifest, ResultGone, Started, SystemCaps,
+};
 
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
@@ -112,8 +114,11 @@ async fn outcome_of(
         outputs: vec![manifest],
         ..Default::default()
     });
+    let started = worker_message::Msg::Started(Started {
+        build_id: build_id.clone(),
+    });
     let answer = answer(build_id);
-    for msg in [result, answer] {
+    for msg in [started, result, answer] {
         let msg = WorkerMessage { msg: Some(msg) };
         s.to_hub.send(msg).await.unwrap();
     }
@@ -152,16 +157,13 @@ async fn a_build_whose_result_is_gone_is_requeued() {
     }
 }
 
-/// Like a build whose session died, it is requeued MAX_JOB_ATTEMPTS
-/// times at most, and fails then.
+/// Its run had an outcome, which the farm lost: a loss in transport,
+/// which says nothing about the build: no attempt of it is spent. It
+/// is requeued past MAX_JOB_ATTEMPTS.
 #[tokio::test(start_paused = true)]
-async fn a_build_whose_result_is_gone_fails_at_the_attempt_limit() {
-    let (error, requeued, failed) = outcome(MAX_JOB_ATTEMPTS, 1).await;
-    assert_eq!((requeued, failed), (0, 1), "{error}");
-    assert_eq!(
-        error,
-        "the worker has no finished result under the build's id"
-    );
+async fn a_build_whose_result_is_gone_is_a_loss_in_transport() {
+    let ended = outcome(MAX_JOB_ATTEMPTS, 1).await;
+    assert_eq!(ended, ("requeued".to_owned(), 1, 0));
 }
 
 /// Only ResultGone is the loss of a run. A failed build where a chunk
