@@ -108,9 +108,9 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   by a helper process that drops to an unprivileged uid) instead of
   the host namespace: host abstract sockets and loopback services are
   unreachable. The worker's `[fod-network]` setting adds an ordered
-  allow/deny rule list (destination CIDR or the `private` keyword,
-  protocol, ports/port ranges; first match wins) evaluated for every
-  outbound connection of such builds. Without a matching rule only a
+  allow/deny rule list (a destination, required: an address, a CIDR,
+  `private` or `any`; protocol, ports/port ranges; first match wins)
+  evaluated for every outbound connection of such builds. Without a matching rule only a
   public destination off the worker's own networks is reachable; the
   worker's own addresses never are.
 * macOS: no mount namespace, but inputs already live at their real

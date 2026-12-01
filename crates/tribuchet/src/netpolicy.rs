@@ -65,10 +65,10 @@ pub struct Rule {
     pub action: Action,
     #[serde(default)]
     pub proto: Proto,
-    /// Destination match: "any", "private", a single IP, or CIDR
-    /// ("192.0.2.0/24", "2001:db8::/32").
-    /// The worker itself is unreachable regardless.
-    #[serde(default)]
+    /// Destination match, required: "any", "private", a single IP, or
+    /// CIDR ("192.0.2.0/24", "2001:db8::/32"). A rule that opens ports
+    /// opens them to the LAN, the tailnet and metadata services too only
+    /// where it says "any". The worker itself is unreachable regardless.
     pub dst: Dst,
     /// Destination ports: single ("443") or range ("8000-8999");
     /// empty means any port.
@@ -156,9 +156,8 @@ impl Rule {
 }
 
 /// Destination address matcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dst {
-    #[default]
     Any,
     /// Non-public destinations: loopback, RFC 1918, link-local, ULA,
     /// CGNAT, multicast, ...
@@ -539,7 +538,12 @@ mod tests {
                dst = "10.0.0.0/33""#,
             r#"[[rules]]
                action = "deny"
+               dst = "any"
                ports = ["80-70"]"#,
+            // no dst: it once meant "any", opening ports to the LAN too
+            r#"[[rules]]
+               action = "allow"
+               ports = ["80", "443"]"#,
         ] {
             assert!(toml::from_str::<NetPolicy>(toml).is_err(), "{toml}");
         }
