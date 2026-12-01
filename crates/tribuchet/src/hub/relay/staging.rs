@@ -3,6 +3,7 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +29,10 @@ use crate::proto::{
 
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
+
+mod report;
+#[cfg(test)]
+mod report_tests;
 
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
@@ -79,20 +84,19 @@ pub(super) struct Staging<'a> {
     serving: Option<Serving<'a>>,
     /// Needs that named chunks and were served whole, the chunks sent
     /// for them and what those chunks' frames waited for, logged once,
-    /// as the staging ends: a worker sends a Need for each late manifest.
+    /// when the worker says the build starts, else as the staging ends:
+    /// a worker sends a Need for each late manifest.
     needs: usize,
     chunks: usize,
     waits: Waits,
+    summed: bool,
     first_need: bool,
+    report: report::Ticker,
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-        // In µs: waits shorter than a millisecond show.
-        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
-        let (permit_us, send_us) = (us(self.waits.permit), us(self.waits.stream));
-        tracing::info!(id, needs, chunks, permit_us, send_us, "needs served");
+        self.summarize();
     }
 }
 
@@ -112,7 +116,20 @@ impl<'a> Staging<'a> {
             needs: 0,
             chunks: 0,
             waits: Waits::default(),
+            summed: false,
             first_need: true,
+            report: report::Ticker::new(),
+        }
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked.
+    pub(super) fn summarize(&mut self) {
+        if !mem::replace(&mut self.summed, true) {
+            let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+            // In µs: waits shorter than a millisecond show.
+            let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+            let (permit_us, send_us) = (us(self.waits.permit), us(self.waits.stream));
+            tracing::info!(id, needs, chunks, permit_us, send_us, "needs served");
         }
     }
 
