@@ -246,3 +246,65 @@ fn an_assigned_held_build_fails_once_its_agent_answers_without_it() {
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
     assert_eq!(ctx.free_slots(), 1);
 }
+
+/// A worker restarted with two running builds asks both agents at once:
+/// each agent here answers its Adopt only once the other was asked too,
+/// and both builds are adopted at that first call. Asked one at a time,
+/// the first call gives up before the second agent is asked.
+#[test]
+fn every_agent_is_asked_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sockets = vec![];
+    let mut calls = vec![];
+    for id in ["a", "b"] {
+        let socket = tmp.path().join(format!("{id}.sock"));
+        let dir = tmp.path().join("builds").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let st = ResumeState {
+            dedupe_key: id.into(),
+            build_id: id.into(),
+            pid: 1,
+            spec: sandbox::SandboxSpec {
+                root: tmp.path().join("root"),
+                ..sandbox::SandboxSpec::default()
+            },
+            deadline_unix: Some(unix_now() + 3600),
+            agent_socket: socket.clone(),
+        };
+        st.persist(&dir).unwrap();
+        calls.push(agent(&socket));
+        sockets.push(socket);
+    }
+    let ((to_b, from_a), (to_a, from_b)) = (mpsc::channel(), mpsc::channel());
+    let (calls_b, calls_a) = (calls.pop().unwrap(), calls.pop().unwrap());
+    for (calls, told, other) in [(calls_a, to_b, from_b), (calls_b, to_a, from_a)] {
+        thread::spawn(move || {
+            let lease = asked(&calls);
+            told.send(()).unwrap();
+            other.recv_timeout(BOUND).unwrap();
+            let adopt = AdoptReply {
+                pid: 1,
+                scratch_dir: String::new(),
+                exit_code: Some(0),
+            };
+            let _ = framing::send_reply(&lease, reply::Reply::Adopt(adopt), &[]);
+            let _ = framing::send_reply(&lease, reply::Reply::Exit(ExitNotice::default()), &[]);
+            answer_the_rest(calls);
+        });
+    }
+    let ctx = WorkerCtx::for_test(tmp.path(), 2, sockets).unwrap();
+
+    start(&ctx);
+
+    let fin = |ctx: &WorkerCtx| {
+        let map = ctx.resumable.lock().unwrap();
+        let fin = |k: &str| map.get(k).and_then(|e| e.finished.clone());
+        fin("a").zip(fin("b"))
+    };
+    until(&ctx, "both builds adopted and ended", |ctx| {
+        fin(ctx).is_some()
+    });
+    let (a, b) = fin(&ctx).unwrap();
+    assert_eq!((a.exit_code, a.error.as_str()), (0, ""));
+    assert_eq!((b.exit_code, b.error.as_str()), (0, ""));
+}

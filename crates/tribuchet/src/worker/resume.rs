@@ -13,6 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use harmonia_store_path::StoreDir;
@@ -20,7 +21,7 @@ use harmonia_store_remote::{DaemonClient, DaemonStore};
 
 use super::build::supervise_agent;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox, unix_now};
-use crate::errors::chain;
+use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;
 
 pub(super) use delivery::{
@@ -30,22 +31,22 @@ pub(super) use delivery::{
 
 /// Pick up builds a previous worker instance left behind: still
 /// running (their agent outlives the worker) or finished but
-/// undelivered. Anything stale is swept. A running build with a
-/// deadline whose agent takes the call and does not answer it within
-/// AGENT_ANSWER is held: it keeps its key, its agent and its slot, and
-/// is adopted if the agent answers before the deadline
-/// (`wait_for_agent`). Without a deadline it is dropped.
+/// undelivered. Anything stale is swept. Every agent is asked at once
+/// (`ask_all`). A running build with a deadline whose agent does not
+/// answer is held, keeping its key, agent and slot, until the agent
+/// answers or the deadline passes (`wait_for_agent`); one without is dropped.
 pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
     let Ok(entries) = fs::read_dir(ctx.state_dir.join("builds")) else {
         return;
     };
+    let mut running = Vec::new();
     for entry in entries.flatten() {
         let dir = entry.path();
         let Ok(s) = fs::read_to_string(dir.join("state.json")) else {
             continue; // already swept by sweep_state_dir
         };
-        let st = match serde_json::from_str::<BuildState>(&s) {
-            Ok(BuildState::Running(st)) => st,
+        match serde_json::from_str::<BuildState>(&s) {
+            Ok(BuildState::Running(st)) => running.push((dir, st)),
             Ok(BuildState::Finished {
                 dedupe_key,
                 build_id,
@@ -66,20 +67,18 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     finished_at: Instant::now(),
                 };
                 ResumableBuild::insert(ctx, dedupe_key, build_id, dir, Some(fin));
-                continue;
             }
-            Err(_) => {
-                remove_build_dir(&dir);
-                continue;
-            }
-        };
-        // Something must tie the persisted state to live processes,
-        // otherwise a recycled pid could be supervised as a build.
-        // That tie is the agent that still knows the build.
+            Err(_) => remove_build_dir(&dir),
+        }
+    }
+    // Something must tie the persisted state to live processes,
+    // otherwise a recycled pid could be supervised as a build.
+    // That tie is the agent that still knows the build.
+    let asked = ask_all(ctx, &running);
+    for ((dir, st), answer) in running.into_iter().zip(asked) {
         let agent = {
             let socket = st.agent_socket.clone();
-            ctx.agents.reserve(&socket);
-            match agents::AgentBuild::adopt(&socket, &st.build_id) {
+            match answer.map_err(|e| *e) {
                 Ok((build, _)) => (socket, Ok(build)),
                 Err(e) => {
                     tracing::warn!(
@@ -132,6 +131,30 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             }
         });
     }
+}
+
+/// An agent's answer to Adopt.
+type Answer = Result<(agents::AgentBuild, Option<i32>), Box<Error>>;
+
+/// Ask the agent of each running build at once, each for AGENT_ANSWER
+/// at most; the answers in the order of `running`.
+fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<Answer> {
+    let ask = |st: &ResumeState| -> Answer {
+        Ok(agents::AgentBuild::adopt(&st.agent_socket, &st.build_id)?)
+    };
+    thread::scope(|s| {
+        let calls: Vec<_> = running
+            .iter()
+            .map(|(_, st)| {
+                ctx.agents.reserve(&st.agent_socket);
+                s.spawn(move || ask(st))
+            })
+            .collect();
+        calls
+            .into_iter()
+            .map(|c| c.join().expect("an adoption call panicked"))
+            .collect()
+    })
 }
 
 /// Ask the agent of the held build `st` once more and wait for its
