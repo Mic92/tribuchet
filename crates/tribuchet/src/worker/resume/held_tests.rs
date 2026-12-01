@@ -61,6 +61,7 @@ fn worker(tmp: &Path, deadline_unix: u64) -> (Arc<WorkerCtx>, PathBuf, Calls) {
             ..sandbox::SandboxSpec::default()
         },
         deadline_unix: Some(deadline_unix),
+        max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
     st.persist(&dir).unwrap();
@@ -272,6 +273,7 @@ fn every_agent_is_asked_at_once() {
                 ..sandbox::SandboxSpec::default()
             },
             deadline_unix: Some(unix_now() + 3600),
+            max_silent_secs: 0,
             agent_socket: socket.clone(),
         };
         st.persist(&dir).unwrap();

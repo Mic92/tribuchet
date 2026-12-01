@@ -24,6 +24,7 @@ pub mod sandbox;
 mod session;
 #[cfg(target_os = "linux")]
 pub(crate) mod userns;
+mod wait_note;
 #[cfg(target_os = "linux")]
 pub use userns::{USERNS_HOLD_ARG, hold_stage as userns_hold_stage};
 
@@ -46,6 +47,7 @@ use resume::{
     ResumableBuild, adopt_builds, spawn_agent_rescan, spawn_resumable_reaper,
     sweep_orphaned_agent_builds,
 };
+use wait_note::WAITS;
 
 use crate::chunkstore::ChunkStore;
 use crate::config::WorkerConfig;
@@ -115,12 +117,14 @@ impl WorkerCtx {
     /// max-silent-time): counters fed by a session-bound tailer freeze
     /// when the hub session drops and would kill a healthy build.
     /// `timed_out` carries the caller's deadline check (wall clock vs
-    /// the persisted unix deadline of an adopted build).
+    /// the persisted unix deadline of an adopted build), `max_silent`
+    /// the build's own max-silent-time, zero for none.
     fn abort_reason(
         &self,
         dedupe_key: &str,
         log_path: &Path,
         timed_out: Option<String>,
+        max_silent: Duration,
     ) -> Option<String> {
         let log = fs::metadata(log_path).ok();
         let silent = log
@@ -141,10 +145,10 @@ impl WorkerCtx {
                 self.max_log_size
             ));
         }
-        if !self.max_silent_time.is_zero() && silent > self.max_silent_time {
+        if !max_silent.is_zero() && silent > max_silent {
             return Some(format!(
                 "build produced no output for {}s",
-                self.max_silent_time.as_secs()
+                max_silent.as_secs()
             ));
         }
         None
@@ -184,6 +188,15 @@ impl WorkerCtx {
                     // Only flag it (no join): it may be waiting on the
                     // registry lock held right here.
                     t.done.store(true, Ordering::Relaxed);
+                }
+                // A session taking over a waiting build is told of the
+                // wait, under a new number: a note still pending for the
+                // session before is not. Telling spawns a task: this runs
+                // in a tokio runtime.
+                e.worker_name.clone_from(&a.worker_name);
+                if e.waiting_for_agent {
+                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
                 }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),

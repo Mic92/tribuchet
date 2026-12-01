@@ -4,7 +4,8 @@ use std::os::fd::IntoRawFd;
 use std::{env, thread};
 
 use crate::tmpdir::pack_zstd_dir;
-use crate::worker::agent;
+use crate::worker::resume::ResumeState;
+use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -183,6 +184,36 @@ fn start_waits_for_an_agent() -> Result<()> {
         assert_eq!(build.wait_exit()?.exit_code, 0);
         cleanup(&socket, build_id)
     })
+}
+
+/// A build under supervision is ended for its timeout only once the
+/// clock is past the deadline's second, never within it. The builder
+/// ends by itself, failing, should nothing end it.
+#[test]
+fn a_supervised_build_outlasts_its_deadlines_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+    let build_id = "00000000000000000000000000000002";
+    let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
+    let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
+    let pack = fs::File::open(&pack_path).unwrap();
+    let build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    let st = ResumeState {
+        dedupe_key: String::new(),
+        build_id: build_id.into(),
+        pid: build.pid,
+        spec: sandbox::SandboxSpec::default(),
+        deadline_unix: Some(unix_now() + 1),
+        max_silent_secs: 0,
+        agent_socket: socket.clone(),
+    };
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+    assert_eq!(fin.error, "build timed out");
+    assert!(
+        st.deadline_unix.is_some_and(|d| unix_now() > d),
+        "ended within its deadline's second"
+    );
 }
 
 /// The generated seatbelt profile, applied by a real agent: the

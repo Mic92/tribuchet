@@ -28,6 +28,7 @@ fn running_build(root: &Path, socket: &Path, id: &str) -> Result<mpsc::Receiver<
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
         deadline_unix: Some(u64::MAX),
+        max_silent_secs: 0,
         agent_socket: socket.to_path_buf(),
     };
     st.persist(&dir)?;
