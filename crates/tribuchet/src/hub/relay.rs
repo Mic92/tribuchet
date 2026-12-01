@@ -65,6 +65,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -129,6 +131,9 @@ pub(super) async fn run_job(
                         oom_killed = u.oom_killed,
                         "build usage"
                     );
+                }
+                if let Some(u) = &res.usage {
+                    state.record.result(&state.used, req, res.exit_code, u);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
