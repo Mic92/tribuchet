@@ -277,18 +277,26 @@ async fn a_tie_stays_with_the_asker() {
     assert!(take(&state, &x).await.is_some(), "left to an equal");
 }
 
-/// A worker that registered no cores, or none it can count, gives the
-/// hub nothing to weigh it by: where it could take the build with an
-/// idle slot, the asker keeps it, as before.
+/// A worker that registered no cores is weighed by its max_jobs (2
+/// here), one that registered 0 by one core, and neither stops the
+/// weighing of the others.
 #[tokio::test]
-async fn nothing_is_weighed_where_a_free_session_reported_no_cores() {
-    for unknown in [None, Some(0)] {
-        let state = hub();
-        let a = sized(&state, 1, Some(1), 1);
-        let (_x, _y) = (sized(&state, 1, unknown, 0), sized(&state, 1, Some(64), 0));
-        let _client = queue(&state, 0).await;
-        assert!(take(&state, &a).await.is_some(), "weighed, {unknown:?}");
-    }
+async fn a_worker_without_cores_is_weighed_by_its_max_jobs_at_least_one() {
+    // One build on 1 core, none on 2.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 1), sized(&state, 1, None, 0));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "weighing turned off");
+    // Two builds on 1 core, two on 2.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 2), sized(&state, 1, None, 2));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "not weighed by max_jobs");
+    // One build on 1 core, none on 0 counted as 1.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 1), sized(&state, 1, Some(0), 0));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "0 cores not counted as 1");
 }
 
 /// A session with every slot busy leaves a build to the session with
