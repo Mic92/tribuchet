@@ -118,3 +118,39 @@ fn a_frozen_run_teaches_cores_over_its_running_time() {
     let e = used.expected(&hello);
     assert_eq!((e.milli, e.secs), (4000, Some(1.0)));
 }
+
+/// A build whose name cannot be read teaches its class, and no name.
+#[test]
+fn a_build_without_a_name_teaches_its_class() {
+    let used = Used::default();
+    let nameless = BuildRequest {
+        system: "x86_64-linux".into(),
+        ..Default::default()
+    };
+    used.learn(&nameless, &run(3000, 1, 5));
+    let other = used.expected(&named("other-1.0"));
+    let class = (other.level.name(), other.milli, other.bytes);
+    assert_eq!(class, ("class", 3000, 5 * GIB));
+    assert_eq!(used.keys(), 0);
+}
+
+/// A name keeps one window of its last eight runs for its memory and
+/// its cores alike: eight runs killed for memory push its one success
+/// out, and it takes its class's cores, with no seconds.
+#[test]
+fn eight_runs_killed_for_memory_push_a_success_out() {
+    let (used, hello) = (Used::default(), named("hello-2.12"));
+    used.learn(&named("other-1.0"), &run(2000, 1, 1));
+    used.learn(&hello, &run(4000, 10, 1));
+    let killed = BuildUsage {
+        oom_killed: true,
+        ..run(8000, 5, 3)
+    };
+    for _ in 0..7 {
+        used.result(&hello, 137, &killed);
+    }
+    assert_eq!(used.expected(&hello).milli, 4000, "seven kept it");
+    used.result(&hello, 137, &killed);
+    let e = used.expected(&hello);
+    assert_eq!((e.milli, e.secs, e.bytes, e.oom), (3000, None, 3 * GIB, 8));
+}

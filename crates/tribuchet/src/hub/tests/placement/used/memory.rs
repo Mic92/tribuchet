@@ -19,15 +19,21 @@ fn sharing(state: &Arc<HubState>, cores: u32, gib: u64, peaks: &[u64]) -> CapsGu
     holding(state, 1, (Some(cores), Some(gib * GIB)), &builds)
 }
 
-/// `ran` measured no peak: such a run teaches its cores and no memory.
-/// Another name of its system takes its class's peak.
+/// A run whose worker measured no peak (it reports 0) teaches nothing:
+/// not its cores, nor a kill for memory. Another name of its system
+/// takes its class's peak.
 #[test]
-fn a_build_of_a_name_with_no_measured_peak_is_taken_at_one_gibibyte() {
+fn a_run_with_no_measured_peak_teaches_nothing() {
     let (used, hello) = (Used::default(), named("hello-2.12"));
-    assert_eq!(used.peak(&hello), GIB);
-    used.learn(&hello, &ran(4000));
-    assert_eq!(used.peak(&hello), GIB, "a run without a peak");
-    assert_eq!(used.expect(&hello), 4000, "its cores");
+    let unpeaked = peaked(0);
+    used.learn(&hello, &unpeaked);
+    let killed = BuildUsage {
+        oom_killed: true,
+        ..unpeaked
+    };
+    used.result(&hello, 137, &killed);
+    let e = used.expected(&hello);
+    assert_eq!((e.level.name(), e.milli, e.oom), ("prior", 1000, 0));
     used.learn(&hello, &peaked(5 * GIB));
     assert_eq!(used.peak(&named("hello-2.13")), 5 * GIB, "its name");
     assert_eq!(used.peak(&named("other-2.12")), 5 * GIB, "another name");

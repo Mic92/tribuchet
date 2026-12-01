@@ -18,11 +18,13 @@ fn named(name: &str) -> BuildRequest {
     }
 }
 
-/// What a worker measured of a run at `milli` milli-cores for a second.
+/// What a worker measured of a run at `milli` milli-cores for a second
+/// that peaked at 1 GiB.
 fn ran(milli: u64) -> BuildUsage {
     BuildUsage {
         wall_ms: 1000,
         cpu_usec: milli * 1000,
+        peak_memory_bytes: 1 << 30,
         ..Default::default()
     }
 }
@@ -122,6 +124,7 @@ fn a_run_of_more_cores_than_are_counted_weighs_the_most_that_are() {
     let beyond = BuildUsage {
         wall_ms: 1,
         cpu_usec: u64::MAX,
+        peak_memory_bytes: 1,
         ..Default::default()
     };
     used.learn(&hello, &beyond);
@@ -244,11 +247,7 @@ async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
             store_path: format!("{STORE}-heavy-1.0"),
             ..Default::default()
         }],
-        usage: Some(BuildUsage {
-            wall_ms: 1000,
-            cpu_usec: 8_000_000,
-            ..Default::default()
-        }),
+        usage: Some(ran(8000)),
         ..Default::default()
     };
     // The output is an empty NAR: no chunk, and the end of the chunks.
