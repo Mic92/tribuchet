@@ -388,11 +388,10 @@ mod tests {
         Ok(())
     }
 
-    /// A build under supervision is ended for its timeout only once the
-    /// clock is past the deadline's second, never within it. The builder
+    /// A build under supervision is ended for its timeout. The builder
     /// ends by itself, failing, should nothing end it.
     #[test]
-    fn a_supervised_build_outlasts_its_deadlines_second() {
+    fn a_supervised_build_is_ended_for_its_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
         let build_id = "00000000000000000000000000000002";
@@ -433,10 +432,6 @@ mod tests {
         };
         let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
         assert_eq!(fin.error, "build timed out");
-        assert!(
-            unix_now() > st.deadline_unix,
-            "ended within its deadline's second"
-        );
     }
 
     /// The generated seatbelt profile, applied by a real agent: the
