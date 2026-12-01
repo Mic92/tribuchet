@@ -16,6 +16,7 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::losses::Loss;
 use super::metrics::Metrics;
+use super::submit::resumes;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -47,7 +48,8 @@ pub(super) struct Job {
     /// The client's zstd-packed build tmp dir, buffered so redispatch can
     /// resend it without another round-trip to the client.
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
-    /// requiredSystemFeatures; only workers advertising them get the job.
+    /// requiredSystemFeatures, and CLIENT_LIMITS for a client's limit;
+    /// only workers advertising them get the job.
     pub(super) features: Vec<String>,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
@@ -275,13 +277,16 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
+                let all = self.worker_caps.lock().unwrap();
+                // A key is left to a holder that may be handed the job.
+                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
+                let elsewhere = |j: &Job| {
                     held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
+                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
                 };
                 let pos = queue
                     .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(j))?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
@@ -294,13 +299,15 @@ impl HubState {
         }
     }
 
-    /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
-    pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
+    /// Take a queued job `worker` can resume and `caps` may be handed,
+    /// regardless of its capacity. Each held key is honoured once.
+    pub(super) async fn take_job_by_key(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
         let mut held = self.held.lock().unwrap();
         let keys = held.get_mut(&worker)?;
-        let pos = queue.iter().position(|j| keys.contains(&j.key))?;
+        let pos = queue
+            .iter()
+            .position(|j| keys.contains(&j.key) && resumes(caps, j))?;
         let job = queue.remove(pos)?;
         keys.remove(&job.key);
         Some(job)
@@ -437,11 +444,8 @@ mod tests {
             .lock()
             .await
             .push_back(queued("x86_64-linux", replay));
-        state
-            .held
-            .lock()
-            .unwrap()
-            .insert(7, ["k1".to_string()].into());
+        let keys = ["k1".to_string()].into();
+        state.held.lock().unwrap().insert(7, keys);
         let c = caps("x86_64-linux", &[]);
         assert!(state.take_job(&c, 8).await.is_none());
         assert!(state.take_job(&c, 7).await.is_some());

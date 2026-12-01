@@ -87,7 +87,7 @@ fn register(state: &Arc<HubState>, name: &str, keys: &[&str]) -> CapsGuard {
 /// loss pending on it settled.
 async fn take(state: &Arc<HubState>, worker: &CapsGuard, by_key: bool) -> Option<Job> {
     let job = if by_key {
-        state.take_job_by_key(worker.id).await
+        state.take_job_by_key(&worker.caps, worker.id).await
     } else {
         state.take_job(&worker.caps, worker.id).await
     };

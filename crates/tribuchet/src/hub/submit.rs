@@ -8,13 +8,14 @@ use std::time::Instant;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
-use super::state::{HubState, Inflight, Job, Replay, Servability};
+use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
-    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
-    build_message,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, attach_event,
+    attach_hub_server, build_message,
 };
 use crate::store::{STORE_DIR, valid_store_path};
 
@@ -102,15 +103,55 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request plus the tmp dir pack. prost maps are
-/// BTreeMaps, so the encoding is deterministic.
+/// Hash of the whole request but its client's limits, plus the tmp dir
+/// pack. prost maps are BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
+    // The build, not its client's limits: a client asking other limits joins
+    // the build in flight, which keeps those of the request that dispatched
+    // it, as Nix's own path locks do. Zero fields are not encoded, so keys
+    // are those from before the limits were sent.
+    let req = BuildRequest {
+        timeout_secs: 0,
+        max_silent_secs: 0,
+        ..req.clone()
+    };
     let mut h = Sha256::new();
     let buf = req.encode_to_vec();
     h.update((buf.len() as u64).to_le_bytes());
     h.update(&buf);
     h.update(tmp_dir_pack);
     hex::encode(h.finalize())
+}
+
+/// The features a worker must advertise to be handed `req`: the
+/// derivation's own, and CLIENT_LIMITS for a client's limit. A worker
+/// predating the limits would ignore them, and the Nix that sent them no
+/// longer counts them.
+fn job_features(req: &BuildRequest) -> Vec<String> {
+    let mut features = req.required_features.clone();
+    if req.timeout_secs > 0 || req.max_silent_secs > 0 {
+        features.push(CLIENT_LIMITS.to_owned());
+    }
+    features
+}
+
+/// Whether a worker with `caps` is handed `job` by a key it holds: always,
+/// as before the limits, but a build that carries a client's limit only
+/// where the worker applies limits.
+pub(super) fn resumes(caps: &WorkerCaps, job: &Job) -> bool {
+    let limited = job.features.iter().any(|f| f == CLIENT_LIMITS);
+    !limited || caps.serves(&job.req.system, &[CLIENT_LIMITS.to_owned()])
+}
+
+/// A response to a submission, marked: the mark tells attach that this hub
+/// passes a client's limits on. A hub predating them drops them, its
+/// responses carry no mark, and attach then declines.
+fn marked(events: BuildStream) -> Response<BuildStream> {
+    let mut response = Response::new(events);
+    response
+        .metadata_mut()
+        .insert(CLIENT_LIMITS, MetadataValue::from_static("1"));
+    response
 }
 
 fn new_id() -> String {
@@ -142,7 +183,7 @@ impl AttachSvc {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
-            Response::new(ReceiverStream::new(rx))
+            marked(ReceiverStream::new(rx))
         };
         loop {
             // Arm the wakeup before checking, else a worker registering
@@ -173,6 +214,18 @@ impl attach_hub_server::AttachHub for AttachSvc {
         request: Request<Streaming<BuildMessage>>,
     ) -> Result<Response<Self::BuildStream>, Status> {
         let (req, tmp_dir_pack) = read_submission(&mut request.into_inner()).await?;
+        self.admit(req, tmp_dir_pack).await
+    }
+}
+
+impl AttachSvc {
+    /// Admit a submission read off its stream: decline it, join the build
+    /// in flight with its key, or queue it.
+    async fn admit(
+        &self,
+        req: BuildRequest,
+        tmp_dir_pack: Vec<u8>,
+    ) -> Result<Response<BuildStream>, Status> {
         if req.outputs.is_empty() {
             return Err(Status::invalid_argument("build request without outputs"));
         }
@@ -180,7 +233,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
 
-        let features = req.required_features.clone();
+        let features = job_features(&req);
         if let Some(declined) = self.await_capable_worker(&req.system, &features).await {
             return Ok(declined);
         }
@@ -243,7 +296,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
         // have disconnected (and swept the queue) between the capability
         // check above and the push.
         self.state.fail_unservable().await;
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(marked(ReceiverStream::new(rx)))
     }
 }
 
@@ -251,6 +304,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     /// 32-char base32 hash part for synthetic store paths.
     const H: &str = "00000000000000000000000000000000";
@@ -265,9 +319,7 @@ mod tests {
             input_paths: vec![format!("/nix/store/{H}-dep")],
             tmp_dir_in_sandbox: "/build".into(),
             store_dir: "/nix/store".into(),
-            fixed_output: false,
-            required_features: vec![],
-            local_networking: false,
+            ..Default::default()
         }
     }
 
@@ -327,6 +379,155 @@ mod tests {
         req.env.insert("X".into(), "1".into());
         assert_ne!(a, dedupe_key(&req, b""));
         assert_ne!(a, dedupe_key(&base_request(), b"other .attrs.sh"));
+        let req = BuildRequest {
+            timeout_secs: 600,
+            max_silent_secs: 60,
+            ..base_request()
+        };
+        assert_eq!(a, dedupe_key(&req, b""));
+    }
+
+    /// A client's limit makes the build one for workers that apply
+    /// limits; a build without one is for any worker of its system.
+    #[test]
+    fn a_limit_requires_a_worker_that_applies_it() {
+        assert!(job_features(&base_request()).is_empty());
+        let mut req = base_request();
+        req.timeout_secs = 600;
+        assert_eq!(job_features(&req), [CLIENT_LIMITS]);
+        let mut req = base_request();
+        req.max_silent_secs = 60;
+        assert_eq!(job_features(&req), [CLIENT_LIMITS]);
+    }
+
+    /// A worker for `base_request`'s system advertising `features`.
+    fn worker(features: &[&str]) -> WorkerCaps {
+        let features = features.iter().map(|f| (*f).to_owned()).collect();
+        WorkerCaps {
+            name: "w".into(),
+            connected_at: Instant::now(),
+            systems: [("x86_64-linux".to_owned(), features)].into(),
+            max_jobs: 1,
+        }
+    }
+
+    /// A hub past its startup window with `workers` connected, ids from 1.
+    fn hub(workers: &[&WorkerCaps]) -> AttachSvc {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let ids = (1..).zip(workers.iter().map(|w| (*w).clone()));
+        state.worker_caps.lock().unwrap().extend(ids);
+        AttachSvc { state }
+    }
+
+    fn limited() -> BuildRequest {
+        BuildRequest {
+            timeout_secs: 600,
+            ..base_request()
+        }
+    }
+
+    /// With only a worker predating the limits, a submission that carries
+    /// one is declined, so that Nix counts it in its own build; one without
+    /// is queued as before. The decline is this hub's, and says so.
+    #[tokio::test]
+    async fn a_limit_is_declined_where_no_worker_applies_it() {
+        let svc = hub(&[&worker(&[])]);
+        let declined = svc.admit(limited(), Vec::new()).await.unwrap();
+        assert!(
+            svc.state.queue.lock().await.is_empty(),
+            "queued for a worker that ignores its limit"
+        );
+        assert!(declined.metadata().contains_key(CLIENT_LIMITS));
+        let mut events = declined.into_inner().into_inner();
+        let code = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+        assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
+        let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
+        assert!(svc.state.queue.lock().await[0].features.is_empty());
+    }
+
+    /// With a worker that applies limits, the submission is queued for such
+    /// a worker and the response says that this hub passes the limits on.
+    #[tokio::test]
+    async fn a_limit_is_admitted_for_a_worker_that_applies_it() {
+        let svc = hub(&[&worker(&[CLIENT_LIMITS])]);
+        let admitted = svc.admit(limited(), Vec::new()).await.unwrap();
+        assert_eq!(svc.state.queue.lock().await[0].features, [CLIENT_LIMITS]);
+        assert!(admitted.metadata().contains_key(CLIENT_LIMITS));
+    }
+
+    /// A worker predating the limits whose key the hub still lists is not
+    /// handed a resubmission that carries one, and does not keep it from a
+    /// worker that applies limits.
+    #[tokio::test]
+    async fn a_held_key_hands_no_limit_to_a_worker_predating_limits() {
+        let (old, new) = (worker(&["kvm"]), worker(&[CLIENT_LIMITS, "kvm"]));
+        let svc = hub(&[&old, &new]);
+        let state = &svc.state;
+        let req = BuildRequest {
+            required_features: vec!["kvm".into()],
+            ..limited()
+        };
+        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+        let key = dedupe_key(&req, b"");
+        state.held.lock().unwrap().insert(1, [key].into());
+        assert!(
+            state.take_job_by_key(&old, 1).await.is_none(),
+            "handed by key to a worker that ignores its limit"
+        );
+        assert!(
+            state.take_job(&new, 2).await.is_some(),
+            "kept for a worker that is not handed it"
+        );
+    }
+
+    /// A build without a limit is its holder's by key whatever the holder
+    /// advertises now, as before the limits: a worker that registered again
+    /// without a feature the build requires resumes it, and no other takes it.
+    #[tokio::test]
+    async fn a_held_key_without_a_limit_stays_with_its_holder() {
+        let (holder, other) = (worker(&[]), worker(&["kvm"]));
+        let svc = hub(&[&holder, &other]);
+        let state = &svc.state;
+        let req = BuildRequest {
+            required_features: vec!["kvm".into()],
+            ..base_request()
+        };
+        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+        let key = dedupe_key(&req, b"");
+        state.held.lock().unwrap().insert(1, [key].into());
+        assert!(
+            state.take_job(&other, 2).await.is_none(),
+            "taken from the worker that holds its key"
+        );
+        assert!(
+            state.take_job_by_key(&holder, 1).await.is_some(),
+            "not resumed by the worker that holds its key"
+        );
+    }
+
+    /// A build that carries a limit stays its holder's by key too where the
+    /// holder applies limits: no other such worker takes it, and its holder
+    /// resumes it.
+    #[tokio::test]
+    async fn a_held_key_with_a_limit_stays_with_a_holder_that_applies_it() {
+        let (holder, other) = (worker(&[CLIENT_LIMITS]), worker(&[CLIENT_LIMITS, "kvm"]));
+        let svc = hub(&[&holder, &other]);
+        let state = &svc.state;
+        let req = BuildRequest {
+            required_features: vec!["kvm".into()],
+            ..limited()
+        };
+        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+        let key = dedupe_key(&req, b"");
+        state.held.lock().unwrap().insert(1, [key].into());
+        assert!(
+            state.take_job(&other, 2).await.is_none(),
+            "taken from the worker that holds its key"
+        );
+        assert!(
+            state.take_job_by_key(&holder, 1).await.is_some(),
+            "not resumed by the worker that holds its key"
+        );
     }
 
     /// Strings shifted between adjacent sections must not collide:

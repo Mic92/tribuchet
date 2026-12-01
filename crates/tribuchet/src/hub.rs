@@ -35,6 +35,8 @@ mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
@@ -307,7 +309,7 @@ async fn worker_loop(
             }
             let name = &register.worker_name;
             // resumed builds already occupy their slot on the worker
-            if let Some(job) = state.take_job_by_key(worker_id).await {
+            if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 let Some(job) = losses::settle(&state, job, name, true).await else {
                     continue;
                 };
