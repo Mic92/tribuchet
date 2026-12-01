@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use harmonia_store_path::StoreDir;
 use harmonia_store_remote::{DaemonClient, DaemonStore};
 
+use super::build::orphan_cleanup_time;
 use super::build::supervise_agent;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::chain;
@@ -148,13 +149,21 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let _ = agents::kill(&socket, &id);
-            // No record, so no time limit: Cleanup waits as long as it takes.
-            if let Err(e) = agents::cleanup(&socket, &id, None) {
+            let within = orphan_cleanup_time(ctx.build_timeout);
+            let cleaned = agents::cleanup(&socket, &id, within);
+            // As after a build: an agent lost in a bounded Cleanup goes
+            // to the rescan, not to the next build.
+            let hung = within.is_some() && cleaned.as_ref().is_err_and(agents::unreachable);
+            if let Err(e) = cleaned {
                 tracing::warn!(id, "orphaned build cleanup failed: {}", chain(&e));
             } else if let Err(e) = agents::shutdown(&socket) {
                 tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
             }
-            ctx.agents.release(socket);
+            if hung {
+                ctx.agents.mark_down(&socket);
+            } else {
+                ctx.agents.release(socket);
+            }
         });
     }
 }
@@ -374,6 +383,60 @@ mod tests {
         );
         assert_eq!(ctx.jobs(), 1);
         Ok(())
+    }
+
+    /// An agent that reports an orphaned build, answers Kill, and drops
+    /// Cleanup unanswered.
+    fn spawn_agent_dropping_cleanup(socket: &Path) {
+        let listener = sockpath::bind(socket).unwrap();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                let r = match framing::recv_call(&conn) {
+                    Ok((call::Call::Status(_), _)) => reply::Reply::Status(StatusReply {
+                        current: Some("b1".into()),
+                    }),
+                    Ok((call::Call::Cleanup(_), _)) | Err(_) => continue,
+                    Ok(_) => reply::Reply::Empty(sandbox_proto::agent::Empty::default()),
+                };
+                let _ = framing::send_reply(&conn, r, &[]);
+                held.push(conn);
+            }
+        });
+    }
+
+    /// Where the worker sets a limit, an agent the orphan sweep's
+    /// Cleanup found unreachable is marked down for the rescan, not
+    /// handed to the next build; without a limit it is released, as
+    /// before.
+    #[tokio::test]
+    async fn an_agent_lost_in_an_orphans_cleanup_does_not_take_the_next_build() {
+        for (limit, released) in [(Some(Duration::from_secs(3600)), false), (None, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("1.sock");
+            spawn_agent_dropping_cleanup(&socket);
+            let agents = vec![socket.clone()];
+            let mut ctx = WorkerCtx::for_test(dir.path(), 1, agents).unwrap();
+            Arc::get_mut(&mut ctx).unwrap().build_timeout = limit;
+            sweep_orphaned_agent_builds(&ctx, ctx.agents.idle_sockets());
+            let mut ticks = 0;
+            while ctx.agents.idle_sockets().is_empty() && ctx.agents.down_sockets().is_empty() {
+                assert!(ticks < 300, "the sweep still runs after 30 s");
+                ticks += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if released {
+                let free = ctx.agents.idle_sockets();
+                assert_eq!(
+                    free,
+                    vec![socket],
+                    "with no limit the agent was not released"
+                );
+            } else {
+                let down = ctx.agents.down_sockets();
+                assert_eq!(down, vec![socket], "the lost agent took the next build");
+            }
+        }
     }
 
     /// A socket added to agent-sockets-dir after startup joins the

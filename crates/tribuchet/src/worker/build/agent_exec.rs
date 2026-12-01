@@ -262,6 +262,14 @@ fn packing_time(deadline_unix: Option<u64>, now_unix: u64) -> Option<Duration> {
     Some(left.max(Duration::from_mins(10)))
 }
 
+/// How long Cleanup of an orphaned build may take: it has no record,
+/// so no deadline; it gets the packing time of a build started now,
+/// never less than a recorded build would. None without a limit.
+pub(in crate::worker) fn orphan_cleanup_time(limit: Option<Duration>) -> Option<Duration> {
+    let now = unix_now();
+    packing_time(deadline_at(now, limit), now)
+}
+
 #[cfg(test)]
 #[path = "no_limit_tests.rs"]
 mod no_limit_tests;
