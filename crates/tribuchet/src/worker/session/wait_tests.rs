@@ -79,17 +79,21 @@ async fn until(ctx: &WorkerCtx, now: impl Fn(&ResumableBuild) -> bool) {
 }
 
 /// The note names the worker as the hub named it in the assignment the
-/// session launched. It comes first: nothing else is sent before the
-/// build starts, and the build waits until it is cancelled.
+/// session launched. It comes right after the run's Started: nothing
+/// else is sent before the build starts, and the build waits until it is
+/// cancelled.
 #[tokio::test]
 async fn a_launched_build_names_the_worker_from_its_assignment() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (tx, mut rx) = mpsc::channel(4);
     let _build = launch(dir.path(), &tx)?;
+    let started = bounded("the Started", rx.recv()).await.and_then(|m| m.msg);
+    let is_started = matches!(started, Some(worker_message::Msg::Started(_)));
+    assert!(is_started, "expected Started first, got {started:?}");
     let first = bounded("the first message", rx.recv()).await;
     let first = first.and_then(|m| m.msg);
     let Some(worker_message::Msg::Log(l)) = &first else {
-        panic!("expected the note first, got {first:?}");
+        panic!("expected the note after Started, got {first:?}");
     };
     let named = String::from_utf8_lossy(&l.data);
     assert!(named.contains("on worker w-from-hub "), "{named}");
@@ -98,11 +102,12 @@ async fn a_launched_build_names_the_worker_from_its_assignment() -> Result<()> {
 
 /// A wait that ended tells nobody: a session full while the build waits,
 /// which then is cancelled, gets its result once it has room, and no
-/// note before it. The result waits for room after the note does.
+/// note before it. The result waits for room after the note does. The
+/// run's Started takes the session's last place.
 #[tokio::test]
 async fn a_wait_that_ended_tells_nobody() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (tx, mut rx) = mpsc::channel(1);
+    let (tx, mut rx) = mpsc::channel(2);
     tx.try_send(WorkerMessage::default()).expect("one place");
     let build = launch(dir.path(), &tx)?;
     bounded("the wait", until(&build.0, |e| e.waiting_for_agent)).await;
@@ -112,6 +117,9 @@ async fn a_wait_that_ended_tells_nobody() -> Result<()> {
     bounded("the end", until(&build.0, |e| e.finished.is_some())).await;
     let queued = bounded("the queued message", rx.recv()).await;
     assert_eq!(queued, Some(WorkerMessage::default()));
+    let started = bounded("the Started", rx.recv()).await.and_then(|m| m.msg);
+    let is_started = matches!(started, Some(worker_message::Msg::Started(_)));
+    assert!(is_started, "expected Started, got {started:?}");
     let next = bounded("the result", rx.recv()).await.and_then(|m| m.msg);
     assert!(
         matches!(next, Some(worker_message::Msg::Result(_))),

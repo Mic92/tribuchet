@@ -66,8 +66,8 @@ fn build_remote() {
 fn build_shared() {
     // Two runtime-added paths the worker lacks, the referrer embedding the
     // reference's path so Nix records the edge; several builds depend on both,
-    // dispatched at once. Per-worker staging serialization must import each
-    // closure in isolation instead of racing on the daemon path lock.
+    // dispatched at once. One build fetches and imports each path while the
+    // others wait on its claim, instead of racing on the daemon path lock.
     succeed(Node::Hub, "head -c 4000000 /dev/urandom > /root/ref");
     let refp = succeed(Node::Hub, "nix-store --add /root/ref")
         .trim()
