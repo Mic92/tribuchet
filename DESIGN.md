@@ -190,7 +190,8 @@ again.
 Worker redeploys are plain unit restarts: builds run under the
 per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
-dirs. The replacement worker re-adopts running builds from their
+dir of each run (`builds/<id>.<n>`, a new one for each run of a build
+id). The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
 results. The hub covers the
 session gap by requeueing instead of failing jobs whose worker
