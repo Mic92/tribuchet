@@ -40,6 +40,8 @@ impl Drop for FragmentWrite {
     }
 }
 
+/// Replace `path` with `content` at once: written beside it, synced,
+/// renamed, and the rename synced with its directory.
 fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
@@ -47,12 +49,15 @@ fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
+    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    (fs::File::open(dir).and_then(|d| d.sync_all())).map_err(io_ctx("syncing", dir))
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -145,5 +150,24 @@ mod tests {
         let _rt = handle.enter();
         hub_with_fragment(&path).regen_nix_config();
         assert!(fs::read_to_string(&path).is_ok_and(|c| c.starts_with("external-builders")));
+    }
+
+    /// An atomic write syncs its directory after the rename, so the new
+    /// name survives a crash: a directory it cannot open to sync (here
+    /// searchable and writable, not readable) fails the write. Root reads
+    /// it all the same, so the test shows nothing as root and is skipped.
+    #[test]
+    fn an_atomic_write_fails_if_it_cannot_sync_its_directory() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o300)).unwrap();
+        let res = write_atomic(&d.join("f"), "x");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "x");
+        assert!(res.is_err(), "the rename's directory went unsynced");
     }
 }
