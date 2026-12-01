@@ -7,7 +7,6 @@ use std::collections::{BTreeMap, HashSet};
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use super::extras::{ExtraImport, start_extra};
 use super::{msg_name, recv, send};
 use crate::chunker::{Recipe, decode_chunk, parse_recipe};
 use crate::chunkstore::{Hash, PinGuard};
@@ -56,20 +55,8 @@ pub(super) fn verify_set(
     Ok(out)
 }
 
-pub(super) fn parse_extras(reported: Vec<Manifest>) -> Result<Vec<(Announced, Manifest)>> {
-    reported
-        .into_iter()
-        .map(|e| {
-            Ok((
-                Announced::new(e.store_path.clone(), &e.hashes, &e.sizes)?,
-                e,
-            ))
-        })
-        .collect()
-}
-
 /// Chunks arrive in the order `send_chunks` on the worker emits them:
-/// recipe order across outputs then extras, each needed hash once.
+/// recipe order across outputs, each needed hash once.
 struct ChunkSource<'a> {
     cache: &'a ChunkCache,
     needed: HashSet<Hash>,
@@ -134,15 +121,9 @@ pub(super) async fn deliver_outputs(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: &mut mpsc::Receiver<worker_message::Msg>,
     outputs: Vec<Announced>,
-    extras: Vec<(Announced, Manifest)>,
 ) -> Result<()> {
     let cache = &*state.chunks;
-    let all = || {
-        outputs
-            .iter()
-            .chain(extras.iter().map(|(a, _)| a))
-            .flat_map(|a| &a.recipe)
-    };
+    let all = || outputs.iter().flat_map(|a| &a.recipe);
     let pin = cache.pin(all().map(|(h, _)| *h));
     let mut needed = HashSet::new();
     let mut hashes = Vec::new();
@@ -189,21 +170,6 @@ pub(super) async fn deliver_outputs(
                 zstd_nar_chunk: Vec::new(),
                 eof: true,
             }))
-            .await;
-    }
-    for (a, e) in extras {
-        let ExtraImport { tx, task } = start_extra(state, e)?;
-        for (hash, size) in &a.recipe {
-            let frame = src.get(hash, *size).await?;
-            if tx.send(frame.into()).await.is_err() {
-                break;
-            }
-        }
-        drop(tx);
-        // The daemon checks nar_sha256 against the bytes it imported.
-        task.await??;
-        job.replay
-            .publish(attach_event::Event::AddedPath(a.store_path))
             .await;
     }
     src.finish().await

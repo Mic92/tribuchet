@@ -241,7 +241,6 @@ fn deliver(
         build_id: build_id.into(),
         exit_code: fin.exit_code,
         usage: Some(fin.usage.into()),
-        extras: vec![],
         outputs: fin
             .outputs
             .iter()
