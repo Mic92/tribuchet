@@ -30,8 +30,9 @@ use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::sockpath;
 
 /// How long the worker waits on an agent call it bounds (Status,
-/// Shutdown): neither the startup sweep nor a rescan waits on an agent
-/// that accepts a connection and never answers.
+/// Shutdown, the reply to Adopt): neither a starting worker, the
+/// startup sweep nor a rescan waits on an agent that accepts a
+/// connection and never answers.
 pub(super) const AGENT_ANSWER: Duration = Duration::from_secs(7);
 
 /// SBPL string literal escaping: a quote or backslash in an
@@ -288,8 +289,11 @@ impl AgentBuild {
 
     /// Reattach to a build a previous worker generation started.
     /// Returns the build plus its exit code if it already finished.
+    /// The reply is waited for AGENT_ANSWER at most; the exit notice
+    /// after it comes when the build ends, so the lease has no bound.
     pub(super) fn adopt(socket: &Path, build_id: &str) -> Result<(Self, Option<i32>)> {
         let conn = connect(socket)?;
+        bound(&conn, Some(AGENT_ANSWER))?;
         framing::send_call(
             &conn,
             call::Call::Adopt(AdoptRequest {
@@ -298,6 +302,7 @@ impl AgentBuild {
             &[],
         )?;
         let (reply, _fds) = framing::recv_reply(&conn)?;
+        bound(&conn, None)?;
         let reply::Reply::Adopt(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
