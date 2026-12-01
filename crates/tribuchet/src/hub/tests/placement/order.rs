@@ -6,7 +6,7 @@ use tower::service_fn;
 
 use super::*;
 
-use crate::hub::placement::{Used, enqueue};
+use crate::hub::placement::{Priority, Used, enqueue};
 use crate::hub::submit::AttachSvc;
 use crate::proto::{
     BuildMessage, BuildUsage, TmpDirChunk, attach_hub_client::AttachHubClient,
@@ -258,6 +258,20 @@ async fn a_requeued_build_takes_its_place_by_its_path() {
     back.path = Duration::from_hours(24);
     state.requeue(back).await;
     assert_eq!(order(&state).await, [1, 0]);
+}
+
+/// A dispatch logs the build's path and its wait since it last entered
+/// the queue, in seconds to three decimals.
+#[test]
+fn a_dispatch_reads_the_path_and_the_wait() {
+    let mut j = job(0, Arc::new(Replay::default()));
+    j.path = Duration::from_millis(90_500);
+    let now = j.queued_at + Duration::from_micros(2_345_678);
+    let p = Priority::of(&j, now);
+    assert_eq!(format!("{} {}", p.path, p.wait), "90.5 2.346");
+    j.queued_at = now;
+    let wait = Priority::of(&j, now).wait.to_string();
+    assert_eq!(wait, "0", "a wait from its last entry");
 }
 
 /// A client of the hub's attach service, over a connection in memory.

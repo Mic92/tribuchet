@@ -16,8 +16,27 @@
 //! learned of its own entry, and by none that comes later.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::hub::state::Job;
+
+/// A build's terms in the order as a dispatch logs them, in seconds to
+/// three decimals: its path and how long it waited since it last
+/// entered the queue.
+pub(in crate::hub) struct Priority {
+    pub(in crate::hub) path: f64,
+    pub(in crate::hub) wait: f64,
+}
+
+impl Priority {
+    pub(in crate::hub) fn of(job: &Job, now: Instant) -> Self {
+        let round3 = |d: Duration| (d.as_secs_f64() * 1000.0).round() / 1000.0;
+        Self {
+            path: round3(job.path),
+            wait: round3(now.saturating_duration_since(job.queued_at)),
+        }
+    }
+}
 
 /// Whether `a` is due before `b`.
 fn before(a: &Job, b: &Job) -> bool {

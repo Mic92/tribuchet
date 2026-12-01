@@ -63,7 +63,16 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    counted. With nothing learned (a name never seen, a restarted hub,
    an input the hub did not build) builds are taken in the order they
    entered the queue. A later build goes before an earlier one only if
-   it enters within the difference of their learned times.
+   it enters within the difference of their learned times. Each
+   dispatch logs the build's `path` and `waited` beside `expect_below`
+   (the same learned time). The hub exports by system the time learned
+   to follow each name something follows, a minute to a day
+   (`tribuchet_hub_below_seconds`), so that this bound can be watched,
+   and counts the succeeded runs with and without an input a run here
+   made (`tribuchet_hub_dependants_matched_total`, `_unmatched_total`):
+   one without teaches nothing, as behind a floating content-addressed
+   producer, whose scratch path is not its final one, or one this hub
+   did not run.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks

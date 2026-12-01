@@ -92,4 +92,16 @@ impl Used {
         let follows = self.follows.lock().unwrap();
         Duration::from_millis(key(req).map_or(0, |k| follows.below(&k)))
     }
+
+    /// For the metrics: by system, the seconds learned to follow each
+    /// name something followed; and the runs learned from with and
+    /// without an input a run here made.
+    pub(in crate::hub) fn dependants(&self) -> (Vec<(String, f64)>, u64, u64) {
+        let follows = self.follows.lock().unwrap();
+        let system = |key: &str| key.split_once('/').map_or(key, |k| k.0).to_owned();
+        let secs = |ms| Duration::from_millis(ms).as_secs_f64();
+        let followed = follows.belows().filter(|(_, ms)| *ms > 0);
+        let followed = followed.map(|(k, ms)| (system(k), secs(ms))).collect();
+        (followed, follows.matched, follows.unmatched)
+    }
 }

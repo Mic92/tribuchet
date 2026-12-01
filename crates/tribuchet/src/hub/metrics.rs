@@ -15,6 +15,7 @@ use super::state::HubState;
 use crate::errors::{Result, err_ctx};
 use crate::proto::BuildUsage;
 
+mod dependants;
 mod histogram;
 mod workers;
 use histogram::{BYTES, SECONDS, Series, bytes_f64, observe, render_histogram};
@@ -247,6 +248,7 @@ async fn render(state: &HubState) -> String {
         }
     }
     render_histograms(&mut out, m);
+    dependants::render(&mut out, state);
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {

@@ -6,7 +6,7 @@
 mod follows;
 mod order;
 mod used;
-pub(super) use order::enqueue;
+pub(super) use order::{Priority, enqueue};
 pub(super) use used::Used;
 
 use std::cmp;

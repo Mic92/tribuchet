@@ -22,7 +22,8 @@
 //! Never learned: a producer whose output path is not the one the
 //! builds after it list, one this hub did not run, and one whose run
 //! is older than its key's last WINDOW. A restarted hub has learned
-//! nothing.
+//! nothing. `matched` and `unmatched` count the runs learned from with
+//! and without an input a run here made.
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
@@ -55,6 +56,8 @@ pub(super) struct Follows {
     made: HashMap<String, Arc<str>>,
     /// Each key's last WINDOW runs, oldest first.
     runs: HashMap<Arc<str>, VecDeque<Run>>,
+    pub(super) matched: u64,
+    pub(super) unmatched: u64,
 }
 
 impl Follows {
@@ -62,6 +65,11 @@ impl Follows {
     /// milliseconds.
     pub(super) fn below(&self, key: &str) -> u64 {
         self.below.get(key).map_or(0, |b| b.ms)
+    }
+
+    /// Every key's learned running time, in milliseconds.
+    pub(super) fn belows(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.below.iter().map(|(k, b)| (&**k, b.ms))
     }
 
     /// A build of `key` succeeded after `ms`, making `outputs` from
@@ -76,6 +84,11 @@ impl Follows {
         let chain: Vec<_> = iter::once(key.clone()).chain(rest).collect();
         let made = |p: &String| self.made.get(p).filter(|k| **k != key).cloned();
         let makers: Vec<Arc<str>> = inputs.iter().filter_map(made).collect();
+        if makers.is_empty() {
+            self.unmatched += 1;
+        } else {
+            self.matched += 1;
+        }
         for maker in makers {
             // A chain that comes back to the maker counts this build alone.
             let (time, keys) = if tail.contains(&maker) {

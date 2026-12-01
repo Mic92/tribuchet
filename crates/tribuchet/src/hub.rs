@@ -38,7 +38,7 @@ pub use serve::run;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Priority, Room, hand_over, wake_all};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -375,9 +375,13 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
+        let p = Priority::of(&job, Instant::now());
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            path = p.path,
+            waited = p.wait,
+            expect_below = p.path,
             "dispatching build"
         );
         // Tell the attach client where its build runs.
