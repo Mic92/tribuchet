@@ -120,6 +120,18 @@ impl HubState {
         self.dispatched().get(id).is_some_and(|d| d.superseded)
     }
 
+    /// The run of dispatched build `id` has its outcome: it holds no slot
+    /// and has no work left to give up, so it is weighed no more. False
+    /// if it was given up first.
+    pub(in crate::hub) fn outcome_in(&self, id: &str) -> bool {
+        let mut map = self.dispatched();
+        if map.get(id).is_some_and(|d| d.given_up.is_cancelled()) {
+            return false;
+        }
+        map.remove(id);
+        true
+    }
+
     /// The token cancelled when build `id` is given up; one never
     /// cancelled if it is not dispatched.
     pub(in crate::hub) fn given_up(&self, id: &str) -> CancellationToken {

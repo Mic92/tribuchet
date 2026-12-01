@@ -130,8 +130,10 @@ pub(super) async fn run_job(
                         "build usage"
                     );
                 }
-                if res.exit_code != 0 {
-                    return publish_worker_failure(state, out_tx, job, &res).await;
+                // Given up before its outcome came, it is no longer ours.
+                let ours = state.outcome_in(&job.id);
+                if !ours || res.exit_code != 0 {
+                    return publish_worker_failure(state, out_tx, job, &res, ours).await;
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
@@ -189,13 +191,24 @@ async fn finish_relay(
 
 /// Report a worker-side build failure to attached clients: forward
 /// the error text and exit code, count the failure, and ack so the
-/// worker can drop the build.
+/// worker can drop the build. A result of a build given up before it
+/// came (not `ours`) gets no verdict, as no client is owed one: a failure
+/// (its cancel) is acknowledged so that its worker drops it and a client
+/// asking again runs the build anew; a success its worker keeps for such
+/// a client.
 async fn publish_worker_failure(
     state: &HubState,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     job: &Job,
     res: &BuildResult,
+    ours: bool,
 ) -> Result<()> {
+    if !ours {
+        if res.exit_code != 0 {
+            ack_result(out_tx, job).await;
+        }
+        return Ok(());
+    }
     // Unix exposes only the low 8 bits to the parent; a nonzero
     // multiple of 256 would look like success.
     if !(1..=255).contains(&res.exit_code) {

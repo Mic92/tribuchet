@@ -204,7 +204,9 @@ all been gone 14 s is given up, the one with the least work sunk (its
 run time) first, and no more than the waiting builds can use, counted
 hub-wide (`hub/state/clientless.rs`). None that a worker holds from
 before a hub restart and no dispatch claims is given up: it runs to
-completion.
+completion. One whose result has come holds no slot and is weighed no
+more; a result that comes after its build was given up gets no
+verdict, and only a failure is acknowledged, so its worker drops it.
 
 ## Known limitations (MVP)
 

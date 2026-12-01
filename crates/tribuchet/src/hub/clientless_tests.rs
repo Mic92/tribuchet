@@ -12,8 +12,8 @@ use tonic::Status;
 use super::state::{HubState, Job, Replay};
 use super::worker_loop;
 use crate::proto::{
-    AttachEvent, BuildRequest, Heartbeat, HubMessage, Register, RequestJob, SystemCaps,
-    WorkerMessage, hub_message, worker_message,
+    AttachEvent, BuildRequest, BuildResult, ChunkFrame, Heartbeat, HubMessage, Register,
+    RequestJob, SystemCaps, WorkerMessage, attach_event, hub_message, worker_message,
 };
 
 type Client = mpsc::Receiver<Result<AttachEvent, Status>>;
@@ -67,15 +67,19 @@ async fn queue(state: &HubState, id: &str, key: &str) -> (Client, Arc<Replay>) {
     (client, replay)
 }
 
-/// The next build the hub assigns `w`.
+/// The next build the hub assigns `w`, within a minute.
 async fn assigned(w: &mut Worker) -> String {
-    loop {
-        match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
-            Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
-            Some(_) => {}
-            None => panic!("the session ended"),
+    let next = async {
+        loop {
+            match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
+                Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
         }
-    }
+    };
+    let next = timeout(Duration::from_mins(1), next).await;
+    next.expect("no assignment within a minute")
 }
 
 /// The next build the hub tells `w` to cancel.
@@ -87,6 +91,26 @@ async fn cancelled(w: &mut Worker) -> String {
             None => panic!("the session ended"),
         }
     }
+}
+
+/// The next build whose outputs the hub asks `w` for.
+async fn needed(w: &mut Worker) -> String {
+    loop {
+        match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
+            Some(Ok(Some(hub_message::Msg::Need(n)))) => return n.build_id,
+            Some(_) => {}
+            None => panic!("the session ended"),
+        }
+    }
+}
+
+/// `w`'s build `id` succeeded, with no outputs.
+async fn succeeded(w: &Worker, id: &str) {
+    let res = BuildResult {
+        build_id: id.into(),
+        ..Default::default()
+    };
+    send(w, worker_message::Msg::Result(res)).await;
 }
 
 /// The builds the hub told `w` to cancel so far.
@@ -231,4 +255,143 @@ async fn a_given_up_build_asked_for_again_ends_its_old_dispatch() {
         matches!(ended, Ok(None | Some(Err(_)))),
         "the given-up dispatch still waits for its result: {ended:?}"
     );
+}
+
+/// A worker of two slots runs j2, then j1 from 30 s later. j1's result
+/// comes, its outputs still on their way, when both clients leave and a
+/// client's build waits: j1 holds no slot, so the hub gives up j2,
+/// though j1 ran less.
+#[tokio::test(start_paused = true)]
+async fn a_build_whose_result_came_is_weighed_no_more() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut w = connect(&state, 2, &[]);
+    let (left_2, _) = queue(&state, "j2", "k2").await;
+    ask(&w, 1).await;
+    assert_eq!(assigned(&mut w).await, "j2");
+    sleep(Duration::from_secs(30)).await;
+    let (left_1, _) = queue(&state, "j1", "k1").await;
+    ask(&w, 1).await;
+    assert_eq!(assigned(&mut w).await, "j1");
+    succeeded(&w, "j1").await;
+    // Its delivery waits for the worker's last output chunk.
+    let asked = timeout(Duration::from_mins(1), needed(&mut w)).await;
+    assert_eq!(asked.ok().as_deref(), Some("j1"));
+    let _waiting = queue(&state, "j3", "k3").await;
+    drop((left_1, left_2));
+    let given_up = timeout(Duration::from_mins(1), cancelled(&mut w)).await;
+    assert_eq!(given_up.ok().as_deref(), Some("j2"), "j2 was kept");
+}
+
+/// A build given up for a waiting build sends its result before its
+/// worker cancels it: no longer the hub's, it is not delivered.
+#[tokio::test(start_paused = true)]
+async fn a_result_after_the_give_up_is_not_delivered() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut w = connect(&state, 1, &[]);
+    let (client, _) = queue(&state, "j1", "k1").await;
+    ask(&w, 1).await;
+    assert_eq!(assigned(&mut w).await, "j1");
+    let _waiting = queue(&state, "j2", "k2").await;
+    drop(client);
+    let given_up = timeout(Duration::from_mins(1), cancelled(&mut w)).await;
+    assert_eq!(given_up.ok().as_deref(), Some("j1"));
+    succeeded(&w, "j1").await;
+    let mut seen = Vec::new();
+    let watch = async {
+        while let Some(Ok(m)) = w.from_hub.recv().await {
+            seen.extend(m.msg);
+        }
+    };
+    let _ = timeout(Duration::from_secs(10), watch).await;
+    let need = seen.iter().any(|m| matches!(m, hub_message::Msg::Need(_)));
+    let ack = seen
+        .iter()
+        .any(|m| matches!(m, hub_message::Msg::ResultAck(_)));
+    assert!(!need, "its outputs were asked for");
+    assert!(!ack, "its worker was told to drop it");
+}
+
+/// A build given up while it runs ends with its worker's "build
+/// cancelled" result. A client attaching to it then gets no verdict, and
+/// one asking for it again within the worker's keep runs it anew. The
+/// worker plays its part as worker/session.rs does: it keeps a result
+/// until the hub acknowledges it, and answers an assignment of a key it
+/// keeps with that result.
+#[tokio::test(start_paused = true)]
+async fn a_build_asked_for_again_after_its_give_up_runs_anew() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut w = connect(&state, 1, &[]);
+    let (client, replay) = queue(&state, "j1", "k1").await;
+    ask(&w, 1).await;
+    assert_eq!(assigned(&mut w).await, "j1");
+    let _waiting = queue(&state, "j2", "k2").await;
+    drop(client);
+    let given_up = timeout(Duration::from_mins(1), cancelled(&mut w)).await;
+    assert_eq!(given_up.ok().as_deref(), Some("j1"));
+    let mut late = replay.subscribe().await;
+    let cancel = |id: &str| BuildResult {
+        build_id: id.into(),
+        exit_code: 1,
+        error: "build cancelled".into(),
+        ..Default::default()
+    };
+    send(&w, worker_message::Msg::Result(cancel("j1"))).await;
+    let acked = async {
+        loop {
+            match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
+                Some(Ok(Some(hub_message::Msg::ResultAck(a)))) => return a.build_id,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
+        }
+    };
+    let kept = timeout(Duration::from_secs(10), acked).await.is_err();
+    let verdict = async {
+        while let Some(Ok(e)) = late.recv().await {
+            if let Some(attach_event::Event::ExitCode(c)) = e.event {
+                return Some(c);
+            }
+        }
+        None
+    };
+    let verdict = timeout(Duration::from_mins(1), verdict)
+        .await
+        .ok()
+        .flatten();
+    assert!(
+        verdict.is_none(),
+        "a late client got a verdict: {verdict:?}"
+    );
+    let (mut again, _) = queue(&state, "j3", "k1").await;
+    ask(&w, 2).await;
+    for _ in 0..2 {
+        if assigned(&mut w).await != "j3" {
+            continue;
+        }
+        if kept {
+            send(&w, worker_message::Msg::Result(cancel("j3"))).await;
+        } else {
+            succeeded(&w, "j3").await;
+            let eof = ChunkFrame {
+                build_id: "j3".into(),
+                eof: true,
+                ..Default::default()
+            };
+            send(&w, worker_message::Msg::Chunk(eof)).await;
+        }
+    }
+    let exit = async {
+        loop {
+            match again.recv().await {
+                Some(Ok(AttachEvent {
+                    event: Some(attach_event::Event::ExitCode(c)),
+                })) => return c,
+                Some(_) => {}
+                None => panic!("the stream ended"),
+            }
+        }
+    };
+    let exit = timeout(Duration::from_mins(1), exit).await;
+    assert_eq!(exit.ok(), Some(0), "it got the cancel");
+    assert!(!kept, "the cancel was not acknowledged");
 }
