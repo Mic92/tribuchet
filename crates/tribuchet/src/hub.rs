@@ -42,7 +42,7 @@ use state::{HubState, Job, WorkerCaps};
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
-const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
+pub(crate) const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
