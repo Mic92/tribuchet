@@ -22,10 +22,15 @@ fn carries(line: &str, fields: &[&str]) {
     }
 }
 
-/// The line of a build taken off the queue names it by its `out` path
-/// and carries the declaration it was admitted on as the worker sent
-/// it, with what the hub had left of it and had sent once this build
-/// was counted.
+/// The line names the build by its derivation, not its output path.
+fn no_out_path(line: &str) {
+    assert!(!line.contains("out_path="), "{line}");
+}
+
+/// The line of a build taken off the queue names it by its derivation,
+/// read from its `out` path, and carries the declaration it was
+/// admitted on as the worker sent it, with what the hub had left of it
+/// and had sent once this build was counted.
 #[tokio::test(start_paused = true)]
 async fn the_dispatch_line_names_the_build_and_the_declaration() {
     testlog::capture();
@@ -34,10 +39,10 @@ async fn the_dispatch_line_names_the_build_and_the_declaration() {
     s.to_hub.send(request_job(3, Some(0))).await.unwrap();
     assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
     let line = testlog::line("dispatching build");
-    let out_path = format!("out_path={OUT:?}");
     let declared = ["capacity=3", "assignments=0", "free=2", "sent=1"];
-    carries(&line, &[out_path.as_str(), "resumed=false"]);
+    carries(&line, &[r#"drv="hello-2.12""#, "resumed=false"]);
     carries(&line, &declared);
+    no_out_path(&line);
 }
 
 /// A build the worker holds already goes to it by its key, whatever it
@@ -53,12 +58,14 @@ async fn the_dispatch_line_says_that_the_worker_holds_the_build() {
     assert!(!line.contains("assignments="), "{line}");
 }
 
-/// The line of a build as it is queued names it too: without an `out`
-/// output, by its first output by name.
+/// The line of a build as it is queued names its derivation too:
+/// without an `out` output, read from its first output by name, that
+/// output's suffix cut.
 #[test]
 fn the_queueing_line_names_the_build() {
     testlog::capture();
     submit::log_queued(&with_outputs(0, &[("lib", LIB), ("dev", DEV)]));
     let line = testlog::line("queueing build");
-    carries(&line, &[format!("out_path={DEV:?}").as_str()]);
+    carries(&line, &[r#"drv="hello-2.12""#]);
+    no_out_path(&line);
 }

@@ -29,6 +29,7 @@ use crate::proto::{
 
 mod chunkcache;
 mod metrics;
+mod naming;
 mod relay;
 mod serve;
 mod state;
@@ -154,17 +155,6 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
     }
-}
-
-/// The scratch path of the output a build is known by: `out`, else the
-/// first by name. A build's `id` is new with each submission and its
-/// key is a hash; this path tells which derivation it is.
-fn out_path(job: &Job) -> Option<&str> {
-    let outputs = &job.req.outputs;
-    outputs
-        .get("out")
-        .or_else(|| outputs.values().next())
-        .map(String::as_str)
 }
 
 fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
@@ -365,7 +355,7 @@ async fn worker_loop(
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
-            out_path = out_path(&job),
+            drv = naming::drv_name(&job.req).unwrap_or_default(),
             resumed,
             capacity = admitted.capacity,
             assignments = admitted.assignments,

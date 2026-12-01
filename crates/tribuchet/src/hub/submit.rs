@@ -125,7 +125,7 @@ pub(super) fn log_queued(job: &Job) {
     tracing::info!(
         id = job.id,
         system = job.req.system,
-        out_path = super::out_path(job),
+        drv = super::naming::drv_name(&job.req).unwrap_or_default(),
         "queueing build"
     );
 }
