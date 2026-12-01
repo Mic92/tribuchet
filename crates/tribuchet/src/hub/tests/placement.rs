@@ -7,7 +7,7 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::super::placement::fuller;
+use super::super::placement::{Scan, fuller};
 
 fn hub() -> Arc<HubState> {
     Arc::new(HubState::for_test(Duration::from_secs(30)))
@@ -478,4 +478,30 @@ async fn a_left_build_is_still_left_however_old_it_the_session_and_the_hub_are()
     let _client = old.replay.subscribe().await;
     state.queue.lock().await.push_back(old);
     assert!(take(&state, &a).await.is_none(), "not left when old");
+}
+
+/// How many builds one scan by `asker` of the first queued build tells
+/// as left to a better room, which take_job logs.
+async fn told(state: &Arc<HubState>, asker: &CapsGuard) -> usize {
+    let mut queue = state.queue.lock().await;
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None);
+    assert!(!scan.takes(&mut queue[0]), "taken");
+    scan.left.len()
+}
+
+/// A build left to a better room is logged so at its first pass since
+/// it queued, which take_job marks, not at each scan that leaves it
+/// again.
+#[tokio::test(start_paused = true)]
+async fn a_build_left_again_is_logged_at_its_first_pass_only() {
+    let state = hub();
+    let (a, _m) = (full(&state), idle(&state, 1));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "taken");
+    let marked = state.queue.lock().await[0].deferred.is_some();
+    assert!(marked, "first pass not marked by take_job");
+    assert_eq!(told(&state, &a).await, 0, "logged at every pass");
+    let j = state.queue.lock().await.pop_front().expect("queued");
+    state.requeue(j).await;
+    assert_eq!(told(&state, &a).await, 1, "not logged afresh");
 }

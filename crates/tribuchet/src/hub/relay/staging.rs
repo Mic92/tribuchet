@@ -476,6 +476,7 @@ mod tests {
             listing: Mutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
+            deferred: None,
         }
     }
 

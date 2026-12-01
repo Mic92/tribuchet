@@ -404,7 +404,7 @@ fn the_speeds_are_each_workers_factor_and_weight() {
 async fn why(state: &Arc<HubState>, asker: &CapsGuard) -> &'static str {
     let queue = state.queue.lock().await;
     let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None);
-    assert!(!scan.keeps(&queue[0]), "kept");
+    assert!(!scan.keeps(&queue[0], true), "kept");
     scan.why
 }
 

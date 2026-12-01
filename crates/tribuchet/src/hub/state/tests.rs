@@ -22,6 +22,7 @@ fn queued(system: &str, replay: Arc<Replay>) -> Job {
         listing: StdMutex::default(),
         attempts: 0,
         queued_at: Instant::now(),
+        deferred: None,
     }
 }
 

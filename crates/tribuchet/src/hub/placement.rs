@@ -18,6 +18,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::Instant;
 
 use tokio::sync::Notify;
 
@@ -130,6 +131,8 @@ pub(super) struct Scan<'a> {
     seats: Vec<Seat>,
     /// Why the last build it left was left, as its log line says.
     pub(super) why: &'static str,
+    /// The builds it left at their first pass: id, to whom and why.
+    pub(super) left: Vec<(String, String, &'static str)>,
 }
 
 impl<'a> Scan<'a> {
@@ -161,13 +164,14 @@ impl<'a> Scan<'a> {
             used,
             seats,
             why: "",
+            left: Vec::new(),
         }
     }
 
     /// Whether the asking session takes `job` if it comes to it. If
     /// not, the session it is left to is woken and has a slot less
-    /// and a build more.
-    pub(super) fn keeps(&mut self, job: &Job) -> bool {
+    /// and a build more, and the leave is told in `left` if `first`.
+    pub(super) fn keeps(&mut self, job: &Job, first: bool) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
         }
@@ -231,16 +235,27 @@ impl<'a> Scan<'a> {
                 _ => "less full",
             },
         };
-        tracing::info!(
-            id = job.id,
-            to = seat.room.caps.name,
-            why = self.why,
-            "leaving a build to a better room"
-        );
+        if first {
+            let to = seat.room.caps.name.clone();
+            self.left.push((job.id.clone(), to, self.why));
+        }
         let seat = &mut self.seats[at];
         seat.idle -= 1;
         seat.builds += more;
         seat.room.wake.notify_one();
         false
+    }
+}
+
+impl Scan<'_> {
+    /// Whether the asking session takes `job`, as `keeps` says. A build
+    /// passed over keeps when it first was since it queued, and only
+    /// that first pass is told in `left`.
+    pub(super) fn takes(&mut self, job: &mut Job) -> bool {
+        let keeps = self.keeps(job, job.deferred.is_none());
+        if !keeps {
+            job.deferred.get_or_insert_with(Instant::now);
+        }
+        keeps
     }
 }
