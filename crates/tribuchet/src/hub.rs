@@ -27,6 +27,8 @@ use crate::proto::{
 };
 
 mod chunkcache;
+#[cfg(test)]
+mod loss_tests;
 mod metrics;
 mod relay;
 mod serve;
@@ -35,6 +37,7 @@ mod submit;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
+use crate::proto::DECLINE_EXIT_CODE;
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -45,6 +48,9 @@ use state::{HubState, Job, WorkerCaps};
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
+/// A session lost before the worker said a run of the job started says
+/// nothing about the build: such losses are counted apart, to this cap.
+const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
 /// session and uses that as the worker name; mTLS mode trusts the
@@ -130,6 +136,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -345,10 +352,33 @@ async fn worker_loop(
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
+/// The count a lost dispatch of `job` goes to, and that count's cap.
+fn loss_count(job: &mut Job, session_dead: bool, started: bool) -> (&mut u32, u32) {
+    if session_dead && !started {
+        (&mut job.transport_losses, MAX_TRANSPORT_LOSSES)
+    } else {
+        (&mut job.attempts, MAX_JOB_ATTEMPTS)
+    }
+}
+
+/// Hand a build lost more than MAX_TRANSPORT_LOSSES times before any run
+/// of it started back to its clients' Nix, as one no worker serves is:
+/// nothing says the build is at fault.
+async fn decline(job: &Job) {
+    let why = format!(
+        "tribuchet: {} worker sessions ended before the build started; declining it\n",
+        job.transport_losses + 1
+    );
+    let log = attach_event::Event::Log(why.into_bytes());
+    job.replay.publish(log).await;
+    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    job.replay.publish(exit).await;
+}
+
 /// Run one dispatched job and settle it: finish, requeue or fail.
 async fn supervise_job(
     state: Arc<HubState>,
-    job: Job,
+    mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
@@ -356,7 +386,17 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    let mut started = false;
+    let res = run_job(
+        &state,
+        &job,
+        &out_tx,
+        in_rx,
+        sess,
+        &mut dispatched,
+        &mut started,
+    )
+    .await;
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
@@ -369,10 +409,17 @@ async fn supervise_job(
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    let (count, cap) = loss_count(&mut job, session_dead, started);
+    if (session_dead || !dispatched) && *count < cap {
+        *count += 1;
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         state.requeue(job).await;
+    } else if session_dead && !started {
+        tracing::warn!(id = job.id, "build declined: {err}");
+        Metrics::inc(&state.metrics.declined);
+        decline(&job).await;
+        state.finish(&job).await;
     } else {
         tracing::warn!(id = job.id, "build failed: {err}");
         Metrics::inc(&state.metrics.failed);

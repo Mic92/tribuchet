@@ -58,7 +58,7 @@ impl Drop for Running {
 }
 
 /// Names returned by `relay::msg_name`.
-const MSG_KINDS: [&str; 8] = [
+const MSG_KINDS: [&str; 9] = [
     "Register",
     "Heartbeat",
     "Log",
@@ -67,6 +67,7 @@ const MSG_KINDS: [&str; 8] = [
     "ChunkFrame",
     "RequestJob",
     "Resumed",
+    "Started",
 ];
 
 impl Metrics {
@@ -195,7 +196,7 @@ async fn render(state: &HubState) -> String {
         ),
         (
             "tribuchet_builds_declined_total",
-            "Builds declined because no capable worker registered in time.",
+            "Builds declined: no capable worker in time, or lost too often before starting.",
             &m.declined,
         ),
         (
@@ -402,6 +403,14 @@ mod tests {
     }
 
     #[test]
+    fn a_started_is_counted_as_its_own_kind() {
+        let m = Metrics::default();
+        m.count_msg("Started", 3);
+        let i = MSG_KINDS.iter().position(|n| *n == "Started");
+        assert_eq!(i.map(|i| m.msgs[i].load(Ordering::Relaxed)), Some(1));
+    }
+
+    #[test]
     fn histograms_are_cumulative_per_system() {
         let m = Metrics::default();
         let wait = |s, secs| m.observe_queue(s, Duration::from_secs_f64(secs));
@@ -464,6 +473,7 @@ mod tests {
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
         };
         state.queue.lock().await.push_back(job("x86_64-linux"));
