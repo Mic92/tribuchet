@@ -103,16 +103,19 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request but its client's limits, plus the tmp dir
-/// pack. prost maps are BTreeMaps, so the encoding is deterministic.
+/// Hash of the whole request but its client's limits and canLocal, plus
+/// the tmp dir pack. prost maps are BTreeMaps, so the encoding is
+/// deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     // The build, not its client's limits: a client asking other limits joins
     // the build in flight, which keeps those of the request that dispatched
     // it, as Nix's own path locks do. Zero fields are not encoded, so keys
-    // are those from before the limits were sent.
+    // are those from before the limits were sent. canLocal is each client's
+    // (Replay::subscribe_as); unset, it is not encoded either.
     let req = BuildRequest {
         timeout_secs: 0,
         max_silent_secs: 0,
+        can_local: None,
         ..req.clone()
     };
     let mut h = Sha256::new();
@@ -175,9 +178,10 @@ impl AttachSvc {
         &self,
         system: &str,
         features: &[String],
+        can_local: bool,
     ) -> Option<Response<BuildStream>> {
         let decline = || {
-            tracing::info!(system, "no capable worker; declining");
+            tracing::info!(system, can_local, "no capable worker; declining");
             Metrics::inc(&self.state.metrics.declined);
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let _ = tx.try_send(Ok(AttachEvent {
@@ -232,9 +236,13 @@ impl AttachSvc {
         validate_request(&req)?;
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
+        // Unsaid (a Nix or attach predating canLocal): the rule before it,
+        // any build without network.
+        let can_local = req.can_local.unwrap_or(!req.fixed_output);
 
         let features = job_features(&req);
-        if let Some(declined) = self.await_capable_worker(&req.system, &features).await {
+        let declined = self.await_capable_worker(&req.system, &features, can_local);
+        if let Some(declined) = declined.await {
             return Ok(declined);
         }
 
@@ -257,7 +265,7 @@ impl AttachSvc {
                 .cloned();
             if let Some(replay) = existing {
                 tracing::info!(key, "deduplicating build submission");
-                break replay.subscribe().await;
+                break replay.subscribe_as(can_local).await;
             }
             let replay = Arc::new(Replay::default());
             // A different request claiming an in-flight scratch path
@@ -272,7 +280,7 @@ impl AttachSvc {
                 notified.await;
                 continue;
             };
-            let rx = replay.subscribe().await;
+            let rx = replay.subscribe_as(can_local).await;
             let job = Job {
                 id: new_id(),
                 key,
@@ -385,6 +393,13 @@ mod tests {
             ..base_request()
         };
         assert_eq!(a, dedupe_key(&req, b""));
+        for can_local in [Some(true), Some(false)] {
+            let req = BuildRequest {
+                can_local,
+                ..base_request()
+            };
+            assert_eq!(a, dedupe_key(&req, b""), "can_local {can_local:?}");
+        }
     }
 
     /// A client's limit makes the build one for workers that apply
@@ -443,6 +458,33 @@ mod tests {
         assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
         let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
         assert!(svc.state.queue.lock().await[0].features.is_empty());
+    }
+
+    /// canLocal is each client's: clients whose Nix can and cannot build a
+    /// request share its build, each declined or not as it said, or by the
+    /// rule before canLocal (a build without network) if unsaid.
+    #[tokio::test(start_paused = true)]
+    async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
+        let svc = hub(&[&worker(&[])]);
+        let mut clients = Vec::new();
+        for can_local in [Some(true), Some(false), None] {
+            let req = BuildRequest {
+                can_local,
+                ..base_request()
+            };
+            // A client kept from the build in flight waits for it to end.
+            let admitted =
+                tokio::time::timeout(Duration::from_secs(10), svc.admit(req, Vec::new()));
+            clients.push(admitted.await.expect("joined no build").unwrap());
+        }
+        assert_eq!(svc.state.queue.lock().await.len(), 1, "not one build");
+        let replay = svc.state.queue.lock().await[0].replay.clone();
+        let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
+        assert_eq!(
+            replay.decline_local(decline).await,
+            (2, 1),
+            "declined, waiting"
+        );
     }
 
     /// With a worker that applies limits, the submission is queued for such

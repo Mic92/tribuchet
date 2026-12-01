@@ -10,6 +10,8 @@ use crate::proto::{
 use Said::{Delivered, Done, Holds, Nothing, Runs, Staged};
 use Take::{Back, Fresh};
 
+mod canlocal;
+
 fn job(replay: Arc<Replay>) -> Job {
     Job {
         id: "j1".into(),

@@ -73,14 +73,12 @@ impl Loss {
     }
 }
 
-/// Count one loss of `job`; past its cap the build is given up.
+/// Count one loss of `job`; past its cap the build is given up, kept only
+/// for clients whose Nix would not build it.
 async fn charge(state: &HubState, mut job: Job, transport: bool) -> Option<Job> {
     match count(&mut job, transport) {
         Ok(()) => Some(job),
-        Err(why) => {
-            give_up(state, &job, why).await;
-            None
-        }
+        Err(why) => give_up(state, job, why, true).await,
     }
 }
 

@@ -48,6 +48,11 @@ pub struct BuildJson {
     pub timeout: u64,
     #[serde(default)]
     pub max_silent_time: u64,
+    /// Whether Nix builds the derivation itself if attach declines it,
+    /// by the rule it then applies; absent from a Nix that does not say
+    /// (nix/patches/external-builders-can-build-locally.patch).
+    #[serde(default)]
+    pub can_build_locally: Option<bool>,
 }
 
 impl BuildJson {
@@ -72,6 +77,13 @@ impl BuildJson {
     /// Fixed-output or `__impure`, like Nix's `!isSandboxed()`.
     pub fn network_allowed(&self, attrs: Option<&serde_json::Value>) -> bool {
         flag(&self.env, attrs, "NIX_OUTPUT_CHECKED") || flag(&self.env, attrs, "__impure")
+    }
+
+    /// Whether the client's Nix builds it once declined (canLocal), as Nix
+    /// says; never one with `network`, which would run in the client host's
+    /// own network. None if Nix does not say.
+    pub fn can_local(&self, network: bool) -> Option<bool> {
+        self.can_build_locally.map(|nix| nix && !network)
     }
 }
 
@@ -171,5 +183,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!((patched.timeout, patched.max_silent_time), (600, 60));
+    }
+
+    /// canLocal is what Nix wrote, absent if it wrote none, and false for
+    /// a build with network whatever Nix says.
+    #[test]
+    fn can_local_is_what_nix_says_but_never_for_a_build_with_network() {
+        let mut got = Vec::new();
+        for said in [Some(true), Some(false), None] {
+            let mut doc = doc(&serde_json::json!({}));
+            doc.can_build_locally = said;
+            got.push([false, true].map(|network| doc.can_local(network)));
+        }
+        let want = [[Some(true), Some(false)], [Some(false); 2], [None; 2]];
+        assert_eq!(got, want);
+        let written: BuildJson = serde_json::from_str(
+            r#"{"version": 1, "builder": "/bin/sh", "args": [], "env": {},
+                "topTmpDir": "/tmp/x", "tmpDirInSandbox": "/build",
+                "storeDir": "/nix/store", "system": "x86_64-linux",
+                "inputPaths": [], "outputs": {}, "canBuildLocally": false}"#,
+        )
+        .unwrap();
+        assert_eq!(written.can_build_locally, Some(false));
     }
 }

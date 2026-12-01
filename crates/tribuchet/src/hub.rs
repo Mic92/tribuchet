@@ -384,36 +384,61 @@ fn count(job: &mut Job, transport: bool) -> Result<(), String> {
     Err(format!("build lost {n} times {how}"))
 }
 
-/// Give up a build lost too often, or one the hub cannot carry: neither
-/// is the build's own outcome, so its clients' Nix builds it. One with
-/// network is not declined, which would build it in the client host's
-/// network: it fails with `why`.
-async fn give_up(state: &HubState, job: &Job, why: String) {
-    if job.req.fixed_output {
-        tracing::warn!(id = job.id, "build failed: {why}");
-        Metrics::inc(&state.metrics.failed);
-        job.replay.publish(attach_event::Event::Error(why)).await;
-    } else {
-        decline(state, job, &why).await;
+/// Give up a build lost too often (`lost`), or one the hub cannot carry:
+/// neither is the build's own outcome, so each client whose own Nix
+/// builds it (canLocal) gets it back. One with network is not declined,
+/// which would build it in the client host's network: it fails with
+/// `why`. The other clients of a build first lost past a cap wait on, the
+/// build kept for them (Some) to run again; at its next loss past a cap,
+/// or when the hub cannot carry it, they fail with `why`.
+async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<Job> {
+    if !job.req.fixed_output {
+        let waiting = decline(state, &job, &why).await;
+        if waiting > 0 && lost && first_past_a_cap(&job) {
+            tracing::warn!(id = job.id, waiting, "{why}; its other clients wait on");
+            return Some(job);
+        }
+        if waiting == 0 {
+            state.finish(&job).await;
+            return None;
+        }
     }
-    state.finish(job).await;
+    tracing::warn!(id = job.id, "build failed: {why}");
+    Metrics::inc(&state.metrics.failed);
+    job.replay.publish(attach_event::Event::Error(why)).await;
+    state.finish(&job).await;
+    None
 }
 
-/// Hand a build back to its clients' Nix for `why`, as one no worker
-/// serves is: a lost run, or the hub's own failure, is no outcome of the
-/// build. Their output transfers are dropped first.
-async fn decline(state: &HubState, job: &Job, why: &str) {
-    tracing::warn!(id = job.id, "build declined: {why}");
-    Metrics::inc(&state.metrics.declined);
-    for path in job.req.outputs.values() {
-        let restart = attach_event::Event::OutputRestart(path.clone());
-        job.replay.publish(restart).await;
+/// The loss just counted took `job` past a cap for the first time: one
+/// count is one over its cap and the other within its own. A build kept
+/// for its other clients runs again with both counts, so its next loss
+/// past a cap fails it.
+fn first_past_a_cap(job: &Job) -> bool {
+    let attempts = job.attempts.saturating_sub(MAX_JOB_ATTEMPTS);
+    let transport = job.transport_losses.saturating_sub(MAX_TRANSPORT_LOSSES);
+    attempts + transport == 1
+}
+
+/// Hand a build back for `why` to each client whose own Nix builds it,
+/// as one no worker serves is: a lost run, or the hub's own failure, is
+/// no outcome of the build. Their output transfers are dropped first.
+/// How many other clients still wait.
+async fn decline(state: &HubState, job: &Job, why: &str) -> usize {
+    let restarts = job.req.outputs.values();
+    let mut events: Vec<_> = (restarts.cloned())
+        .map(attach_event::Event::OutputRestart)
+        .collect();
+    let log = format!("tribuchet: {why}; declining it\n");
+    events.push(attach_event::Event::Log(log.into_bytes()));
+    events.push(attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
+    let (declined, waiting) = job.replay.decline_local(events).await;
+    // Counted as before when no other client waits, a decline of no one.
+    if declined > 0 || waiting == 0 {
+        tracing::warn!(id = job.id, declined, "build declined: {why}");
+        Metrics::inc(&state.metrics.declined);
     }
-    let why = format!("tribuchet: {why}; declining it\n");
-    let log = attach_event::Event::Log(why.into_bytes());
-    job.replay.publish(log).await;
-    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    job.replay.publish(exit).await;
+    waiting
 }
 
 /// Run one dispatched job and settle it: finish, requeue, decline or fail.
@@ -449,7 +474,7 @@ async fn supervise_job(
         state.requeue(job).await;
         return;
     }
-    let why = if session_dead || !dispatch.sent {
+    let (why, lost) = if session_dead || !dispatch.sent {
         // Neither a dead session nor a failure before the worker saw the
         // assignment is a build verdict: requeue so this worker (by dedupe
         // key) or another one picks it up.
@@ -460,10 +485,10 @@ async fn supervise_job(
                 state.requeue(job).await;
                 return;
             }
-            Err(why) => why,
+            Err(why) => (why, true),
         }
     } else {
-        err
+        (err, false)
     };
     // The session may still be up and hold a half-staged or running
     // build for this id. Cancel frees that slot.
@@ -475,5 +500,8 @@ async fn supervise_job(
         }),
     )
     .await;
-    give_up(&state, &job, why).await;
+    if let Some(job) = give_up(&state, job, why, lost).await {
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+    }
 }
