@@ -21,6 +21,7 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod daemon;
 mod harness;
 
 use std::time::Instant;
