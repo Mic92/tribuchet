@@ -217,13 +217,23 @@ async fn s_takes_after_a_run_ended_with(exit_code: i32) -> Option<Job> {
 
 /// The same in the hub `state`.
 async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
+    s_takes_in_with(state, (Some(8), None), exit_code).await
+}
+
+/// The same, m's worker registering `cores` and `build_memory`.
+async fn s_takes_in_with(
+    state: &Arc<HubState>,
+    (cores, build_memory): (Option<u32>, Option<u64>),
+    exit_code: i32,
+) -> Option<Job> {
     let state = state.clone();
     let register = Register {
         caps: vec![SystemCaps {
             system: "x86_64-linux".into(),
             features: vec![],
         }],
-        cores: Some(8),
+        cores,
+        build_memory,
         ..Default::default()
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);

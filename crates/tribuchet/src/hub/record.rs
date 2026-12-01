@@ -64,8 +64,9 @@ const INSERT_RESULT: &str = "INSERT INTO result (at_ms, system, name, exit_code,
     cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path, frozen_ms) \
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 const INSERT_DISPATCH: &str = "INSERT INTO dispatch (at_ms, build, key, worker, name, resumed, \
-    capacity, assignments, free, sent, features, learned, expect_mem, expect_cores, expect_secs, \
-    oom_runs, cores) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    capacity, assignments, free, sent, features, idle_elsewhere, learned, expect_mem, expect_cores, \
+    expect_secs, oom_runs, load_mem, load_cores, memory, cores) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// Which build a row is of: its id, dedupe key and features.
 #[derive(Default)]
@@ -85,9 +86,11 @@ impl<'a> Of<'a> {
     }
 }
 
-/// A dispatch as its row tells it: whether the worker resumed it, the
-/// session's admission (its last declaration and what was sent since),
-/// what the build is taken to use, the worker's cores.
+/// A dispatch as its row and its log line tell it: whether the worker
+/// resumed it, the session's admission (its last declaration and what
+/// was sent since), what the build is taken to use, the other sessions
+/// that serve it with an idle slot, the worker's load with it
+/// (milli-cores, bytes), its memory and its cores.
 pub(in crate::hub) struct Dispatched {
     pub(in crate::hub) resumed: bool,
     pub(in crate::hub) capacity: u32,
@@ -95,7 +98,16 @@ pub(in crate::hub) struct Dispatched {
     pub(in crate::hub) free: u32,
     pub(in crate::hub) sent: u64,
     pub(in crate::hub) expected: Expected,
+    pub(in crate::hub) idle_elsewhere: u64,
+    pub(in crate::hub) load: (u64, u64),
+    pub(in crate::hub) memory: Option<u64>,
     pub(in crate::hub) cores: Option<u32>,
+}
+
+/// Milli-cores as cores.
+#[allow(clippy::cast_precision_loss)]
+pub(in crate::hub) fn cores(milli: u64) -> f64 {
+    milli as f64 / 1000.0
 }
 
 /// The unix time now, in milliseconds.
@@ -389,8 +401,6 @@ impl Record {
     ) {
         let writer = self.writer.lock().unwrap();
         let e = &d.expected;
-        #[allow(clippy::cast_precision_loss)]
-        let expect_cores = e.milli as f64 / 1000.0;
         let values = vec![
             now_ms().into(),
             of.build.to_owned().into(),
@@ -403,11 +413,15 @@ impl Record {
             d.free.into(),
             int(d.sent),
             of.features.join(",").into(),
+            int(d.idle_elsewhere),
             e.level.name().to_owned().into(),
             int(e.bytes),
-            expect_cores.into(),
+            cores(e.milli).into(),
             e.secs.into(),
             e.oom.into(),
+            int(d.load.1),
+            cores(d.load.0).into(),
+            d.memory.map_or(Value::Null, int),
             d.cores.into(),
         ];
         self.send(writer.as_ref(), INSERT_DISPATCH, values);

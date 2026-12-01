@@ -41,7 +41,7 @@ pub use serve::run;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Room, hand_over, log_dispatch, placed, wake_all};
 use record::{Dispatched, Of};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -389,12 +389,9 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
-        tracing::info!(
-            id = job.id,
-            worker = register.worker_name,
-            "dispatching build"
-        );
         let expected = state.used.expected(&job.req);
+        let (idle_elsewhere, load, memory, cores) =
+            placed(&state.rooms, worker_id, &job, &expected);
         let dispatched = {
             let a = admission.lock().unwrap();
             Dispatched {
@@ -404,10 +401,14 @@ async fn worker_loop(
                 free: a.free,
                 sent: a.sent,
                 expected,
-                cores: register.cores,
+                idle_elsewhere,
+                load,
+                memory,
+                cores,
             }
         };
         let (of, worker) = (Of::new(&job), &register.worker_name);
+        log_dispatch(&job.id, worker, &dispatched);
         state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
