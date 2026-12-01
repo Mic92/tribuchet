@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use tokio::time::{advance, timeout};
 
-use super::report::{REPORT, Ticker};
 use super::tests::test_job;
 use super::*;
 use crate::hub::relay::run_job;
 use crate::hub::testlog;
 use crate::proto::{Started, worker_message};
+use crate::report::{REPORT, Ticker};
 
 const LINE: &str = "worker has not said the build started";
 

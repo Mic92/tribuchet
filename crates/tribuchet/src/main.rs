@@ -11,6 +11,7 @@ mod hub;
 mod nar;
 mod netpolicy;
 mod proto;
+mod report;
 mod rt;
 mod sd;
 mod sockpath;
