@@ -233,7 +233,8 @@ wait on disk until a worker starts again (or expire undelivered).
 * A build's network is told from its output path, which build.json
   does not say the type of: a fixed-output build Nix runs at another
   path (`--check`, `--rebuild` or `--repair` of a valid output) or
-  under git hashing is not told fixed-output, and gets none.
+  under git hashing is not told fixed-output, and gets none; attach
+  says so in its log, where Nix reports the fetch or hash mismatch.
 
 ## Deployment
 
