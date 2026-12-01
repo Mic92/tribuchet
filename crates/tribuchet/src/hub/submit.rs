@@ -119,6 +119,17 @@ fn new_id() -> String {
     hex::encode(buf)
 }
 
+/// A queued build's first line. A build that is never dispatched has no
+/// other that could say which derivation it is.
+pub(super) fn log_queued(job: &Job) {
+    tracing::info!(
+        id = job.id,
+        system = job.req.system,
+        drv = super::naming::drv_name(&job.req).unwrap_or_default(),
+        "queueing build"
+    );
+}
+
 pub(super) struct AttachSvc {
     pub(super) state: Arc<HubState>,
 }
@@ -231,7 +242,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 attempts: 0,
                 queued_at: Instant::now(),
             };
-            tracing::info!(id = job.id, system = job.req.system, "queueing build");
+            log_queued(&job);
             Metrics::inc(&self.state.metrics.submitted);
             self.state.queue.lock().await.push_back(job);
             self.state.notify.notify_waiters();

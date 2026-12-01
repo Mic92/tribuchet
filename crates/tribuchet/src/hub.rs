@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,15 +23,19 @@ use crate::proto::worker_hub_server::WorkerHub;
 use crate::tailscale;
 
 use crate::proto::{
-    CancelBuild, HubMessage, Register, WorkerMessage, attach_event, hub_message, worker_message,
+    CancelBuild, HubMessage, Register, RequestJob, WorkerMessage, attach_event, hub_message,
+    worker_message,
 };
 
 mod chunkcache;
 mod metrics;
+mod naming;
 mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
@@ -123,6 +127,36 @@ impl Router {
     }
 }
 
+/// What the hub may still send one worker session. The worker alone
+/// decides its capacity; the hub only takes off the assignments it sent
+/// that a declaration had not counted yet.
+#[derive(Default, Clone, Copy)]
+struct Admission {
+    /// The worker's last declaration as it was sent, for the log.
+    capacity: u32,
+    assignments: Option<u64>,
+    /// Left of the worker's last declaration.
+    free: u32,
+    /// Builds handed to this session, each sent as one assignment.
+    sent: u64,
+}
+
+impl Admission {
+    /// A declaration replaces the count, less what it had not seen.
+    /// A worker predating `assignments` sends none and its value
+    /// stands as is, as before.
+    fn declare(&mut self, r: &RequestJob) {
+        self.capacity = r.capacity;
+        self.assignments = r.assignments;
+        let unseen = r
+            .assignments
+            .map_or(0, |seen| self.sent.saturating_sub(seen));
+        self.free = r
+            .capacity
+            .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
+    }
+}
+
 fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
     match msg {
         worker_message::Msg::Log(l) => Some(&l.build_id),
@@ -141,7 +175,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
 async fn route_loop(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
-    capacity: Arc<AtomicU32>,
+    admission: Arc<Mutex<Admission>>,
     state: Arc<HubState>,
     worker: u64,
 ) {
@@ -162,7 +196,7 @@ async fn route_loop(
             .metrics
             .count_msg(relay::msg_name(&m), m.encoded_len());
         if let worker_message::Msg::RequestJob(r) = &m {
-            capacity.store(r.capacity, Ordering::SeqCst);
+            admission.lock().unwrap().declare(r);
             state.notify.notify_waiters();
             continue;
         }
@@ -278,13 +312,11 @@ async fn worker_loop(
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
-    // The worker's last declared free capacity, decremented per
-    // dispatch until its next declaration replaces it.
-    let capacity = Arc::new(AtomicU32::new(0));
+    let admission = Arc::new(Mutex::new(Admission::default()));
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
-        capacity.clone(),
+        admission.clone(),
         state.clone(),
         worker_id,
     ));
@@ -293,19 +325,26 @@ async fn worker_loop(
     let sess = Arc::new(sess);
 
     'outer: loop {
-        let job = loop {
+        // With the build: whether the worker holds it already, and the
+        // session's admission as this build was counted.
+        let (job, resumed, admitted) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
-                break job;
+                let mut a = admission.lock().unwrap();
+                a.sent += 1;
+                break (job, true, *a);
             }
-            if capacity.load(Ordering::SeqCst) > 0
+            let free = admission.lock().unwrap().free;
+            if free > 0
                 && let Some(job) = state.take_job(&caps, worker_id).await
             {
-                capacity.fetch_sub(1, Ordering::SeqCst);
-                break job;
+                let mut a = admission.lock().unwrap();
+                a.free = a.free.saturating_sub(1);
+                a.sent += 1;
+                break (job, false, *a);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -318,6 +357,12 @@ async fn worker_loop(
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            drv = naming::drv_name(&job.req).unwrap_or_default(),
+            resumed,
+            capacity = admitted.capacity,
+            assignments = admitted.assignments,
+            free = admitted.free,
+            sent = admitted.sent,
             "dispatching build"
         );
         // Tell the attach client where its build runs.
@@ -337,6 +382,7 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
+            admission.clone(),
         ));
     }
     // Builds in flight fail through their closed router channels.
@@ -355,11 +401,17 @@ async fn supervise_job(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    admission: Arc<Mutex<Admission>>,
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
+    if !dispatched {
+        // The worker will never count an assignment that was not sent.
+        let mut a = admission.lock().unwrap();
+        a.sent = a.sent.saturating_sub(1);
+    }
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
     let Err(err) = res else {
@@ -392,3 +444,6 @@ async fn supervise_job(
         state.finish(&job).await;
     }
 }
+
+#[cfg(test)]
+mod tests;
