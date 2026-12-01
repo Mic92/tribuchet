@@ -1,7 +1,7 @@
 use super::*;
 
 use super::used::{STORE, named, next, queue_named};
-use crate::hub::placement::{Used, quiet};
+use crate::hub::placement::{Scan, Used, quiet};
 use crate::proto::{BuildUsage, ChunkFrame, Manifest, Resumed};
 
 /// What a worker measured of a run of `ms` milliseconds.
@@ -363,4 +363,73 @@ async fn a_build_the_worker_held_teaches_no_speed() {
 #[tokio::test(start_paused = true)]
 async fn a_build_dispatched_beside_others_teaches_no_speed() {
     assert_eq!(m_runs(false, false, true).await, None);
+}
+
+/// Runs are compared under the key of a build's system and stem:
+/// `tool-1.0` on a and `tool-2.0` on b, one stem, are compared and read
+/// b 2x a; `foo-1` on a and `bar-1` on b, two stems, are not, though
+/// bar-1 takes half foo-1's time: the system alone would read b 2x.
+#[test]
+fn runs_are_compared_under_the_stem() {
+    let used = Used::default();
+    for _ in 0..500 {
+        run(&used, "tool-1.0", "a", 100_000);
+        run(&used, "tool-2.0", "b", 50_000);
+    }
+    let r = ratio(&used, "b", "a");
+    assert!((r / 2.0 - 1.0).abs() < 0.02, "one stem: b read {r}x a");
+    let used = Used::default();
+    for _ in 0..500 {
+        run(&used, "foo-1", "a", 100_000);
+        run(&used, "bar-1", "b", 50_000);
+    }
+    assert_eq!((used.speed("a"), used.speed("b")), (None, None));
+}
+
+/// The log's speeds: each worker's factor and its comparisons' decayed
+/// weight, by name; one never compared has factor 1 and weight 0.
+#[test]
+fn the_speeds_are_each_workers_factor_and_weight() {
+    let used = Used::default();
+    run(&used, "lib-1", "b", 20_000);
+    run(&used, "lib-2", "a", 10_000);
+    run(&used, "z-1", "a", 5000);
+    run(&used, "solo-1", "c", 5000);
+    let (a, b) = (used.speed("a").unwrap(), used.speed("b").unwrap());
+    let speeds = format!("a={a:.3}/1,b={b:.3}/1,c=1.000/0");
+    assert_eq!(used.speeds(), speeds);
+}
+
+/// Why `asker` leaves the build queued first to another session.
+async fn why(state: &Arc<HubState>, asker: &CapsGuard) -> &'static str {
+    let queue = state.queue.lock().await;
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None);
+    assert!(!scan.keeps(&queue[0]), "kept");
+    scan.why
+}
+
+/// A build left to another session is logged with why: the order's
+/// first term that put that session before the asker's.
+#[tokio::test]
+async fn a_build_left_elsewhere_says_why() {
+    let state = fast_and_slow();
+    let (slow, _fast) = (worker(&state, "slow", &[]), worker(&state, "fast", &[]));
+    let _client = queue_named(&state, 0, "lib-3").await;
+    assert_eq!(why(&state, &slow).await, "it finishes first");
+    let state = fast_and_slow();
+    let (slow, _fast) = (worker(&state, "slow", &[4000]), worker(&state, "fast", &[]));
+    let _client = queue_named(&state, 0, "new-1").await;
+    assert_eq!(why(&state, &slow).await, "less full");
+    let state = with_a_short_name();
+    let (fast, _slow) = (worker(&state, "fast", &[]), worker(&state, "slow", &[]));
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert_eq!(why(&state, &fast).await, "a slower worker's tier");
+    let state = with_a_short_name();
+    let (fast, _slow) = (worker(&state, "fast", &[8001]), worker(&state, "slow", &[]));
+    let _client = queue_named(&state, 0, "tool-2").await;
+    assert_eq!(why(&state, &fast).await, "it fits");
+    let state = fast_and_slow();
+    let (busy, _fast) = (weighing(&state, 0, Some(8), &[]), worker(&state, "f", &[]));
+    let _client = queue_named(&state, 0, "new-1").await;
+    assert_eq!(why(&state, &busy).await, "an idle agent");
 }

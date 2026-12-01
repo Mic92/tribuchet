@@ -392,9 +392,15 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
+        // Its worker's factor, 1 if never compared, and its seconds there.
+        let speed = state.used.speed(&register.worker_name).unwrap_or(1.0);
+        let secs_on = state.used.secs(&job.req).map(|unit| unit / speed);
+        let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            speed = round3(speed),
+            expect_secs_on = secs_on.map(round3),
             "dispatching build"
         );
         // Tell the attach client where its build runs.

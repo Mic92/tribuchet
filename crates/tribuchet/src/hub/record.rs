@@ -257,6 +257,7 @@ impl Record {
             }
         };
         used.set(folded);
+        tracing::info!(path = %at, speeds = used.speeds(), "build record folded");
         let (tx, rx) = mpsc::channel();
         let (done, written) = oneshot::channel();
         let dropped = self.dropped.clone();

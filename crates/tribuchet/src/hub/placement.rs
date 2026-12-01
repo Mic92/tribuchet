@@ -128,6 +128,8 @@ pub(super) struct Scan<'a> {
     used: &'a Used,
     /// Empty unless the asking session tells its idle slots.
     seats: Vec<Seat>,
+    /// Why the last build it left was left, as its log line says.
+    pub(super) why: &'static str,
 }
 
 impl<'a> Scan<'a> {
@@ -154,7 +156,12 @@ impl<'a> Scan<'a> {
                 }
             }
         }
-        Self { own, used, seats }
+        Self {
+            own,
+            used,
+            seats,
+            why: "",
+        }
     }
 
     /// Whether the asking session takes `job` if it comes to it. If
@@ -199,11 +206,38 @@ impl<'a> Scan<'a> {
             _ => cmp::Ordering::Equal,
         };
         // Of equals the asker, then the first, which is the oldest.
-        let seats = self.seats.iter_mut().filter(|s| free(s));
-        let least = seats.min_by(|a, b| order(a, b).then(b.asks.cmp(&a.asks)));
-        let Some(seat) = least.filter(|s| !s.asks) else {
+        let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
+        let least = seats.min_by(|(_, a), (_, b)| order(a, b).then(b.asks.cmp(&a.asks)));
+        let Some((at, seat)) = least.filter(|(_, s)| !s.asks) else {
             return true;
         };
+        // What of the order put it before the asker's own seat.
+        let sized = |s: &Seat| s.speed.zip(s.room.cores);
+        self.why = match self.seats.iter().find(|s| s.asks).filter(|s| free(s)) {
+            None => "an idle agent",
+            Some(mine) => match (unit, sized(seat), sized(mine)) {
+                (Some(unit), Some((its, cores)), Some((my, my_cores))) if unit < SHORT => {
+                    let it = avoid(its, (seat.builds + more, cores));
+                    let me = avoid(my, (mine.builds + more, my_cores));
+                    if it.0 != me.0 {
+                        "it fits"
+                    } else if it.1 != me.1 {
+                        "a slower worker's tier"
+                    } else {
+                        "less full"
+                    }
+                }
+                (Some(_), Some(_), Some(_)) => "it finishes first",
+                _ => "less full",
+            },
+        };
+        tracing::info!(
+            id = job.id,
+            to = seat.room.caps.name,
+            why = self.why,
+            "leaving a build to a better room"
+        );
+        let seat = &mut self.seats[at];
         seat.idle -= 1;
         seat.builds += more;
         seat.room.wake.notify_one();

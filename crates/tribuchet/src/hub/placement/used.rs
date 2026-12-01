@@ -114,6 +114,16 @@ impl Used {
         self.speed.lock().unwrap().measured(worker)
     }
 
+    /// Each worker's factor and its comparisons' weight, by name, as
+    /// `name=factor/weight`, for the log.
+    pub(in crate::hub) fn speeds(&self) -> String {
+        let all = self.speed.lock().unwrap().factors();
+        let all: Vec<String> = (all.iter())
+            .map(|(w, f, n)| format!("{w}={f:.3}/{n:.0}"))
+            .collect();
+        all.join(",")
+    }
+
     /// The milli-cores a build is taken to use: the median of its
     /// name's runs.
     pub(in crate::hub) fn expect(&self, req: &BuildRequest) -> u64 {

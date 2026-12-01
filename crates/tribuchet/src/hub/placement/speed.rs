@@ -163,6 +163,23 @@ impl Speed {
         (self.compared[index] > 0).then(factor)
     }
 
+    /// Each worker's name, factor and its comparisons' decayed weight,
+    /// by name.
+    pub(super) fn factors(&self) -> Vec<(String, f64, f64)> {
+        let mut weight = vec![0.0; self.compared.len()];
+        for &pair in self.pairs.keys() {
+            let (_, aged) = self.aged(pair);
+            weight[usize::from(pair.0)] += aged;
+            weight[usize::from(pair.1)] += aged;
+        }
+        let factor = |i: usize| self.fit().get(i).map_or(1.0, |x| x.exp());
+        let mut all: Vec<_> = (self.index.iter())
+            .map(|(name, &i)| (name.clone(), factor(i.into()), weight[usize::from(i)]))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
     /// ln of each factor: the solution of (PRIOR I + L) x = r, L the
     /// comparisons' weighted Laplacian, r each worker's summed
     /// differences. The matrix is symmetric positive definite, so
