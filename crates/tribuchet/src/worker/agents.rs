@@ -30,9 +30,9 @@ use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::sockpath;
 
 /// How long the worker waits on an agent call it bounds (Status,
-/// Shutdown, the reply to Adopt): neither a starting worker, the
-/// startup sweep nor a rescan waits on an agent that accepts a
-/// connection and never answers.
+/// Shutdown, the reply to Adopt), and on every connect: neither a
+/// starting worker, the startup sweep nor a rescan waits on an agent
+/// that accepts a connection and never answers, or accepts none.
 pub(super) const AGENT_ANSWER: Duration = Duration::from_secs(7);
 
 /// SBPL string literal escaping: a quote or backslash in an
@@ -240,13 +240,16 @@ impl AgentPool {
 /// socket unit leaves its file behind (RemoveOnStop=no). `connect` is
 /// the only step of an agent call that yields a context-wrapped
 /// io::Error. Or the connection dropped unanswered: the agent service
-/// failed. An error the agent replies with is not this.
+/// failed. Or the agent's listen queue stayed full (`silent`). An
+/// error the agent replies with is not this.
 pub(super) fn unreachable(e: &Error) -> bool {
     match e {
         Error::Context { source, .. } => source.downcast_ref::<io::Error>().is_some_and(|e| {
             matches!(
                 e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::WouldBlock
             )
         }),
         Error::Framing(framing::Error::ConnectionClosed | framing::Error::Io { .. }) => true,
@@ -256,13 +259,17 @@ pub(super) fn unreachable(e: &Error) -> bool {
 
 /// The agent took the connection and did not answer in time: it is
 /// stopped, or busy (it serves Kill, Finish and Cleanup one at a time).
-/// What it has, it still has.
+/// Or it took none while its listen queue stayed full. What it has, it
+/// still has.
 pub(super) fn silent(e: &Error) -> bool {
     match e {
         Error::Framing(framing::Error::Io { source, .. }) => matches!(
             source.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         ),
+        Error::Context { source, .. } => source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock),
         _ => false,
     }
 }
@@ -283,7 +290,7 @@ impl AgentBuild {
         tmp_pack: &fs::File,
         log: &fs::File,
     ) -> Result<Self> {
-        let conn = connect(socket)?;
+        let conn = connect(socket, AGENT_ANSWER)?;
         framing::send_call(
             &conn,
             call::Call::Start(Box::new(req.clone())),
@@ -314,7 +321,7 @@ impl AgentBuild {
         build_id: &str,
         within: Duration,
     ) -> Result<(Self, Option<i32>)> {
-        let conn = connect(socket)?;
+        let conn = connect(socket, within)?;
         bound(&conn, Some(within))?;
         framing::send_call(
             &conn,
@@ -346,18 +353,22 @@ impl AgentBuild {
     }
 }
 
-fn connect(socket: &Path) -> Result<UnixStream> {
-    sockpath::connect(socket).map_err(err_ctx(format!(
+/// Connect within `within`, waiting at most that long on an agent
+/// whose listen queue is full. The stream then has no bound.
+fn connect(socket: &Path, within: Duration) -> Result<UnixStream> {
+    let conn = sockpath::connect_within(socket, within).map_err(err_ctx(format!(
         "connecting to the build agent at {}",
         socket.display()
-    )))
+    )))?;
+    bound(&conn, None)?;
+    Ok(conn)
 }
 
 /// A connection whose reads and writes give up after AGENT_ANSWER,
 /// for calls the agent answers at once. A timeout is a framing I/O
 /// error, which `unreachable` counts.
 fn connect_bounded(socket: &Path) -> Result<UnixStream> {
-    let conn = connect(socket)?;
+    let conn = connect(socket, AGENT_ANSWER)?;
     bound(&conn, Some(AGENT_ANSWER))?;
     Ok(conn)
 }
@@ -370,7 +381,7 @@ fn bound(conn: &UnixStream, within: Option<Duration>) -> Result<()> {
 
 /// Fire a control call that replies with an empty message.
 fn control(socket: &Path, call: call::Call) -> Result<()> {
-    control_on(&connect(socket)?, call)
+    control_on(&connect(socket, AGENT_ANSWER)?, call)
 }
 
 fn control_on(conn: &UnixStream, call: call::Call) -> Result<()> {
