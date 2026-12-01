@@ -182,7 +182,7 @@ fn a_record_of_version_2_is_widened_and_keeps_its_rows() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let v2 = format!(
         "{TABLE}; PRAGMA user_version = 2; INSERT INTO result \
-         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 0, 0);"
+         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 7340032, 0);"
     );
     run(&path, &v2);
     let (record, used) = opened(&path);
@@ -352,6 +352,25 @@ fn the_fold_learns_what_the_hub_learned_live() {
     assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
 }
 
+/// A result whose name cannot be read is a row, its name '', and the
+/// next hub learns from it what this one did: its class, and no name.
+#[test]
+fn a_result_without_a_name_is_a_row_and_the_next_hub_learns_its_class() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let nameless = BuildRequest {
+        system: "x86_64-linux".into(),
+        ..Default::default()
+    };
+    record.result(&used, &nameless, 0, &ran(4000), &Of::default());
+    closed(&record);
+    assert_eq!(names(&path), [""]);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    assert_eq!(folded.expect(&named("hello-2.12")), 4000);
+    assert_eq!((folded.keys(), used.keys()), (0, 0));
+}
+
 /// While one hub writes a record, another that opens it folds what it
 /// reads and records nothing, and says so; the writer says what it
 /// folded.
@@ -442,8 +461,8 @@ fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
     (record, done)
 }
 
-/// A result is a row where it has a name and the record is written;
-/// one the writer is not there to take stays uncommitted.
+/// A result is a row where the record is written; one the writer is
+/// not there to take stays uncommitted.
 #[test]
 fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     let (never_opened, used) = (Record::default(), Used::default());
@@ -452,16 +471,9 @@ fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     assert!(never_opened.close().is_none());
     let (tx, rx) = mpsc::channel();
     let (record, _done) = written_to(tx);
-    record.result(
-        &used,
-        &BuildRequest::default(),
-        0,
-        &ran(4000),
-        &Of::default(),
-    );
     record.result(&used, &named("hello-2.12"), 0, &ran(4000), &Of::default());
     let sent: Vec<Row> = rx.try_iter().collect();
-    assert_eq!(sent.len(), 1, "a result without a name is no row");
+    assert_eq!(sent.len(), 1);
     let now = matches!(sent[0].values[0], Value::Integer(t) if t > 1_700_000_000_000);
     assert!(now, "the time is now");
     assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 1);

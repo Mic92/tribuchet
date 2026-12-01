@@ -29,6 +29,7 @@ mod tests;
 
 /// The record's result table, as `user_version` 2 named it. `id` gives
 /// the rows their order: VACUUM keeps it, and may renumber a rowid.
+/// `name` is '' where `name_of` read none.
 const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
     system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
     wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
@@ -351,13 +352,10 @@ impl Record {
     ) {
         let writer = self.writer.lock().unwrap();
         used.result(req, exit_code, usage);
-        let Some(name) = name_of(req) else {
-            return;
-        };
         let values = vec![
             now_ms().into(),
             req.system.clone().into(),
-            name.to_owned().into(),
+            name_of(req).unwrap_or_default().to_owned().into(),
             exit_code.into(),
             int(usage.wall_ms),
             int(usage.cpu_usec),

@@ -56,29 +56,21 @@ pub(in crate::hub) struct Expected {
 }
 
 /// What a run teaches: its milli-cores and running milliseconds where
-/// it succeeded with running time, its peak where it measured one, and
-/// whether it was OOM-killed.
+/// it succeeded with running time, its peak, and whether it was
+/// OOM-killed.
+#[derive(Clone, Copy)]
 struct Run {
     timed: Option<(u32, u64)>,
-    peak: Option<u64>,
+    peak: u64,
     oom: bool,
 }
 
-/// The last runs of a name, prefix or class: of those with timing, and
-/// of those with a peak; and the OOM kills of all it learned.
+/// The last runs of a name, prefix or class, one window for memory and
+/// timing; and the OOM kills of all it learned.
 #[derive(Default)]
 struct Runs {
-    timed: VecDeque<(u32, u64)>,
-    peaks: VecDeque<u64>,
+    runs: VecDeque<Run>,
     oom: u32,
-}
-
-/// `x` is the last of `runs`, which keep `n`.
-fn keep<T>(runs: &mut VecDeque<T>, x: T, n: usize) {
-    if runs.len() == n {
-        runs.pop_front();
-    }
-    runs.push_back(x);
 }
 
 /// The middle of `xs`, or the midpoint of the middle two.
@@ -90,30 +82,34 @@ fn median<T: Copy + Ord>(xs: impl Iterator<Item = T>, mid: fn(T, T) -> T) -> Opt
 }
 
 /// The 90th percentile of `peaks`; of 10 or fewer, the largest.
-fn p90(peaks: &VecDeque<u64>) -> Option<u64> {
-    let mut s: Vec<u64> = peaks.iter().copied().collect();
+fn p90(peaks: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut s: Vec<u64> = peaks.collect();
     s.sort_unstable();
     let at = (s.len() * 9 / 10).min(s.len().saturating_sub(1));
     s.get(at).copied()
 }
 
 impl Runs {
-    fn learn(&mut self, run: &Run, n: usize) {
-        if let Some(t) = run.timed {
-            keep(&mut self.timed, t, n);
+    /// `run` is the last of the `n` runs kept.
+    fn learn(&mut self, run: Run, n: usize) {
+        if self.runs.len() == n {
+            self.runs.pop_front();
         }
-        if let Some(p) = run.peak {
-            keep(&mut self.peaks, p, n);
-        }
+        self.runs.push_back(run);
         self.oom = self.oom.saturating_add(u32::from(run.oom));
     }
 
     /// The medians of the milli-cores and of the running seconds.
     #[allow(clippy::cast_precision_loss)]
     fn timing(&self) -> Option<(u64, f64)> {
-        let milli = median(self.timed.iter().map(|t| t.0), u32::midpoint)?;
-        let ms = median(self.timed.iter().map(|t| t.1), u64::midpoint)?;
+        let timed = || self.runs.iter().filter_map(|r| r.timed);
+        let milli = median(timed().map(|t| t.0), u32::midpoint)?;
+        let ms = median(timed().map(|t| t.1), u64::midpoint)?;
         Some((u64::from(milli), ms as f64 / 1000.0))
+    }
+
+    fn peaks(&self) -> impl Iterator<Item = u64> {
+        self.runs.iter().map(|r| r.peak)
     }
 }
 
@@ -134,16 +130,18 @@ struct Tables {
 pub(in crate::hub) struct Used(Mutex<Tables>);
 
 /// The derivation's name, read from an output path: Nix names it
-/// `name` for the output `out` and `name-output` for any other.
+/// `name` for the output `out` and `name-output` for any other. Never
+/// empty: the record writes a result without a name as ''.
 pub(in crate::hub) fn name_of(req: &BuildRequest) -> Option<&str> {
     let out = req.outputs.get_key_value("out");
     let (output, path) = out.or_else(|| req.outputs.iter().next())?;
     let (_hash, name) = path.rsplit('/').next()?.split_once('-')?;
-    if output == "out" {
+    let name = if output == "out" {
         Some(name)
     } else {
         name.strip_suffix(output.as_str())?.strip_suffix('-')
-    }
+    };
+    name.filter(|n| !n.is_empty())
 }
 
 /// Whether `req` declares big-parallel: its class and its prior.
@@ -187,31 +185,31 @@ impl Used {
         self.result(req, 0, usage);
     }
 
-    /// A result of `req` with usage. A run that succeeded teaches its
-    /// CPU time over its wall time, in milli-cores, and its wall time,
-    /// where it measured one; and its peak of memory, where it measured
-    /// one. One OOM-killed teaches its peak alone, a bound below what
-    /// it needed, and counts. Any other failed run teaches nothing.
+    /// A result of `req` with usage. A run that measured no peak teaches
+    /// nothing. A run that succeeded teaches its peak of memory and,
+    /// where it measured a wall time, its CPU time over it, in
+    /// milli-cores, and the wall time. One OOM-killed teaches its peak
+    /// alone, a bound below what it needed, and counts. Any other failed
+    /// run teaches nothing. A build without a name teaches its class.
     pub(in crate::hub) fn result(&self, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
-        let oom = usage.oom_killed;
-        let Some(stem) = name_of(req).map(stem).filter(|_| exit_code == 0 || oom) else {
-            return;
-        };
-        let milli = usage.cpu_usec.checked_div(usage.wall_ms).filter(|_| !oom);
-        let timed = milli.map(|m| (u32::try_from(m).unwrap_or(u32::MAX), usage.wall_ms));
-        let peak = Some(usage.peak_memory_bytes).filter(|p| *p > 0);
-        if timed.is_none() && peak.is_none() {
+        let (oom, peak) = (usage.oom_killed, usage.peak_memory_bytes);
+        if (exit_code != 0 && !oom) || peak == 0 {
             return;
         }
+        let milli = usage.cpu_usec.checked_div(usage.wall_ms).filter(|_| !oom);
+        let timed = milli.map(|m| (u32::try_from(m).unwrap_or(u32::MAX), usage.wall_ms));
         let run = Run { timed, peak, oom };
         let system = &req.system;
         let mut t = self.0.lock().unwrap();
-        (t.keys.entry(format!("{system}/{stem}")).or_default()).learn(&run, WINDOW);
-        for pre in iter::once(stem.as_str()).chain(prefixes(&stem)) {
-            (t.prefixes.entry(format!("{system}/{pre}")).or_default()).learn(&run, WINDOW);
-        }
         let class = format!("{system}/{}", declared(req));
-        (t.classes.entry(class).or_default()).learn(&run, CLASS_WINDOW);
+        (t.classes.entry(class).or_default()).learn(run, CLASS_WINDOW);
+        let Some(stem) = name_of(req).map(stem) else {
+            return;
+        };
+        (t.keys.entry(format!("{system}/{stem}")).or_default()).learn(run, WINDOW);
+        for pre in iter::once(stem.as_str()).chain(prefixes(&stem)) {
+            (t.prefixes.entry(format!("{system}/{pre}")).or_default()).learn(run, WINDOW);
+        }
     }
 
     /// What a build is taken to use: by its name's runs, else its
@@ -234,8 +232,8 @@ impl Used {
         let found = named.or(class.map(|r| (r, Level::Class)));
         let timing = found.and_then(|(r, _)| r.timing());
         let peak = found.and_then(|(r, level)| match level {
-            Level::Class => p90(&r.peaks),
-            _ => r.peaks.iter().copied().max(),
+            Level::Class => p90(r.peaks()),
+            _ => r.peaks().max(),
         });
         Expected {
             milli: timing.map_or(fallback, |t| t.0),
