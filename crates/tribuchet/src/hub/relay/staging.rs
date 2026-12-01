@@ -41,6 +41,8 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The session's id in `worker_caps`: its slots go into a report.
+    session: u64,
     /// What the hub may still send it: its idle slots go into a report.
     admission: Arc<Mutex<Admission>>,
     /// The name the hub knows the worker by, for log lines.
@@ -48,15 +50,17 @@ pub(in crate::hub) struct WorkerSession {
 }
 
 impl WorkerSession {
+    /// A session of an id no worker gets: they count up from 0.
     #[cfg(test)]
     pub(in crate::hub) fn new() -> Self {
-        Self::of(Arc::default())
+        Self::of(u64::MAX, Arc::default())
     }
 
-    pub(in crate::hub) fn of(admission: Arc<Mutex<Admission>>) -> Self {
+    pub(in crate::hub) fn of(session: u64, admission: Arc<Mutex<Admission>>) -> Self {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            session,
             admission,
             worker: String::new(),
         }

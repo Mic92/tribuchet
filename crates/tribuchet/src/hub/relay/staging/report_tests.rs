@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::time::{advance, timeout};
 
-use super::report::{REPORT, Ticker};
+use super::report::{REPORT, Ticker, worker_agents};
 use super::tests::test_job;
 use super::*;
 use crate::hub::relay::run_job;
@@ -131,5 +131,38 @@ async fn a_ticker_is_due_once_per_report() {
         assert_eq!(t.due(), None, "report {k}");
         advance(second).await;
         assert_eq!((t.due(), t.due()), (Some(k * REPORT.as_secs()), None));
+    }
+}
+
+/// A worker of no slot reaches no agent, whatever it declared free; one
+/// of four slots none of which is free has none free; while its slots or
+/// its free ones are not known, nor is what it has.
+#[test]
+fn a_report_says_what_the_worker_has_in_build_agents() {
+    for (slots, idle, agents) in [
+        (Some(0), Some(3), "none_reachable"),
+        (Some(0), None, "none_reachable"),
+        (Some(4), Some(0), "none_free"),
+        (Some(4), Some(1), "some_free"),
+        (None, Some(1), "unknown"),
+        (Some(4), None, "unknown"),
+    ] {
+        assert_eq!(worker_agents(slots, idle), agents, "{slots:?} {idle:?}");
+    }
+}
+
+/// A staging whose session the hub no longer has names no slot.
+#[tokio::test(start_paused = true)]
+async fn a_report_of_a_session_gone_knows_no_slot() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let job = test_job();
+    let sess = WorkerSession::new();
+    let mut s = Staging::new(&state, &job, &sess);
+    advance(REPORT).await;
+    s.report_if_due();
+    let line = testlog::line(LINE);
+    for field in ["slots=None", r#"worker_agents="unknown""#] {
+        assert!(line.contains(field), "{field} in {line}");
     }
 }

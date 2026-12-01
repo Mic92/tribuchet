@@ -46,6 +46,13 @@ impl Staging<'_> {
             return;
         };
         let s = &*self.served;
+        let caps = &self.state.worker_caps;
+        let slots = caps
+            .lock()
+            .unwrap()
+            .get(&self.sess.session)
+            .map(|c| c.max_jobs);
+        let idle = self.sess.admission.lock().unwrap().idle();
         tracing::info!(
             id = self.job.id,
             worker = self.sess.worker.as_str(),
@@ -60,7 +67,9 @@ impl Staging<'_> {
             plain_bytes = s.plain_bytes.load(Relaxed),
             wire_bytes = s.wire_bytes.load(Relaxed),
             serve_us = s.serve_us.load(Relaxed),
-            idle = ?self.sess.admission.lock().unwrap().idle(),
+            slots = ?slots,
+            idle = ?idle,
+            worker_agents = worker_agents(slots, idle),
             "worker has not said the build started"
         );
     }
@@ -83,5 +92,17 @@ impl Staging<'_> {
                 "needs served"
             );
         }
+    }
+}
+
+/// What a worker of `slots` with `idle` free has in build agents:
+/// "none_reachable" with no slot, "none_free" with every one leased or
+/// sent to, "some_free", or "unknown" while either is not known.
+pub(super) fn worker_agents(slots: Option<u32>, idle: Option<u32>) -> &'static str {
+    match (slots, idle) {
+        (Some(0), _) => "none_reachable",
+        (Some(_), Some(0)) => "none_free",
+        (Some(_), Some(_)) => "some_free",
+        (None, _) | (_, None) => "unknown",
     }
 }

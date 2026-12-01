@@ -291,4 +291,8 @@ async fn a_report_names_the_sessions_idle_slots() {
     }
     let line = testlog::line("worker has not said the build started");
     assert!(line.contains("idle=Some(2)"), "{line}");
+    // Its two slots as it registered, so some agent is free.
+    for field in ["slots=Some(2)", r#"worker_agents="some_free""#] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
 }
