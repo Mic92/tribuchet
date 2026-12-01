@@ -18,8 +18,8 @@ use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildRequest, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck,
+    attach_event, hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -119,16 +119,7 @@ pub(super) async fn run_job(
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
-                    tracing::info!(
-                        id = job.id,
-                        key = job.key,
-                        exit_code = res.exit_code,
-                        wall_ms = u.wall_ms,
-                        cpu_usec = u.cpu_usec,
-                        peak_memory_bytes = u.peak_memory_bytes,
-                        oom_killed = u.oom_killed,
-                        "build usage"
-                    );
+                    log_usage(job, res.exit_code, u);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
@@ -219,6 +210,30 @@ async fn publish_worker_failure(
     Ok(())
 }
 
+/// The scratch path of the output a build is known by: `out`, else the
+/// first by name. Neither `id` nor `key` joins a usage line to a
+/// derivation; this path does.
+fn out_path(req: &BuildRequest) -> &str {
+    req.outputs
+        .get("out")
+        .or_else(|| req.outputs.values().next())
+        .map_or("", String::as_str)
+}
+
+fn log_usage(job: &Job, exit_code: i32, u: &BuildUsage) {
+    tracing::info!(
+        id = job.id,
+        key = job.key,
+        out_path = out_path(&job.req),
+        exit_code,
+        wall_ms = u.wall_ms,
+        cpu_usec = u.cpu_usec,
+        peak_memory_bytes = u.peak_memory_bytes,
+        oom_killed = u.oom_killed,
+        "build usage"
+    );
+}
+
 /// Tell the worker its result (and all output NARs) arrived intact,
 /// so it can stop keeping the build for redelivery. Best effort: a
 /// lost ack only means the worker holds the build dir until its TTL.
@@ -231,4 +246,69 @@ async fn ack_result(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job
         }),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// What a subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The usage line of a build with these outputs.
+    fn usage_line(outputs: &[(&str, &str)]) -> String {
+        let job = Job {
+            id: "j".into(),
+            key: "k".into(),
+            req: BuildRequest {
+                outputs: outputs
+                    .iter()
+                    .map(|(o, p)| ((*o).to_owned(), (*p).to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+            tmp_dir_pack: Arc::new(Vec::new()),
+            features: vec![],
+            replay: Arc::new(Replay::default()),
+            listing: Mutex::default(),
+            attempts: 0,
+            queued_at: Instant::now(),
+        };
+        let written = Written::default();
+        let sink = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_usage(&job, 0, &BuildUsage::default());
+        });
+        let bytes = written.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn the_usage_line_names_the_output_path() {
+        let line = usage_line(&[("dev", "/nix/store/h-x-dev"), ("out", "/nix/store/h-x")]);
+        assert!(line.contains(r#"out_path="/nix/store/h-x" "#), "{line}");
+        let line = usage_line(&[("lib", "/nix/store/h-x-lib"), ("dev", "/nix/store/h-x-dev")]);
+        assert!(line.contains(r#"out_path="/nix/store/h-x-dev" "#), "{line}");
+        let line = usage_line(&[]);
+        assert!(line.contains(r#"out_path="" "#), "{line}");
+    }
 }
