@@ -55,7 +55,8 @@ fn values(path: &Path, sql: &str) -> Vec<Value> {
 }
 
 /// The hub records each dispatch, with the session's admission, what
-/// the build is taken to use and the worker's cores, and with each
+/// the build is taken to use and from which runs, and the worker's
+/// cores, and with each
 /// result the build, its key and its output.
 #[tokio::test(start_paused = true)]
 async fn a_dispatch_and_its_result_are_rows_naming_the_build() {
@@ -78,6 +79,14 @@ async fn a_dispatch_and_its_result_are_rows_naming_the_build() {
     let admission = [3, 0, 2, 1].map(Value::Integer);
     let rest = [text(""), Value::Real(1.0), Value::Real(8.0), Value::Null];
     assert_eq!(values(&path, sql), [&sent[..], &admission, &rest].concat());
+    let sql = "SELECT learned, expect_mem, expect_secs, oom_runs FROM dispatch";
+    let prior = [
+        text("prior"),
+        Value::Integer(1 << 30),
+        Value::Null,
+        Value::Integer(0),
+    ];
+    assert_eq!(values(&path, sql), prior, "the first of its name");
     let sql = "SELECT build, key, declared, out_path, frozen_ms FROM result";
     let output = text(&named("heavy-1.0").outputs["out"]);
     let ran = [

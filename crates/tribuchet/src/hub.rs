@@ -394,7 +394,7 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
-        let expect = state.used.expect(&job.req);
+        let expected = state.used.expected(&job.req);
         let dispatched = {
             let a = admission.lock().unwrap();
             Dispatched {
@@ -403,7 +403,7 @@ async fn worker_loop(
                 assignments: a.assignments,
                 free: a.free,
                 sent: a.sent,
-                expect,
+                expected,
                 cores: register.cores,
             }
         };
@@ -416,8 +416,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let weight = (state.used.expect(&job.req), state.used.peak(&job.req));
-        let in_rx = router.register(&job.id, weight);
+        let in_rx = router.register(&job.id, (expected.milli, expected.bytes));
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

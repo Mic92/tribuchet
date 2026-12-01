@@ -166,9 +166,10 @@ SQLite file (`[placement] record`, by default
 result that carries usage: the time, the system, the derivation's
 name, the exit code and the usage, the build's id, dedupe key and
 output; and a `dispatch` row for every dispatch, with the worker, the
-session's admission, the cores the build is taken to use and the
+session's admission, what the build is taken to use and from which
+runs (its name's, a prefix's, its class's or a prior) and the
 worker's cores. It is appended to and never
-changed, and what the hub learned of builds' cores is its fold, taken
+changed, and what the hub learned of builds' cores and memory is its fold, taken
 at start. It is not a source of truth for scheduling: a hub whose
 record is unreadable or of another schema starts from nothing
 learned, as a hub without one, and does not write that file; one

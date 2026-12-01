@@ -5,7 +5,7 @@
 //! cores or on its memory, whichever they fill more.
 
 mod used;
-pub(super) use used::{Used, name_of};
+pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;
 use std::collections::{BTreeMap, HashSet};

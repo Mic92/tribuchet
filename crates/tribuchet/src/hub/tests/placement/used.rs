@@ -1,5 +1,6 @@
 use super::*;
 
+mod levels;
 mod memory;
 mod record;
 
@@ -32,12 +33,13 @@ fn weights(state: &HubState, names: &[&str]) -> Vec<u64> {
     names.iter().map(weight).collect()
 }
 
+/// Another name of a system with runs takes its class's cores.
 #[test]
 fn a_build_of_a_name_with_no_run_weighs_one_core() {
     let used = Used::default();
     assert_eq!(used.expect(&named("hello-2.12")), 1000);
     used.learn(&named("hello-2.12"), &ran(4000));
-    assert_eq!(used.expect(&named("other-2.12")), 1000, "another name");
+    assert_eq!(used.expect(&named("other-2.12")), 4000, "another name");
     let mut elsewhere = named("hello-2.12");
     elsewhere.system = "aarch64-linux".into();
     assert_eq!(used.expect(&elsewhere), 1000, "another system");
@@ -45,8 +47,8 @@ fn a_build_of_a_name_with_no_run_weighs_one_core() {
 }
 
 /// Builds meet under their name less its versions and hashes, the
-/// first part kept whatever it is. A hash is eight or more hex digits
-/// with a digit among them.
+/// first part kept whatever it is, as a key (not a prefix or class).
+/// A hash is eight or more hex digits with a digit among them.
 #[test]
 fn a_name_is_keyed_without_its_versions_and_hashes() {
     let cases = [
@@ -64,7 +66,7 @@ fn a_name_is_keyed_without_its_versions_and_hashes() {
     for (learned, asked, same) in cases {
         let used = Used::default();
         used.learn(&named(learned), &ran(4000));
-        let met = used.expect(&named(asked)) == 4000;
+        let met = used.expected(&named(asked)).level.name() == "key";
         assert_eq!(met, same, "{learned} and {asked}");
     }
 }
@@ -81,9 +83,10 @@ fn a_name_is_read_from_out_or_from_another_output_less_its_suffix() {
     };
     let used = Used::default();
     used.learn(&of(&[("dev", "hello-2.12-dev")]), &ran(4000));
-    assert_eq!(used.expect(&named("hello-2.12")), 4000, "with its suffix");
+    let key = |req: &BuildRequest| used.expected(req).level.name();
+    assert_eq!(key(&named("hello-2.12")), "key", "with its suffix");
     let both = of(&[("dev", "other-2.12-dev"), ("out", "hello-2.12")]);
-    assert_eq!(used.expect(&both), 4000, "not by out");
+    assert_eq!(key(&both), "key", "not by out");
 }
 
 #[test]

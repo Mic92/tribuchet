@@ -314,6 +314,44 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
 }
 
+/// The next hub expects what this one learned: from every result, its
+/// peak too, one killed for memory and one declaring big-parallel.
+#[test]
+fn the_fold_learns_what_the_hub_learned_live() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let big = BuildRequest {
+        required_features: vec!["big-parallel".into()],
+        ..named("big-1.0")
+    };
+    let killed = BuildUsage {
+        peak_memory_bytes: 9 << 30,
+        ..ran(64_000)
+    };
+    let results = [
+        (named("hello-2.12"), 0, ran(4000)),
+        (named("hello-2.12"), 137, killed),
+        (named("other-1.0"), 1, ran(2000)),
+        (big.clone(), 0, ran(9000)),
+    ];
+    for (req, exit_code, usage) in &results {
+        record.result(&used, req, *exit_code, usage, &Of::default());
+    }
+    closed(&record);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    let asked = [
+        named("hello-2.13"),
+        named("hello-x-1"),
+        named("other-1.0"),
+        big,
+    ];
+    for req in &asked {
+        assert_eq!(folded.expected(req), used.expected(req));
+    }
+    assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
+}
+
 /// While one hub writes a record, another that opens it folds what it
 /// reads and records nothing, and says so; the writer says what it
 /// folded.

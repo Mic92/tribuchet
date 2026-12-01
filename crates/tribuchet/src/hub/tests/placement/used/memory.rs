@@ -20,6 +20,7 @@ fn sharing(state: &Arc<HubState>, cores: u32, gib: u64, peaks: &[u64]) -> CapsGu
 }
 
 /// `ran` measured no peak: such a run teaches its cores and no memory.
+/// Another name of its system takes its class's peak.
 #[test]
 fn a_build_of_a_name_with_no_measured_peak_is_taken_at_one_gibibyte() {
     let (used, hello) = (Used::default(), named("hello-2.12"));
@@ -29,7 +30,7 @@ fn a_build_of_a_name_with_no_measured_peak_is_taken_at_one_gibibyte() {
     assert_eq!(used.expect(&hello), 4000, "its cores");
     used.learn(&hello, &peaked(5 * GIB));
     assert_eq!(used.peak(&named("hello-2.13")), 5 * GIB, "its name");
-    assert_eq!(used.peak(&named("other-2.12")), GIB, "another name");
+    assert_eq!(used.peak(&named("other-2.12")), 5 * GIB, "another name");
 }
 
 #[test]
@@ -74,14 +75,15 @@ async fn of_two_sessions_as_full_by_cores_the_one_with_more_memory_takes_a_heavy
 }
 
 /// x has 2 cores and 64 GiB, y 8 cores and 8 GiB. A build of a name
-/// never seen fills half of x's cores and an eighth of y's memory; one
-/// of a name whose run peaked at 8 GiB fills all of y's memory.
+/// whose run peaked at 1 GiB fills half of x's cores and an eighth of
+/// y's memory; one whose run peaked at 8 GiB all of y's memory.
 #[tokio::test]
 async fn a_session_is_as_full_as_the_fuller_of_its_cores_and_its_memory() {
     let state = hub();
     state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
+    state.used.learn(&named("light-1"), &peaked(GIB));
     let (x, y) = (sharing(&state, 2, 64, &[]), sharing(&state, 8, 8, &[]));
-    let _light = queue(&state, 0).await;
+    let _light = queue_named(&state, 0, "light-1").await;
     assert!(take(&state, &x).await.is_none(), "not full by its cores");
     assert!(take(&state, &y).await.is_some(), "left by the lesser");
     let _heavy = queue_named(&state, 1, "heavy-1").await;
@@ -157,11 +159,13 @@ async fn bytes_beyond_counting_count_as_the_most_that_can_be() {
 /// less, one of 2^64 - 1 - 4 GiB. A build of a name whose run peaked
 /// at 8 GiB is left to x, as with it both count the most that can be
 /// and x has more memory. x's sum, with that build added, stays the
-/// most, and the next build, of a name never seen, is left to y.
+/// most, and the next build, of a name whose run peaked at 1 GiB, is
+/// left to y.
 #[tokio::test]
 async fn a_left_build_whose_bytes_overflow_keeps_its_session_the_fullest() {
     let state = hub();
     state.used.learn(&named("heavy-1"), &peaked(8 * GIB));
+    state.used.learn(&named("light-1"), &peaked(GIB));
     let a = full(&state);
     let x = holding(&state, 2, (Some(64), Some(16 * GIB)), &[(0, u64::MAX - 10)]);
     let y = holding(
@@ -182,10 +186,11 @@ async fn a_left_build_whose_bytes_overflow_keeps_its_session_the_fullest() {
 /// m, a real session whose worker registered 8 cores and 16 GiB, takes
 /// a build of a name whose run peaked at 8 GiB. s, as large and with a
 /// free slot, routes one build taken at `gib` GiB. What s takes of a
-/// build of a name never seen, which both could take.
+/// build of a name whose run peaked at 1 GiB, which both could take.
 async fn s_takes_beside_a_real_session(gib: u64) -> Option<Job> {
     let state = hub();
     state.used.learn(&named("heavy-1.0"), &peaked(8 * GIB));
+    state.used.learn(&named("light-1"), &peaked(GIB));
     let register = Register {
         caps: vec![SystemCaps {
             system: "x86_64-linux".into(),
@@ -204,7 +209,7 @@ async fn s_takes_beside_a_real_session(gib: u64) -> Option<Job> {
     next(&mut from_hub, assigned).await;
     tokio::time::sleep(Duration::from_millis(1)).await;
     let s = sharing(&state, 8, 16, &[gib]);
-    let _second = queue(&state, 1).await;
+    let _second = queue_named(&state, 1, "light-1").await;
     take(&state, &s).await
 }
 
