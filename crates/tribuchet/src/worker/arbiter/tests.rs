@@ -318,7 +318,7 @@ fn every_scenario_freezes_and_thaws_as_the_table_says() {
 /// CPU time its cgroup used over it, and, unless it was frozen, its
 /// runnable threads; a build whose cgroup reads no CPU time is not
 /// sampled. The report takes a last sample, so the CPU times sum to the
-/// cgroup's count, the result's cpu_usec. One never sampled has none.
+/// cgroup's count, the result's cpu_usec.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_tracked_build_is_profiled_while_it_runs() {
@@ -344,8 +344,6 @@ fn a_tracked_build_is_profiled_while_it_runs() {
         arbiter: a.clone(),
         key: "b".into(),
     };
-    set(100, 0, 4096);
-    assert_eq!(t.profile(), None, "never sampled");
     let t0 = a.lock().builds["b"].last.0;
     let ms = |n| t0 + Duration::from_millis(n);
     let frozen = |f| a.lock().builds.get_mut("b").unwrap().frozen = f;
@@ -367,4 +365,25 @@ fn a_tracked_build_is_profiled_while_it_runs() {
     assert_eq!(sum, 950_000, "not the cgroup's count");
     assert_eq!(&p.running_usec[..3], &[200_000, 50_000, 300_000]);
     assert_eq!(p.memory_bytes, vec![4096, 4096, 8192, 0]);
+}
+
+/// A build that exits before the arbiter's first sample still has a
+/// profile: the report's last sample is its whole run, one point holding
+/// its cgroup's CPU time.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_ending_before_its_first_sample_has_one_point() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = arbiter();
+    let cg = busy_cgroup(dir.path(), "c", 2);
+    fs::write(cg.join("cpu.stat"), "usage_usec 70000\nuser_usec 0\n").unwrap();
+    a.insert("c", "c", 0, Some(cg), None);
+    let t = Untrack {
+        arbiter: a,
+        key: "c".into(),
+    };
+    let p = t.profile().expect("a build never sampled has one point");
+    assert_eq!(p.cpu_usec, vec![70_000], "not the cgroup's count");
+    assert_eq!((p.runnable_milli, p.memory_bytes), (vec![0], vec![0]));
+    assert_eq!(p.running_usec.len(), 1);
 }

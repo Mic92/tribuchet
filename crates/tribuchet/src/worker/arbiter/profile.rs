@@ -98,11 +98,6 @@ impl Profile {
         self.points.push(s);
     }
 
-    /// Whether no sample was taken.
-    pub(super) fn is_empty(&self) -> bool {
-        self.points.is_empty()
-    }
-
     /// As the usage report carries it; None with no sample.
     pub(super) fn report(&self) -> Option<BuildProfile> {
         if self.points.is_empty() {
@@ -181,7 +176,6 @@ mod tests {
         assert_eq!(running, 45 * 60 * 1_000_000 + 7);
         let cpu: u64 = r.cpu_usec.iter().sum();
         assert_eq!(cpu, (40 * 300 + 5 * 300 * 64) * 200_000 + 3);
-        assert!(Profile::default().is_empty());
         assert_eq!(Profile::default().report(), None);
     }
 }

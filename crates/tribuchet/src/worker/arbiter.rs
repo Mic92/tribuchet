@@ -127,15 +127,12 @@ pub(super) struct Untrack {
 }
 
 impl Untrack {
-    /// The build's profile, for its usage report once it has exited:
-    /// None unless the arbiter sampled it; else a last sample takes it to
-    /// now, so that its CPU times sum to its cgroup's.
+    /// The build's profile, for its usage report once it has exited: a
+    /// last sample takes it to now, so that its CPU times sum to its
+    /// cgroup's.
     pub(super) fn profile(&self) -> Option<BuildProfile> {
         let mut state = self.arbiter.lock();
         let t = state.builds.get_mut(&self.key)?;
-        if t.profile.is_empty() {
-            return None;
-        }
         if let Some(cg) = t.cgroup.clone()
             && let Some(cpu) = sample::cpu_usec(&cg)
         {
