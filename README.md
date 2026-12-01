@@ -229,7 +229,9 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 
 `GET /workers` on the same port lists the connected workers as indented
 JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`
-and `connected_seconds`.
+(as the worker's registration or last heartbeat said: a slot per build
+agent it reaches, at most its max-jobs; 0 when it reaches none) and
+`connected_seconds`.
 
 ## Fixed-output network policy
 
