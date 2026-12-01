@@ -4,11 +4,15 @@
 //! waits for a slot (queued at the hub, or staged on a worker beyond its
 //! slots), a build whose clients have all been gone FLOOR is given up,
 //! the one with the least work sunk (its run time) first, and no more
-//! than the waiting builds their slots would serve, counted hub-wide. One task decides, every CHECK (decide); a
-//! build given up has its dispatch's token cancelled, which its
-//! supervision follows. A build a worker holds from before the hub's
+//! than the waiting builds their slots would serve, counted hub-wide;
+//! and one for each build with a client that placement left away from a
+//! worker with an idle slot, or kept from it, only for that worker's
+//! builds with no client (placement.rs Scan::keeps). One task decides,
+//! every CHECK (decide); a build given up has its dispatch's token
+//! cancelled, which its supervision follows. A build a worker holds from before the hub's
 //! restart that no dispatch claims is never given up.
 
+use std::mem;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -118,6 +122,13 @@ impl HubState {
         self.dispatched().get(id).is_some_and(|d| d.superseded)
     }
 
+    /// The dispatched builds that may be given up now.
+    pub(in crate::hub) fn open_clientless(&self) -> HashSet<String> {
+        let (now, map) = (Instant::now(), self.dispatched());
+        let open = map.iter().filter(|(_, d)| d.open(now).is_some());
+        open.map(|(id, _)| id.clone()).collect()
+    }
+
     /// The token cancelled when build `id` is given up; one never
     /// cancelled if it is not dispatched.
     pub(in crate::hub) fn given_up(&self, id: &str) -> CancellationToken {
@@ -127,7 +138,8 @@ impl HubState {
     }
 
     /// Give up the dispatched builds that have had no client for FLOOR,
-    /// while one slot more lets one more waiting build run, the one with
+    /// while one slot more lets one more waiting build run, or placement
+    /// kept a build with a client from their worker for them, the one with
     /// the least work sunk (run time) first, then the one longest without
     /// a client.
     async fn give_up_clientless(&self) {
@@ -142,9 +154,21 @@ impl HubState {
             replay.checked(has_client, now);
         }
         let queued = self.waiting_queued().await;
+        // The builds with a client that each session's clientless builds
+        // kept from it: one build given up there for each.
+        let mut wants = Vec::new();
+        for (s, room) in self.rooms.lock().unwrap().iter() {
+            wants.extend(room.take_wants().into_values().map(|r| (*s, r)));
+        }
+        let mut load_wanted: HashMap<u64, usize> = HashMap::new();
+        for (s, replay) in wants {
+            if replay.has_subscribers().await {
+                *load_wanted.entry(s).or_default() += 1;
+            }
+        }
         let workers = self.worker_caps.lock().unwrap().clone();
         let map = self.dispatched();
-        let next = || {
+        let next = |load_wanted: &HashMap<u64, usize>| {
             let weighed: HashMap<&String, (Duration, Duration)> = map
                 .iter()
                 .filter_map(|(id, d)| d.open(now).map(|w| (id, w)))
@@ -152,7 +176,11 @@ impl HubState {
             let sessions: HashSet<u64> = weighed.keys().map(|id| map[*id].session).collect();
             let wanted: HashMap<u64, usize> = sessions
                 .into_iter()
-                .filter_map(|s| one_more_runs(&map, &workers, &queued, s).map(|n| (s, n)))
+                .filter_map(|s| {
+                    let by_load = load_wanted.get(&s).is_some_and(|n| *n > 0);
+                    let slots = one_more_runs(&map, &workers, &queued, s);
+                    slots.or(by_load.then_some(0)).map(|n| (s, n))
+                })
                 .collect();
             weighed
                 .into_iter()
@@ -161,14 +189,17 @@ impl HubState {
                     ran_a.cmp(ran_b).then(away_b.cmp(away_a)).then(a.cmp(b))
                 })
         };
-        while let Some((id, (away, ran), slots_wanted)) = next() {
+        while let Some((id, (away, ran), slots_wanted)) = next(&load_wanted) {
             map[id].given_up.cancel();
+            let load = load_wanted.get_mut(&map[id].session);
+            let by_load = load.map(|n| mem::replace(n, n.saturating_sub(1)));
             tracing::info!(
                 id,
                 clientless_s = away.as_secs(),
                 ran_s = ran.as_secs(),
                 slots_wanted,
-                "queued builds want the slot of a build with no client"
+                loads_wanted = by_load,
+                "builds with a client want the slot or load of a build with no client"
             );
         }
     }

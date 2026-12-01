@@ -278,10 +278,12 @@ impl HubState {
 
     pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         loop {
+            // Read before the queue lock, afresh on each pass.
+            let open = self.open_clientless();
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let mut scan = Scan::new(&self.rooms, worker, held.get(&worker));
+                let mut scan = Scan::new(&self.rooms, worker, held.get(&worker), &open);
                 let pos = queue
                     .iter()
                     .position(|j| may_take(caps, &held, worker, j) && scan.keeps(j))?;

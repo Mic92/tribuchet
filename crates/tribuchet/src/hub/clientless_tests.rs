@@ -71,15 +71,19 @@ async fn queue(state: &HubState, id: &str, key: &str) -> (Client, Arc<Replay>) {
     (client, replay)
 }
 
-/// The next build the hub assigns `w`.
+/// The next build the hub assigns `w`, within a minute.
 async fn assigned(w: &mut Worker) -> String {
-    loop {
-        match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
-            Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
-            Some(_) => {}
-            None => panic!("the session ended"),
+    let next = async {
+        loop {
+            match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
+                Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
         }
-    }
+    };
+    let next = timeout(Duration::from_mins(1), next).await;
+    next.expect("no assignment within a minute")
 }
 
 /// The next build the hub tells `w` to cancel.
@@ -235,4 +239,75 @@ async fn a_given_up_build_asked_for_again_ends_its_old_dispatch() {
         matches!(ended, Ok(None | Some(Err(_)))),
         "the given-up dispatch still waits for its result: {ended:?}"
     );
+}
+
+/// A worker of `cores` cores and `slots` slots, all idle.
+async fn sized(state: &Arc<HubState>, cores: u32, slots: u32) -> Worker {
+    let (out_tx, from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    let register = Register {
+        caps: vec![SystemCaps::default()],
+        max_jobs: slots,
+        cores: Some(cores),
+        ..Default::default()
+    };
+    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let w = Worker { to_hub, from_hub };
+    let idle = RequestJob {
+        capacity: slots,
+        assignments: Some(0),
+        free_slots: Some(slots),
+    };
+    send(&w, worker_message::Msg::RequestJob(idle)).await;
+    w
+}
+
+/// Worker A (8 cores) runs j1-j3, whose clients leave; worker B (4
+/// cores) comes up idle, and build q goes to B, A losing it only for its
+/// builds with no client. What the hub cancels on A and B in the next
+/// minute, if q's client `stays` (else it leaves as q is queued).
+async fn given_up_for_a_build_placed_away(stays: bool) -> (Vec<String>, Vec<String>) {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut clients = Vec::new();
+    for (id, key) in [("j1", "k1"), ("j2", "k2"), ("j3", "k3")] {
+        clients.push(queue(&state, id, key).await.0);
+    }
+    let mut a = sized(&state, 8, 4).await;
+    for _ in 0..3 {
+        assigned(&mut a).await;
+    }
+    drop(clients);
+    sleep(Duration::from_secs(20)).await;
+    let mut b = sized(&state, 4, 2).await;
+    let idle = RequestJob {
+        capacity: 1,
+        assignments: Some(3),
+        free_slots: Some(1),
+    };
+    send(&a, worker_message::Msg::RequestJob(idle)).await;
+    // Both workers' declarations reach the hub before q is queued.
+    sleep(Duration::from_secs(1)).await;
+    let (client, _) = queue(&state, "q", "kq").await;
+    let client = if stays {
+        assert_eq!(assigned(&mut b).await, "q");
+        Some(client)
+    } else {
+        drop(client);
+        None
+    };
+    sleep(Duration::from_mins(1)).await;
+    drop(client);
+    (cancels(&mut a), cancels(&mut b))
+}
+
+/// A build with a client placed away from a worker with an idle slot
+/// only for that worker's builds with no client gives up one of them,
+/// the first by id (all ran as long); none for a build with no client.
+#[tokio::test(start_paused = true)]
+async fn a_build_placed_away_for_builds_with_no_client_gives_one_up() {
+    let (on_a, on_b) = given_up_for_a_build_placed_away(true).await;
+    let j1 = vec!["j1".to_owned()];
+    assert_eq!((on_a, on_b), (j1, vec![]), "while it has a client");
+    let (on_a, on_b) = given_up_for_a_build_placed_away(false).await;
+    assert_eq!((on_a, on_b), (vec![], vec![]), "with no client");
 }

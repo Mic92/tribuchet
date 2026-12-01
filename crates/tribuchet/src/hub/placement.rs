@@ -3,8 +3,9 @@
 //! and of those with a free slot the one with the most cores a build.
 
 use std::cmp;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::poll_fn;
+use std::mem;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use std::task::Poll;
 
 use tokio::sync::Notify;
 
+use super::state::Replay;
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// What a scan by another session reads of one worker session.
@@ -26,6 +28,10 @@ pub(super) struct Room {
     handing: AtomicBool,
     /// Stored, so that a wake sent while its loop is busy is not lost.
     pub(super) wake: Notify,
+    /// The builds with a client a scan left away from it, or kept from
+    /// it, only for its builds with no client, by id, until the
+    /// clientless decider takes them.
+    wants: Mutex<HashMap<String, Arc<Replay>>>,
 }
 
 /// The connected sessions by id: the oldest comes first.
@@ -45,12 +51,19 @@ impl Room {
             cores: cores.filter(|c| *c > 0),
             handing: AtomicBool::new(false),
             wake: Notify::new(),
+            wants: Mutex::default(),
         }
     }
 
     /// Whether its worker's last declaration left it a build to take.
     pub(super) fn has_free(&self) -> bool {
         self.admission.lock().unwrap().free > 0
+    }
+
+    /// The builds with a client that its builds with no client kept from
+    /// it since the last call.
+    pub(super) fn take_wants(&self) -> HashMap<String, Arc<Replay>> {
+        mem::take(&mut *self.wants.lock().unwrap())
     }
 }
 
@@ -90,6 +103,8 @@ struct Seat {
     asks: bool,
     idle: u32,
     builds: u64,
+    /// Of its builds, those the clientless decider may give up.
+    clientless: u64,
 }
 
 /// One session's look at the queue. A session whose slots are all busy
@@ -105,18 +120,26 @@ pub(super) struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    pub(super) fn new(rooms: &Rooms, asker: u64, own: Option<&'a HashSet<String>>) -> Self {
+    /// `open`: the builds the clientless decider may give up now.
+    pub(super) fn new(
+        rooms: &Rooms,
+        asker: u64,
+        own: Option<&'a HashSet<String>>,
+        open: &HashSet<String>,
+    ) -> Self {
         let rooms = rooms.lock().unwrap();
         let idle_of = |r: &Room| r.admission.lock().unwrap().idle();
         let mut seats = Vec::new();
         if rooms.get(&asker).is_some_and(|a| idle_of(a).is_some()) {
             for (id, room) in &*rooms {
                 if !room.handing.load(Ordering::SeqCst) {
+                    let builds = room.router.builds.lock().unwrap();
                     seats.push(Seat {
                         room: room.clone(),
                         asks: *id == asker,
                         idle: idle_of(room).unwrap_or(0),
-                        builds: room.router.builds.lock().unwrap().len() as u64,
+                        builds: builds.len() as u64,
+                        clientless: builds.keys().filter(|b| open.contains(*b)).count() as u64,
                     });
                 }
             }
@@ -126,7 +149,8 @@ impl<'a> Scan<'a> {
 
     /// Whether the asking session takes `job` if it comes to it. If
     /// not, the session it is left to is woken and has a slot less
-    /// and a build more.
+    /// and a build more. A session with an idle slot that would take it
+    /// were its builds with no client given up, and does not, wants it.
     pub(super) fn keeps(&mut self, job: &Job) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
@@ -141,9 +165,27 @@ impl<'a> Scan<'a> {
             _ => cmp::Ordering::Equal,
         };
         // Of equals the asker, then the first, which is the oldest.
-        let seats = self.seats.iter_mut().filter(|s| free(s));
-        let least = seats.min_by(|a, b| order(a, b).then(b.asks.cmp(&a.asks)));
-        let Some(seat) = least.filter(|s| !s.asks) else {
+        let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
+        let least = seats.min_by(|(_, a), (_, b)| order(a, b).then(b.asks.cmp(&a.asks)));
+        let least = least.map(|(i, _)| i);
+        // A seat with an idle slot that would take the build were its
+        // builds with no client given up, and does not, wants them given up.
+        let freed = |s: &Seat, win: &Seat| match (s.room.cores, win.room.cores) {
+            (Some(cores), Some(win_cores)) if weigh => {
+                let without = s.builds.saturating_sub(s.clientless);
+                fuller((without, cores), (win.builds, win_cores)).is_lt()
+            }
+            _ => false,
+        };
+        if let Some(win) = least.map(|i| &self.seats[i]) {
+            for (i, s) in self.seats.iter().enumerate().filter(|(_, s)| free(s)) {
+                if Some(i) != least && freed(s, win) {
+                    let mut wants = s.room.wants.lock().unwrap();
+                    wants.insert(job.id.clone(), job.replay.clone());
+                }
+            }
+        }
+        let Some(seat) = least.map(|i| &mut self.seats[i]).filter(|s| !s.asks) else {
             return true;
         };
         seat.idle -= 1;
