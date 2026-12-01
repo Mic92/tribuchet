@@ -79,16 +79,25 @@ in
       # Writing the uid/gid maps of the agent's user namespace needs
       # CAP_SETUID/CAP_SETGID over the uid block, dropped right after.
       # CAP_CHOWN stays: each build cgroup is handed to its mapped root.
+      # CAP_SYS_RESOURCE stays: each build process, between fork and
+      # exec, resets the oom_score_adj floor it inherits from the agent
+      # (sandbox::unprotect_from_oom).
       AmbientCapabilities = [
         "CAP_SETUID"
         "CAP_SETGID"
         "CAP_CHOWN"
+        "CAP_SYS_RESOURCE"
       ];
       CapabilityBoundingSet = [
         "CAP_SETUID"
         "CAP_SETGID"
         "CAP_CHOWN"
+        "CAP_SYS_RESOURCE"
       ];
+      # The kernel never OOM-kills a task at -1000 (oom_badness): an
+      # agent outlives a build's OOM kill to report it. Its builds start
+      # at 0, with a floor of 0, so they cannot take that back.
+      OOMScoreAdjust = -1000;
       # the per-build cgroup the sandbox roots its cgroup namespace in
       Delegate = true;
       # Builders inherit this; match nix-daemon to avoid EMFILE.
