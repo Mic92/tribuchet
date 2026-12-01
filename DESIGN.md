@@ -203,7 +203,10 @@ A build with no attach client is kept while no waiting build wants its
 slot, however long. Under demand, one whose clients have
 all been gone 14 s is given up, the one with the least work sunk (its
 run time) first, and no more than the waiting builds can use, counted
-hub-wide (`hub/state/clientless.rs`). None that a worker holds from
+hub-wide (`hub/state/clientless.rs`). One whose clients have been gone
+14 s is given up too, whatever its run time, while as the leader of its
+worker's CPU arbiter (below) it keeps a build with a client frozen, as
+the worker's heartbeat says. None that a worker holds from
 before a hub restart and no dispatch claims is given up: it runs to
 completion.
 

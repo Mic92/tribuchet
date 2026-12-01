@@ -67,15 +67,19 @@ async fn queue(state: &HubState, id: &str, key: &str) -> (Client, Arc<Replay>) {
     (client, replay)
 }
 
-/// The next build the hub assigns `w`.
+/// The next build the hub assigns `w`, within a minute.
 async fn assigned(w: &mut Worker) -> String {
-    loop {
-        match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
-            Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
-            Some(_) => {}
-            None => panic!("the session ended"),
+    let next = async {
+        loop {
+            match w.from_hub.recv().await.map(|m| m.map(|m| m.msg)) {
+                Some(Ok(Some(hub_message::Msg::Assignment(a)))) => return a.build_id,
+                Some(_) => {}
+                None => panic!("the session ended"),
+            }
         }
-    }
+    };
+    let next = timeout(Duration::from_mins(1), next).await;
+    next.expect("no assignment within a minute")
 }
 
 /// The next build the hub tells `w` to cancel.
@@ -231,4 +235,27 @@ async fn a_given_up_build_asked_for_again_ends_its_old_dispatch() {
         matches!(ended, Ok(None | Some(Err(_)))),
         "the given-up dispatch still waits for its result: {ended:?}"
     );
+}
+
+/// A worker of two slots runs j1 and j2; j1's client leaves, and the
+/// worker's heartbeat says its CPU arbiter keeps j2, whose client stays,
+/// frozen behind j1. No build waits, yet the hub gives up j1.
+#[tokio::test(start_paused = true)]
+async fn a_clientless_leader_freezing_a_clients_build_is_given_up() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut w = connect(&state, 2, &[]);
+    let (client, _) = queue(&state, "j1", "k1").await;
+    let _frozen = queue(&state, "j2", "k2").await;
+    ask(&w, 2).await;
+    assert_eq!(assigned(&mut w).await, "j1");
+    assert_eq!(assigned(&mut w).await, "j2");
+    drop(client);
+    let beat = Heartbeat {
+        frozen_keys: vec!["k2".into()],
+        leader_key: Some("k1".into()),
+        ..Default::default()
+    };
+    send(&w, worker_message::Msg::Heartbeat(beat)).await;
+    let given_up = timeout(Duration::from_mins(1), cancelled(&mut w)).await;
+    assert_eq!(given_up.ok().as_deref(), Some("j1"), "the leader was kept");
 }

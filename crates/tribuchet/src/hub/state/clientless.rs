@@ -4,7 +4,10 @@
 //! waits for a slot (queued at the hub, or staged on a worker beyond its
 //! slots), a build whose clients have all been gone FLOOR is given up,
 //! the one with the least work sunk (its run time) first, and no more
-//! than the waiting builds their slots would serve, counted hub-wide. One task decides, every CHECK (decide); a
+//! than the waiting builds their slots would serve, counted hub-wide;
+//! and, whatever its run time, one that as its worker's CPU arbiter's
+//! leader keeps a build with a client frozen (the worker's heartbeat
+//! says which). One task decides, every CHECK (decide); a
 //! build given up has its dispatch's token cancelled, which its
 //! supervision follows. A build a worker holds from before the hub's
 //! restart that no dispatch claims is never given up.
@@ -145,7 +148,20 @@ impl HubState {
         }
         let queued = self.waiting_queued().await;
         let workers = self.worker_caps.lock().unwrap().clone();
+        let frozen_by = self.frozen_by.lock().unwrap().clone();
         let map = self.dispatched();
+        // As its worker's CPU arbiter's leader, it keeps a build with a
+        // client frozen: it goes, whatever its run time.
+        for (s, (leader, frozen)) in &frozen_by {
+            let on = |d: &&Dispatched| d.session == *s && !d.superseded;
+            let mut held = map.values().filter(on).filter(|d| frozen.contains(&d.key));
+            let wanted = held.any(|d| d.replay.clientless().is_none());
+            let lead = map.iter().find(|(_, d)| on(d) && d.key == *leader);
+            if let Some((id, d)) = lead.filter(|(_, d)| wanted && d.open(now).is_some()) {
+                d.given_up.cancel();
+                tracing::info!(id, "a build with no client keeps one with a client frozen");
+            }
+        }
         let next = || {
             let weighed: HashMap<&String, (Duration, Duration)> = map
                 .iter()
