@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -387,6 +388,9 @@ pub(in crate::worker) fn serve_chunks(
     });
 }
 
+/// Numbers the names acked results' dirs move to: each gets its own.
+static ACKED: AtomicU64 = AtomicU64::new(0);
+
 /// Drop a build whose result the hub confirmed: only now is it safe
 /// to forget it, a result merely handed to a dying session would
 /// otherwise be lost and cost a rebuild. Matched by dedupe key (the
@@ -401,7 +405,17 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
         }
     };
     if let Some(e) = removed {
-        remove_build_dir(&e.dir);
+        // Removing files blocks: they move to a name of their own here
+        // and are removed off the session's thread, so the id's path is
+        // free at once. A dir that cannot move is removed here.
+        let n = ACKED.fetch_add(1, Relaxed);
+        let aside = e.dir.with_extension(format!("acked-{n}"));
+        match fs::rename(&e.dir, &aside) {
+            Ok(()) => {
+                tokio::task::spawn_blocking(move || remove_build_dir(&aside));
+            }
+            Err(_) => remove_build_dir(&e.dir),
+        }
         tracing::info!(id = build_id, "build result acknowledged");
     }
 }
