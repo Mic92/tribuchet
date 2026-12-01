@@ -268,12 +268,23 @@ fn a_result_no_session_was_assigned_goes_by_its_age() {
     assert!(!held, "kept with no session");
 }
 
+/// Move the time the result held under "k" was released, if it was,
+/// past the reaper's TTL.
+fn release_long_ago(ctx: &Arc<WorkerCtx>) {
+    let mut map = ctx.resumable.lock().unwrap();
+    let e = map.get_mut("k").unwrap();
+    e.released = e
+        .released
+        .and_then(|r| r.checked_sub(Duration::from_mins(6)));
+}
+
 /// The end of its session ends the keeping, whatever becomes of the
 /// session's sender: here the hub ends the session and the sender
-/// stays open. The result then goes by its age, as before, also when
-/// the loop of the worker's next session goes round.
+/// stays open. The result is kept a TTL on from then, for a hub that
+/// comes back for it, and is gone past that, also when the loop of
+/// the worker's next session goes round.
 #[test]
-fn a_result_goes_by_its_age_once_its_session_returned() {
+fn a_result_is_kept_a_ttl_past_its_session() {
     let state = tempfile::tempdir().unwrap();
     let ctx = holding(state.path());
     let (read, _read) = plain::channel();
@@ -292,50 +303,59 @@ fn a_result_goes_by_its_age_once_its_session_returned() {
     await_delivery(&ctx);
     // The runtime lives on, and with it the hub and the sender.
     let held = held_after_a_heartbeat_and_a_pass(&ctx);
-    assert!(!held, "kept past its session");
+    assert!(held, "reaped as its session returned");
+    release_long_ago(&ctx);
+    let held = held_after_a_heartbeat_and_a_pass(&ctx);
+    assert!(!held, "kept a TTL past its session");
     drop(rt);
 }
 
-/// An awaited result is kept from one pass of the reaper to the next
-/// only while the session loop goes round. With no heartbeat between
-/// two passes, a loop that stands still, it goes by its age.
+/// An awaited result is kept while its session is open, whether or
+/// not the session loop goes round: a loop held up behind bulk still
+/// asks for it.
 #[test]
-fn an_awaited_result_goes_by_its_age_once_the_loop_stands_still() {
+fn an_awaited_result_is_kept_while_the_loop_stands_still() {
     let state = tempfile::tempdir().unwrap();
     let ctx = holding(state.path());
     let _session = assign(&ctx, "b");
     assert!(held_after_a_pass(&ctx), "reaped with its session open");
-    assert!(!held_after_a_pass(&ctx), "kept by a loop standing still");
-}
-
-/// A heartbeat of the session loop between two passes keeps it.
-#[test]
-fn a_heartbeat_keeps_an_awaited_result_for_another_pass() {
-    let state = tempfile::tempdir().unwrap();
-    let ctx = holding(state.path());
-    let _session = assign(&ctx, "b");
-    assert!(held_after_a_pass(&ctx), "reaped with its session open");
-    let held = held_after_a_heartbeat_and_a_pass(&ctx);
-    assert!(held, "reaped though its loop goes round");
+    assert!(held_after_a_pass(&ctx), "reaped by a loop standing still");
 }
 
 /// The hub's Cancel ends the keeping too, also while the loop goes
 /// round: nothing will ask for the result of a build the hub gave up,
-/// and its session may stay open for days.
+/// and its session may stay open for days. It is kept a TTL on.
 #[test]
-fn a_cancelled_result_goes_by_its_age() {
+fn a_cancelled_result_is_kept_a_ttl() {
     let state = tempfile::tempdir().unwrap();
     let ctx = holding(state.path());
     let (tx, _rx) = assign(&ctx, "b");
     cancel(&ctx, &tx);
     let held = held_after_a_heartbeat_and_a_pass(&ctx);
-    assert!(!held, "kept after its Cancel");
+    assert!(held, "reaped as it was cancelled");
+    release_long_ago(&ctx);
+    let held = held_after_a_heartbeat_and_a_pass(&ctx);
+    assert!(!held, "kept a TTL past its Cancel");
+}
+
+/// The end of its session starts the TTL anew for every result held for
+/// it, one a Cancel released before included: a hub that comes back
+/// within it may still adopt the result.
+#[test]
+fn a_session_end_restarts_the_ttl_of_a_cancelled_result() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = holding(state.path());
+    let (tx, _rx) = assign(&ctx, "b");
+    cancel(&ctx, &tx);
+    release_long_ago(&ctx);
+    ResumableBuild::release_held(&ctx, &tx);
+    assert!(held_after_a_pass(&ctx), "reaped as its session ended");
 }
 
 /// A Cancel that reaches the worker before the build finishes counts
-/// for the result too.
+/// for the result too: the run it killed is no result to adopt.
 #[test]
-fn a_result_cancelled_while_it_ran_goes_by_its_age() {
+fn a_result_cancelled_while_it_ran_is_kept_a_ttl() {
     let state = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
     let fin = finished(state.path());
@@ -344,5 +364,8 @@ fn a_result_cancelled_while_it_ran_goes_by_its_age() {
     cancel(&ctx, &tx);
     record_finished(&ctx, "k", fin);
     let held = held_after_a_heartbeat_and_a_pass(&ctx);
-    assert!(!held, "kept after its Cancel");
+    assert!(held, "reaped as it was cancelled");
+    release_long_ago(&ctx);
+    let held = held_after_a_heartbeat_and_a_pass(&ctx);
+    assert!(!held, "kept a TTL past its Cancel");
 }

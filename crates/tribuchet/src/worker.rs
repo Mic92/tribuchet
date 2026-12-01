@@ -161,7 +161,6 @@ impl WorkerCtx {
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 e.awaited = true;
-                e.live = true;
                 if let Some(t) = e.log_tail.take() {
                     // An earlier resume's tailer feeds a dead session.
                     // Only flag it (no join): it may be waiting on the
