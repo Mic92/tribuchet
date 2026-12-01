@@ -3,7 +3,6 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
-use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +14,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
-use super::serve::{compute_recipe, serve_need};
+use super::serve::{Served, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -44,6 +43,8 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) known: Mutex<HashSet<String>>,
     /// What the hub may still send it: its idle slots go into a report.
     admission: Arc<Mutex<Admission>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
 }
 
 impl WorkerSession {
@@ -57,6 +58,7 @@ impl WorkerSession {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
             admission,
+            worker: String::new(),
         }
     }
 
@@ -96,6 +98,8 @@ pub(super) struct Staging<'a> {
     needs: usize,
     chunks: usize,
     summed: bool,
+    /// How its chunks were served, logged with those.
+    served: Arc<Served>,
     first_need: bool,
     report: report::Ticker,
 }
@@ -122,16 +126,9 @@ impl<'a> Staging<'a> {
             needs: 0,
             chunks: 0,
             summed: false,
+            served: Arc::default(),
             first_need: true,
             report: report::Ticker::new(),
-        }
-    }
-
-    /// Log what the Needs were served so far, the first time it is asked.
-    pub(super) fn summarize(&mut self) {
-        if !mem::replace(&mut self.summed, true) {
-            let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-            tracing::info!(id, needs, chunks, "needs served");
         }
     }
 
@@ -222,8 +219,10 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
+        let served = self.served.clone();
         self.serving = Some(Box::pin(async move {
-            let chunks = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
+            let to = (sess, &*served);
+            let chunks = serve_need(cache, job, &sent, needed, &out_tx, to).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {

@@ -337,7 +337,9 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::of(admission.clone()));
+    let mut sess = WorkerSession::of(admission.clone());
+    sess.worker.clone_from(&register.worker_name);
+    let sess = Arc::new(sess);
 
     'outer: loop {
         let job = loop {

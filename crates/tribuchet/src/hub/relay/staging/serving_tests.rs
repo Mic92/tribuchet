@@ -1,5 +1,6 @@
 //! Chunk serving of several builds on one worker session.
 
+use std::fs;
 use std::ops::Range;
 use std::panic::catch_unwind;
 use std::time::Duration;
@@ -8,13 +9,13 @@ use futures_util::future::join_all;
 use prost::Message as _;
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
-use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 
 use super::tests::{info, test_job};
 use super::*;
 use crate::hub::relay::run_job;
-use crate::hub::{Router, route_loop, testlog};
-use crate::proto::WorkerMessage;
+use crate::hub::{Router, route_loop, testlog, worker_loop};
+use crate::proto::{BuildResult, Register, WorkerMessage, worker_message};
 
 fn job_with_id(id: &str) -> Job {
     Job {
@@ -168,9 +169,12 @@ async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
     assert!(line.contains("chunks=10"), "{line}");
 }
 
-/// A Need that fails is in neither sum: the worker is gone before the
-/// Need's first frame, and the staging's INFO line carries zeros.
-#[tokio::test]
+/// A Need that fails is in neither count, needs or chunks: the worker
+/// takes the first of its five one-byte frames and is gone a second
+/// later. What it got as far as that counts: five chunks planned, two
+/// frames handed to a send, none of the cached manifest served whole;
+/// its time is not in serve_us, which counts whole Needs only.
+#[tokio::test(start_paused = true)]
 async fn a_need_that_fails_is_not_in_the_sums() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
@@ -179,12 +183,147 @@ async fn a_need_that_fails_is_not_in_the_sums() {
     let mut staging = staged(&state, &job, &sess, path, 0..5).await;
     let (out_tx, out_rx) = mpsc::channel(1);
     need_all(&mut staging, &out_tx).await;
-    drop(out_rx);
-    staging.progress(&out_tx).await.unwrap_err();
+    let gone = async move {
+        sleep(Duration::from_secs(1)).await;
+        drop(out_rx);
+    };
+    let (r, ()) = tokio::join!(staging.progress(&out_tx), gone);
+    r.unwrap_err();
     drop(staging);
     let line = testlog::line("needs served");
     assert!(line.contains("needs=0 chunks=0"), "{line}");
     assert!(line.contains(" INFO "), "{line}");
+    let fields = ["cached=0", "plain_bytes=5", "wire_bytes=2", "serve_us=0"];
+    for field in fields {
+        assert!(line.contains(field), "{field} missing from {line}");
+    }
+}
+
+/// The plaintext size of a cached chunk in its recipe.
+const CHUNK: u64 = 1000;
+
+/// The bytes of a chunk frame the worker got.
+fn frame_bytes(m: Option<Result<HubMessage, Status>>) -> usize {
+    match m.unwrap().unwrap().msg {
+        Some(hub_message::Msg::Chunk(c)) => c.zstd.len(),
+        _ => 0,
+    }
+}
+
+/// One Need asks for two chunks the cache holds, one of them twice in
+/// its recipe (its plaintext counts once), and for a path the cache
+/// lacks, repacked. The wire bytes are those of the frames the worker
+/// got; the worker reads its first frame a second late, and serving
+/// waits for it.
+#[tokio::test(start_paused = true)]
+async fn a_staging_logs_how_its_chunks_were_served() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let job = test_job();
+    let mut sess = WorkerSession::new();
+    sess.worker = "w1".into();
+    let cache = state.chunks.clone();
+    spawn_blocking(move || {
+        for h in [[0; 32], [1; 32]] {
+            cache.admit(h, &[h[0]]).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let cached = vec![([0; 32], CHUNK), ([1; 32], CHUNK), ([0; 32], CHUNK)];
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f");
+    fs::write(&file, b"repacked from its path").unwrap();
+    let file = file.to_str().unwrap();
+    let repacked = compute_recipe(&state.chunks, file, &[]).await.unwrap();
+    let mut staging = Staging::new(&state, &job, &sess);
+    let cached_path = "/nix/store/00000000000000000000000000000000-x";
+    let sent = [(cached_path, Arc::new(cached)), (file, repacked.clone())];
+    for (path, recipe) in sent {
+        staging.sent.push(Arc::new((info(path, &[]), recipe)));
+    }
+    let hashes = staging.sent.iter().flat_map(|e| e.1.iter());
+    let need = Need {
+        build_id: job.id.clone(),
+        paths: vec![],
+        hashes: hashes.flat_map(|(h, _)| *h).collect(),
+    };
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    staging.handle_need(need, &out_tx).await.unwrap();
+    let reads = Instant::now() + Duration::from_secs(1);
+    let mut wire = 0;
+    while staging.busy() {
+        tokio::select! {
+            r = staging.progress(&out_tx) => r.unwrap(),
+            m = async { sleep_until(reads).await; out_rx.recv().await } => {
+                wire += frame_bytes(m);
+            }
+        }
+    }
+    while let Ok(m) = out_rx.try_recv() {
+        wire += frame_bytes(Some(m));
+    }
+    drop(staging);
+    let plain = 2 * CHUNK + repacked.iter().map(|(_, size)| size).sum::<u64>();
+    let line = testlog::line("needs served");
+    let fields = [
+        r#"worker="w1""#.to_owned(),
+        "cached=2".to_owned(),
+        format!("repacked={}", repacked.len()),
+        format!("plain_bytes={plain}"),
+        format!("wire_bytes={wire}"),
+    ];
+    for field in fields {
+        assert!(line.contains(&field), "{field} missing from {line}");
+    }
+    let serve_us = line.split("serve_us=").nth(1).unwrap();
+    let serve_us: u64 = serve_us.split(' ').next().unwrap().parse().unwrap();
+    assert!(
+        serve_us >= 1_000_000,
+        "served before the worker read: {line}"
+    );
+}
+
+/// The line names the worker as it registered with the session. It
+/// holds the build's key, so the hub assigns it unasked; its failed
+/// result ends the build, and the session ends as the worker leaves.
+#[tokio::test(start_paused = true)]
+async fn the_needs_served_line_names_the_sessions_worker() {
+    testlog::capture();
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let job = test_job();
+    let mut client = job.replay.subscribe().await;
+    let register = Register {
+        worker_name: "w1".into(),
+        resumable_keys: vec![job.key.clone()],
+        ..Default::default()
+    };
+    state.queue.lock().await.push_back(job);
+    let (out_tx, mut from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    tokio::spawn(worker_loop(state, register, out_tx, in_rx));
+    let session = async {
+        let assigned = from_hub.recv().await.expect("the session ended");
+        let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {
+            panic!("the hub's first message is not the assignment");
+        };
+        let result = BuildResult {
+            build_id: a.build_id,
+            exit_code: 1,
+            ..Default::default()
+        };
+        let msg = Some(worker_message::Msg::Result(result));
+        to_hub.send(WorkerMessage { msg }).await.unwrap();
+        while client.recv().await.is_some() {}
+        drop(to_hub);
+        while from_hub.recv().await.is_some() {}
+    };
+    // Paused time: the bound is reached only once nothing can move.
+    timeout(Duration::from_secs(3600), session)
+        .await
+        .expect("the session never ended");
+    let line = testlog::line("needs served");
+    assert!(line.contains(r#"worker="w1""#), "{line}");
 }
 
 /// A worker message as it comes off the wire with arm 9 of its oneof
