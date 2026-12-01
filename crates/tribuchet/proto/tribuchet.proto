@@ -128,6 +128,11 @@ message Heartbeat {
   double load1 = 2;
   // Current Register.resumable_keys. Keys not listed are no longer held.
   repeated string resumable_keys = 3;
+  // The dedupe keys of the builds the worker's CPU arbiter holds frozen,
+  // and of the build it lets run meanwhile, its leader; none, and unset,
+  // with none frozen, and from workers predating the fields.
+  repeated string frozen_keys = 5;
+  optional string leader_key = 6;
 }
 
 message BuildAssignment {

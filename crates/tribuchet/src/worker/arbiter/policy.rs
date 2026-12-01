@@ -148,6 +148,11 @@ impl Policy {
             .map(|b| Action::Freeze(b.key.to_owned()))
             .collect()
     }
+
+    /// The leader keeping every CPU busy at the last sample, if one did.
+    pub(super) fn leader(&self) -> Option<&str> {
+        self.saturated.as_ref().map(|(k, _)| k.as_str())
+    }
 }
 
 #[cfg(test)]

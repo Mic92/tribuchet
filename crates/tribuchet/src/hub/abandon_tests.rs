@@ -9,11 +9,11 @@ use tokio::time::timeout;
 use tonic::Status;
 
 use super::relay::{CANCEL_GRACE, KEEP, WorkerSession, given_up, run_job};
-use super::state::{HubState, Job, Replay, WorkerCaps};
+use super::state::{HubState, Inflight, Job, Replay, WorkerCaps};
 use super::worker_loop;
 use crate::proto::{
-    BuildRequest, CancelBuild, HubMessage, Register, RequestJob, SystemCaps, WorkerMessage,
-    hub_message, worker_message,
+    BuildRequest, CancelBuild, Heartbeat, HubMessage, Register, RequestJob, SystemCaps,
+    WorkerMessage, hub_message, worker_message,
 };
 
 fn job(replay: Arc<Replay>) -> Job {
@@ -216,4 +216,112 @@ async fn waits_for_a_session_exactly_what_take_job_would_hand_it() {
     check(&state, &caps, 2, true, "a key the session itself holds").await;
     drop(client);
     check(&state, &caps, 2, false, "a build with no client").await;
+}
+
+/// Builds j1 and j2 go to one session, j1's client leaves, and the
+/// worker's heartbeat says its CPU arbiter holds `frozen` frozen behind
+/// `leader`, or, unless `own`, another worker's heartbeat does; j2's
+/// client stays if `stays`. Whether the hub cancels j1 within a minute
+/// of the paused clock, well inside the keep.
+async fn cancelled_as_leader(leader: &str, frozen: &str, stays: bool, own: bool) -> bool {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut clients = Vec::new();
+    for (id, key) in [("j1", "k1"), ("j2", "k2")] {
+        let replay = Arc::new(Replay::default());
+        clients.push(replay.subscribe().await);
+        let listing = Inflight::list(&state.inflight, key, Vec::new(), &replay);
+        let j = Job {
+            id: id.into(),
+            key: key.into(),
+            listing: Mutex::new(listing),
+            ..job(replay)
+        };
+        state.queue.lock().await.push_back(j);
+    }
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let register = Register {
+        caps: vec![SystemCaps::default()],
+        ..Default::default()
+    };
+    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let send = |msg| WorkerMessage { msg: Some(msg) };
+    let slots = worker_message::Msg::RequestJob(RequestJob { capacity: 2 });
+    in_tx.send(send(slots)).await.unwrap();
+    let mut assigned = 0;
+    while assigned < 2 {
+        let m = out_rx.recv().await.expect("the session ended").unwrap();
+        if let Some(hub_message::Msg::Assignment(_)) = m.msg {
+            assigned += 1;
+        }
+    }
+    let j2 = clients.pop().unwrap();
+    if !stays {
+        drop(j2);
+    }
+    drop(clients);
+    if own {
+        let beat = Heartbeat {
+            frozen_keys: vec![frozen.into()],
+            leader_key: Some(leader.into()),
+            ..Default::default()
+        };
+        let beat = send(worker_message::Msg::Heartbeat(beat));
+        in_tx.send(beat).await.unwrap();
+    } else {
+        let said = (leader.to_owned(), vec![frozen.to_owned()]);
+        state.frozen_by.lock().unwrap().insert(u64::MAX, said);
+    }
+    let cancel = timeout(Duration::from_mins(1), first_cancel(&mut out_rx)).await;
+    matches!(&cancel, Ok(Some(c)) if c.build_id == "j1")
+}
+
+/// What a worker's heartbeat said of its CPU arbiter is kept for its
+/// session and forgotten with it.
+#[tokio::test(start_paused = true)]
+async fn what_a_session_holds_frozen_is_forgotten_with_it() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let register = Register {
+        caps: vec![SystemCaps::default()],
+        ..Default::default()
+    };
+    let session = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let beat = Heartbeat {
+        frozen_keys: vec!["k2".into()],
+        leader_key: Some("k1".into()),
+        ..Default::default()
+    };
+    let beat = worker_message::Msg::Heartbeat(beat);
+    let beat = WorkerMessage { msg: Some(beat) };
+    in_tx.send(beat).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let kept = state.frozen_by.lock().unwrap().len();
+    assert_eq!(kept, 1, "the heartbeat's leader was not kept");
+    drop(in_tx);
+    session.await.unwrap();
+    let left = state.frozen_by.lock().unwrap().len();
+    assert_eq!(left, 0, "kept after its session ended");
+}
+
+/// A build whose clients left is given up past the grace when it leads
+/// its worker's CPU arbiter while a build with a client is held frozen;
+/// not as a follower, behind another leader, when what it holds frozen
+/// has no client, nor by another worker's heartbeat.
+#[tokio::test(start_paused = true)]
+async fn a_leader_whose_clients_left_is_cancelled_while_it_holds_a_client_frozen() {
+    for (leader, frozen, stays, own, expect) in [
+        ("k1", "k2", true, true, true),
+        ("k2", "k1", true, true, false),
+        ("k0", "k2", true, true, false),
+        ("k1", "k2", false, true, false),
+        ("k1", "k2", true, false, false),
+    ] {
+        let got = cancelled_as_leader(leader, frozen, stays, own).await;
+        assert_eq!(
+            got, expect,
+            "leader {leader}, frozen {frozen}, client stays: {stays}, own: {own}"
+        );
+    }
 }

@@ -38,6 +38,8 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) known: Mutex<HashSet<String>>,
     /// A client's queued build waits for a slot of this session.
     pub(in crate::hub) wanted: AtomicBool,
+    /// The worker's id, keying what its heartbeats said.
+    pub(in crate::hub) worker_id: Option<u64>,
 }
 
 impl WorkerSession {
@@ -46,6 +48,7 @@ impl WorkerSession {
             serving: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
             wanted: AtomicBool::new(false),
+            worker_id: None,
         }
     }
 }

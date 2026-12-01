@@ -39,6 +39,34 @@ pub(super) fn given_up(gone: Duration, wanted: bool) -> bool {
     gone > CANCEL_GRACE && (wanted || gone > KEEP)
 }
 
+impl WorkerSession {
+    /// Whether this session's build keyed `key`, its clients gone, is
+    /// wanted given up past the grace: a client's queued build waits for
+    /// a slot here, or, by this worker's last heartbeat, it leads its CPU
+    /// arbiter while a build with a client is held frozen.
+    async fn wants_gone(&self, state: &HubState, key: &str) -> bool {
+        if self.wanted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let frozen: Vec<Arc<Replay>> = {
+            let frozen_by = state.frozen_by.lock().unwrap();
+            let inflight = state.inflight.lock().unwrap();
+            let own = self.worker_id.and_then(|w| frozen_by.get(&w));
+            own.filter(|(leader, _)| leader == key)
+                .into_iter()
+                .flat_map(|(_, keys)| keys)
+                .filter_map(|k| inflight.by_key.get(k).cloned())
+                .collect()
+        };
+        for replay in frozen {
+            if replay.has_subscribers().await {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     msg: hub_message::Msg,
@@ -104,7 +132,7 @@ pub(super) async fn run_job(
                     abandoned_since = None;
                 } else if given_up(
                     abandoned_since.get_or_insert_with(Instant::now).elapsed(),
-                    sess.wanted.load(Ordering::Relaxed),
+                    sess.wants_gone(state, &job.key).await,
                 ) {
                     tracing::info!(id = job.id, "no attach client left; cancelling build");
                     job.unlist();
