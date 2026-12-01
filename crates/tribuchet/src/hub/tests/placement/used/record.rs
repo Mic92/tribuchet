@@ -99,7 +99,7 @@ async fn a_dispatch_and_its_result_are_rows_naming_the_build() {
     assert_eq!(values(&path, sql), ran);
 }
 
-/// A run that failed is a row too, and teaches the next hub nothing.
+/// A run that failed is a row too, and teaches the next hub no cores.
 #[tokio::test(start_paused = true)]
 async fn a_run_that_failed_is_in_the_record_and_teaches_nothing() {
     let (rows, expects) = recorded(1).await;

@@ -141,7 +141,7 @@ fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
 /// A hub's stop commits the rows queued, and the hub that opens the
 /// record next expects what the first learned: the fold of the rows
 /// is what `Used::learn` took from the results as they came. A run
-/// that failed is a row too and teaches nothing. The file was there
+/// that failed is a row too and teaches no cores. The file was there
 /// and empty, in a directory there too.
 #[test]
 fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
@@ -318,8 +318,8 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
 }
 
 /// The next hub expects what this one learned: from every result, its
-/// peak too, one frozen, one killed for memory and one declaring
-/// big-parallel.
+/// peak too, one frozen, one killed for memory, one failed and one
+/// declaring big-parallel.
 #[test]
 fn the_fold_learns_what_the_hub_learned_live() {
     let (_dir, path) = nowhere();
@@ -358,6 +358,8 @@ fn the_fold_learns_what_the_hub_learned_live() {
         assert_eq!(folded.expected(req), used.expected(req));
     }
     assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
+    let failed = folded.expected(&named("other-1.0"));
+    assert_eq!(failed.level.name(), "key", "a failed run's peak");
 }
 
 /// A result whose name cannot be read is a row, its name '', and the

@@ -86,8 +86,8 @@ fn a_name_without_a_succeeded_run_takes_its_class_cores() {
 
 /// A run killed for memory teaches its peak, a bound below what its
 /// build needed, and no timing; it is counted. A run that failed
-/// otherwise teaches nothing. The seconds are the median of those of
-/// the runs that succeeded.
+/// otherwise teaches its peak too, uncounted. The seconds are the
+/// median of those of the runs that succeeded.
 #[test]
 fn a_run_killed_for_memory_teaches_its_peak_and_counts() {
     let (used, hello) = (Used::default(), named("hello-2.12"));
@@ -101,7 +101,7 @@ fn a_run_killed_for_memory_teaches_its_peak_and_counts() {
     };
     used.result(&hello, 137, &killed);
     let e = used.expected(&hello);
-    assert_eq!((e.milli, e.bytes, e.oom), (2000, 9 * GIB, 1));
+    assert_eq!((e.milli, e.bytes, e.oom), (2000, 30 * GIB, 1));
     assert_eq!(e.secs, Some(25.0));
 }
 
@@ -136,7 +136,7 @@ fn a_build_without_a_name_teaches_its_class() {
 
 /// A name keeps one window of its last eight runs for its memory and
 /// its cores alike: eight runs killed for memory push its one success
-/// out, and it takes its class's cores, with no seconds.
+/// out; with no success it takes its class's cores and seconds.
 #[test]
 fn eight_runs_killed_for_memory_push_a_success_out() {
     let (used, hello) = (Used::default(), named("hello-2.12"));
@@ -152,5 +152,6 @@ fn eight_runs_killed_for_memory_push_a_success_out() {
     assert_eq!(used.expected(&hello).milli, 4000, "seven kept it");
     used.result(&hello, 137, &killed);
     let e = used.expected(&hello);
-    assert_eq!((e.milli, e.secs, e.bytes, e.oom), (3000, None, 3 * GIB, 8));
+    assert_eq!((e.milli, e.bytes, e.oom), (3000, 3 * GIB, 8));
+    assert_eq!(e.secs, Some(5.5), "its class's seconds");
 }

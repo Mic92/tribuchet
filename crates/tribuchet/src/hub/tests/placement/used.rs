@@ -1,5 +1,6 @@
 use super::*;
 
+mod censored;
 mod levels;
 mod memory;
 mod record;
@@ -287,7 +288,7 @@ async fn a_session_weighs_the_cores_builds_of_its_builds_names_used() {
     assert!(kept.is_some(), "left to one build of 8 cores, not two of 1");
 }
 
-/// A build that failed teaches nothing: the next of its name weighs
+/// A build that failed teaches no cores: the next of its name weighs
 /// one core, as a name never seen, and s leaves the third build to m.
 #[tokio::test(start_paused = true)]
 async fn a_failed_run_teaches_nothing() {
