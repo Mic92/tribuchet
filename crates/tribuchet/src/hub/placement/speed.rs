@@ -72,12 +72,20 @@ impl Speed {
     /// The seconds a build of `name` runs on a worker of factor 1: the
     /// median over its runs of the seconds times the worker's factor.
     pub(super) fn unit(&self, name: &str) -> Option<f64> {
-        let factor = |worker: u16| self.fit().get(usize::from(worker)).map_or(1.0, |x| x.exp());
         let runs = self.runs.get(name)?;
-        let mut secs: Vec<f64> = runs.iter().map(|(on, secs)| secs * factor(*on)).collect();
+        let mut secs: Vec<f64> = runs
+            .iter()
+            .map(|(on, secs)| secs * self.factor(*on))
+            .collect();
         secs.sort_by(f64::total_cmp);
         let middle = (secs[(secs.len() - 1) / 2], secs[secs.len() / 2]);
         Some(f64::midpoint(middle.0, middle.1))
+    }
+
+    /// The factor of the worker of index `worker` by the fit: 1 for
+    /// one the fit does not hold yet.
+    pub(super) fn factor(&self, worker: u16) -> f64 {
+        self.fit().get(usize::from(worker)).map_or(1.0, |x| x.exp())
     }
 
     /// The index of worker `name`, added if new.

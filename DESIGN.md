@@ -63,7 +63,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    counted. With nothing learned (a name never seen, a restarted hub,
    an input the hub did not build) builds are taken in the order they
    entered the queue. A later build goes before an earlier one only if
-   it enters within the difference of their learned times.
+   it enters within the difference of their learned times. A running
+   time here is the build's on a worker of speed factor 1.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks

@@ -64,10 +64,6 @@ impl Used {
         let (Some(key), Some(milli)) = (key(req), milli) else {
             return;
         };
-        let outputs = req.outputs.values().cloned().collect();
-        let mut follows = self.follows.lock().unwrap();
-        follows.learn(&key, usage.wall_ms, outputs, &req.input_paths);
-        drop(follows);
         let mut cores = self.cores.lock().unwrap();
         let runs = cores.entry(key).or_default();
         if runs.len() == WINDOW {
@@ -78,8 +74,9 @@ impl Used {
 
     /// A run that succeeded on the worker named `on`, where the worker
     /// told what it used: its cores are learned and its running
-    /// seconds kept, and one whose dispatch was quiet is compared with
-    /// the name's runs on other workers.
+    /// seconds kept, one whose dispatch was quiet is compared with the
+    /// name's runs on other workers, and what follows a build is
+    /// learned from it.
     pub(in crate::hub) fn ran(
         &self,
         req: &BuildRequest,
@@ -101,6 +98,14 @@ impl Used {
         if quiet {
             speed.learn(&key, worker, secs);
         }
+        // A path is the builds' on it, in a worker of factor 1's time:
+        // not longer for having run on slow workers.
+        let unit = Duration::try_from_secs_f64(secs * speed.factor(worker));
+        drop(speed);
+        let ms = unit.ok().and_then(|d| u64::try_from(d.as_millis()).ok());
+        let outputs = req.outputs.values().cloned().collect();
+        let mut follows = self.follows.lock().unwrap();
+        follows.learn(&key, ms.unwrap_or(u64::MAX), outputs, &req.input_paths);
     }
 
     /// The seconds a build runs on a worker of factor 1, where builds
