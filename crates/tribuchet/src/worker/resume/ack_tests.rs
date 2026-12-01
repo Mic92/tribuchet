@@ -87,3 +87,32 @@ fn a_dir_that_cannot_be_moved_is_removed_at_once() {
         assert_eq!(trees(&ctx), 0, "a dir that could not be moved was left");
     });
 }
+
+/// An ack while a delivery or a chunk request reads the result keeps its
+/// key and files; the reaper ends them once nothing reads them.
+#[test]
+fn an_ack_while_the_result_is_read_keeps_it() {
+    one_blocking_thread().block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let dir = finished(&ctx, 32);
+        let held = |ctx: &WorkerCtx| ctx.resumable.lock().unwrap().contains_key("k");
+        let delivering = |on| {
+            let mut map = ctx.resumable.lock().unwrap();
+            map.get_mut("k").unwrap().delivering = on;
+        };
+
+        delivering(true);
+        ack_delivery(&ctx, "k", "");
+        assert!(held(&ctx), "a delivery's result went");
+        delivering(false);
+        // What a chunk request holds while it reads (serve_chunks).
+        let read = ctx.resumable.lock().unwrap()["k"].finished.clone();
+        ack_delivery(&ctx, "k", "");
+        assert!(held(&ctx), "a chunk request's result went");
+        assert!(dir.exists(), "its files went");
+        drop(read);
+        ack_delivery(&ctx, "k", "");
+        assert!(!held(&ctx), "a result nothing reads was kept");
+    });
+}

@@ -400,7 +400,10 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     let removed = {
         let mut map = ctx.resumable.lock().unwrap();
         match map.get(key) {
-            Some(e) if e.finished.is_some() => map.remove(key),
+            // A delivery or a chunk request reading the result keeps it:
+            // the reaper ends it once nothing does.
+            Some(e) if e.delivering => None,
+            Some(e) if e.finished.as_ref().map(Arc::strong_count) == Some(1) => map.remove(key),
             _ => None,
         }
     };
