@@ -167,8 +167,8 @@ async fn a_build_whose_result_is_gone_is_a_loss_in_transport() {
 }
 
 /// Only ResultGone is the loss of a run. A failed build where a chunk
-/// is due (the answer of a worker that predates ResultGone, and this
-/// one's to a request at fault) fails the build, as before.
+/// is due (the answer of a worker that predates ResultGone) fails the
+/// build, as before.
 #[tokio::test(start_paused = true)]
 async fn a_failed_build_where_a_chunk_is_due_still_fails_the_build() {
     let failed = |build_id| {

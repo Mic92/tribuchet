@@ -392,10 +392,10 @@ pub(in crate::worker) fn serve_chunks(
 }
 
 /// Send the chunks of `held`, or ResultGone where there is no result
-/// or its frames cannot be read. A result that cannot be read is
-/// forgotten first, so no later assignment of its key adopts it again.
-/// Any other failure leaves the result and is answered as a failed
-/// build, as before.
+/// or it cannot be served (its frames unreadable, a hash outside its
+/// recipes). A result that cannot be served is forgotten first, so no
+/// later assignment of its key adopts it again. One whose session
+/// closed meanwhile stays, for the next.
 fn answer_need(
     ctx: &WorkerCtx,
     held: Option<(String, Arc<FinishedBuild>)>,
@@ -407,23 +407,12 @@ fn answer_need(
         let res = parse_hashes(hashes)
             .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), out_tx));
         match res {
-            Ok(()) => return,
-            Err(Error::Io(e)) => {
-                tracing::warn!(id = build_id, "sending output chunks failed: {e}");
-                forget(ctx, &key, &fin);
-            }
-            // The request is at fault, or the session closed: the
-            // result is sound and stays, answered as before.
+            // A closed session: the result stays for the next.
+            Ok(()) | Err(Error::Send(_)) => return,
             Err(e) => {
                 let err = chain(&e);
                 tracing::warn!(id = build_id, "sending output chunks failed: {err}");
-                let _ = out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
-                    build_id,
-                    exit_code: 1,
-                    error: format!("worker could not serve output chunks: {err}"),
-                    ..Default::default()
-                })));
-                return;
+                forget(ctx, &key, &fin);
             }
         }
     } else {

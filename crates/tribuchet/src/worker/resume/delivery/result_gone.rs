@@ -100,19 +100,18 @@ fn forgetting_a_result_leaves_a_later_one_of_its_key() {
     assert!(dir.exists(), "its build dir is gone");
 }
 
-/// A request for a hash outside the result's recipes says nothing
-/// against the result: it stays, and the answer is the failed build it
-/// was before.
+/// A request for a hash outside the result's recipes cannot be served
+/// either. It is answered ResultGone, not as a failed build, which
+/// would fail a build that succeeded, and the result is dropped first.
 #[tokio::test]
-async fn a_request_at_fault_leaves_the_result() {
+async fn a_request_it_cannot_serve_is_answered_result_gone() {
     let state = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
     let dir = hold_result(&ctx, state.path());
     fs::write(dir.join("frames"), [0]).unwrap();
-    let sent = answer(&ctx, &[8; 32]).await;
-    assert!(ctx.resumable.lock().unwrap().contains_key("k"), "dropped");
-    let failed = matches!(&sent, Some(worker_message::Msg::Result(r)) if r.exit_code == 1);
-    assert!(failed, "{sent:?}");
+    assert_eq!(answer(&ctx, &[8; 32]).await, Some(gone()));
+    assert!(ctx.resumable.lock().unwrap().is_empty(), "still held");
+    assert!(!dir.exists(), "its build dir is left");
 }
 
 /// So is a result whose frames file opens and is too short: there the
