@@ -58,10 +58,10 @@ async fn an_assignment_never_sent_fails_no_build_at_the_cap() {
 }
 
 /// A build the hub cannot prepare for a live session (its daemon does
-/// not answer) is still counted: uncounted, the hub would requeue it
-/// with no end and no worker's part in it.
+/// not answer) is the hub's own failure, no loss of the worker's: it
+/// fails at once, neither counted nor requeued.
 #[tokio::test]
-async fn an_assignment_the_hub_cannot_prepare_is_still_counted() {
+async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = HubState::for_test(Duration::from_secs(30));
     state.daemon_pool = harmonia_store_remote::ConnectionPool::new(
@@ -75,19 +75,17 @@ async fn an_assignment_the_hub_cannot_prepare_is_still_counted() {
         .store_recipe(input.clone(), vec![], Arc::default());
     let live = register(&state, "w2", &[]);
     let replay = Arc::new(Replay::default());
-    let _client = replay.subscribe().await;
+    let mut client = replay.subscribe().await;
     let mut job = job(1, replay);
     job.req.input_paths = vec![input];
-    for n in 0..=MAX_JOB_ATTEMPTS {
-        let router = Router::default();
-        let in_rx = router.register(&job.id);
-        let (out_tx, _out_rx) = mpsc::channel(64);
-        let sess = Arc::new(WorkerSession::new());
-        let session = (live.id, live.caps.name.clone());
-        supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
-        let requeued = state.take_job(&caps("w2"), live.id).await;
-        assert_eq!(requeued.is_some(), n < MAX_JOB_ATTEMPTS, "failure {n}");
-        let Some(back) = requeued else { break };
-        job = back;
-    }
+    let router = Router::default();
+    let in_rx = router.register(&job.id);
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new());
+    let session = (live.id, live.caps.name.clone());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
+    let requeued = state.take_job(&caps("w2"), live.id).await;
+    assert!(requeued.is_none(), "requeued after the hub's own failure");
+    let ev = client.recv().await.unwrap().unwrap().event;
+    assert!(matches!(ev, Some(attach_event::Event::Error(_))), "{ev:?}");
 }

@@ -395,14 +395,16 @@ async fn supervise_job(
         return;
     };
     let err = chain(&err);
-    // Neither a dead session nor a failure before the worker saw the
-    // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
+    // A dead session is no build verdict: requeue so this worker (by
+    // dedupe key) or another one picks it up. A live session's error is
+    // the hub's own: one before the send, the hub failing to prepare the
+    // assignment (an input it lacks, or its daemon refused), is never
+    // the worker's loss, and fails the build at once.
     let session_dead = router.is_closed() || out_tx.is_closed();
     // A session that died before the assignment was sent lost nothing
     // its worker ever had: that requeue is not counted.
     let counted = dispatched || !session_dead;
-    if !counted || ((session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS) {
+    if !counted || (session_dead && job.attempts < MAX_JOB_ATTEMPTS) {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         job.attempts += u32::from(counted);
