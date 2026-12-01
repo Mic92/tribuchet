@@ -29,8 +29,8 @@ and owns transfer, scheduling and execution itself.
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
   kill in-flight builds. A build whose `nix build` goes away is
-  cancelled once another queued build waits for its slot, or after
-  five minutes; a client that asks again before that joins it.
+  cancelled once another build waits for its slot; a client that asks
+  again before that joins it.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.

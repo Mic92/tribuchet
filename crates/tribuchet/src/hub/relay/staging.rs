@@ -4,7 +4,6 @@
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
@@ -36,8 +35,6 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) serving: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
-    /// A client's queued build waits for a slot of this session.
-    pub(in crate::hub) wanted: AtomicBool,
 }
 
 impl WorkerSession {
@@ -45,7 +42,6 @@ impl WorkerSession {
         Self {
             serving: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
-            wanted: AtomicBool::new(false),
         }
     }
 }

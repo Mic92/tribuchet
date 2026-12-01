@@ -20,6 +20,8 @@ use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/clientless.rs"]
+pub(super) mod clientless;
 #[path = "state/demand.rs"]
 mod demand;
 #[path = "state/inflight.rs"]
@@ -106,6 +108,7 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    pub(super) clientless: clientless::Clientless,
 }
 
 #[derive(Clone)]
@@ -191,6 +194,7 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            clientless: clientless::Clientless::default(),
         }
     }
 

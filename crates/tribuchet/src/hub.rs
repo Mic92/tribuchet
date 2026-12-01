@@ -29,6 +29,8 @@ use crate::proto::{
 #[cfg(test)]
 mod abandon_tests;
 mod chunkcache;
+#[cfg(test)]
+mod clientless_tests;
 mod metrics;
 mod relay;
 mod serve;
@@ -283,6 +285,10 @@ async fn worker_loop(
     // The worker's last declared free capacity, decremented per
     // dispatch until its next declaration replaces it.
     let capacity = Arc::new(AtomicU32::new(0));
+    // Read by the clientless decider: a session with a free slot takes
+    // a build it serves, which then waits for no other's slot.
+    let free = &state.clientless.free;
+    free.lock().unwrap().insert(worker_id, capacity.clone());
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -293,24 +299,20 @@ async fn worker_loop(
     let sess = Arc::new(WorkerSession::new());
 
     'outer: loop {
-        let job = loop {
+        let (job, resumed) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(worker_id).await {
-                break job;
+                break (job, true);
             }
             if capacity.load(Ordering::SeqCst) > 0
                 && let Some(job) = state.take_job(&caps, worker_id).await
             {
                 capacity.fetch_sub(1, Ordering::SeqCst);
-                break job;
+                break (job, false);
             }
-            // Took nothing: whether a client's build waits here decides
-            // if this session's builds with no client are given up.
-            sess.wanted
-                .store(state.waits(&caps, worker_id).await, Ordering::Relaxed);
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
             tokio::select! {
@@ -341,17 +343,21 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
+            (worker_id, resumed),
         ));
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
     router.close_all();
+    state.clientless.free.lock().unwrap().remove(&worker_id);
     drop(caps_guard);
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
 /// Run one dispatched job and settle it: finish, requeue or fail.
+/// `session`: the worker session's id, and whether it took the job back
+/// by key.
 async fn supervise_job(
     state: Arc<HubState>,
     job: Job,
@@ -359,10 +365,14 @@ async fn supervise_job(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    session: (u64, bool),
 ) {
     let _running = state.metrics.running(&job.req.system);
+    let listed = state.list_dispatch(&job, session.0, session.1);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    // Before a requeue lists the build again elsewhere.
+    drop(listed);
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
