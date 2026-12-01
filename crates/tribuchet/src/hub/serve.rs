@@ -21,7 +21,7 @@ use super::chunkcache::ChunkCache;
 use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
-use super::{PeerAuth, WorkerSvc};
+use super::{PeerAuth, Pending, WorkerSvc};
 use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
@@ -180,6 +180,7 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
             WorkerHubServer::new(WorkerSvc {
                 state: state.clone(),
                 auth: Arc::new(peer_auth),
+                pending: Pending::default(),
             })
             .max_decoding_message_size(MAX_MSG_SIZE)
             .max_encoding_message_size(MAX_MSG_SIZE),

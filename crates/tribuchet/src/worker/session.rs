@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Streaming;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::build::{ActiveBuild, StagingStatus, Wake, validate_assignment};
@@ -43,20 +45,29 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             ));
         endpoint = endpoint.tls_config(tls)?;
     }
-    let channel = endpoint
-        // Detect a silently dead hub connection instead of waiting on a
-        // half-open TCP session forever.
-        .http2_keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(20))
-        .keep_alive_while_idle(true)
-        .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
-        .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
-        .connect()
-        .await
-        .map_err(err_ctx("connecting to hub"))?;
-    let mut client = WorkerHubClient::new(channel)
-        .max_decoding_message_size(MAX_MSG_SIZE)
-        .max_encoding_message_size(MAX_MSG_SIZE);
+    // Control and bulk each on a connection of its own, so that no chunk
+    // is queued ahead of control in a send buffer.
+    let connect = async |endpoint: Endpoint| {
+        let channel = endpoint
+            // Detect a silently dead hub connection instead of waiting on a
+            // half-open TCP session forever.
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(true)
+            .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
+            .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
+            .connect()
+            .await
+            .map_err(err_ctx("connecting to hub"))?;
+        Ok::<_, Error>(
+            WorkerHubClient::new(channel)
+                .max_decoding_message_size(MAX_MSG_SIZE)
+                .max_encoding_message_size(MAX_MSG_SIZE),
+        )
+    };
+    let (mut control, mut bulk) = (connect(endpoint.clone()).await?, connect(endpoint).await?);
+    let mut session = vec![0; 16];
+    getrandom::fill(&mut session).map_err(|e| err_msg(format!("randomness: {e}")))?;
 
     let (out_tx, out_rx) = mpsc::channel::<WorkerMessage>(64);
     // Register must be the first message the hub reads; it fits in the
@@ -67,20 +78,30 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             caps: system_caps(opts, ctx),
             resumable_keys: ctx.resumable_keys(),
             max_jobs: opts.max_jobs.max(1),
+            session: session.clone(),
         })))
         .await?;
+    let (bulk_tx, bulk_rx) = mpsc::channel::<WorkerMessage>(64);
+    let register = Register {
+        session,
+        ..Register::default()
+    };
+    bulk_tx
+        .send(msg(worker_message::Msg::Register(register)))
+        .await?;
 
-    let (bulk, out) = chunkio::with_bulk(out_rx);
-    let mut inbound = client.session(out).await?.into_inner();
+    // Control first: the hub then expects its Session.
+    let mut inbound = (control.control(ReceiverStream::new(out_rx)).await?).into_inner();
+    let mut bulk_in = (bulk.session(ReceiverStream::new(bulk_rx)).await?).into_inner();
     tracing::info!(hub = opts.hub, systems = ?opts.systems, "connected to hub");
     sd::notify_status(CONNECTED_STATUS);
 
     let mut active: HashMap<String, ActiveBuild> = HashMap::new();
     let result = session_loop(
-        &mut inbound,
+        (&mut inbound, &mut bulk_in),
         &mut active,
         &out_tx,
-        &bulk,
+        &chunkio::Bulk(bulk_tx),
         ctx,
         Duration::from_secs(opts.build_timeout_secs),
         opts.max_jobs.max(1),
@@ -94,8 +115,10 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     result
 }
 
+/// Drive a session: `inbound` and `out_tx` are its Control, `bulk_in`
+/// and `bulk` its Session.
 async fn session_loop(
-    inbound: &mut tonic::Streaming<HubMessage>,
+    (inbound, bulk_in): (&mut Streaming<HubMessage>, &mut Streaming<HubMessage>),
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
     bulk: &chunkio::Bulk<WorkerMessage>,
@@ -106,7 +129,6 @@ async fn session_loop(
     let env = LaunchEnv {
         ctx,
         out_tx,
-        bulk,
         build_timeout,
     };
     // Builds staged to completion but waiting for a free slot.
@@ -143,11 +165,14 @@ async fn session_loop(
             m = inbound.message() => {
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
+            m = bulk_in.message() => {
+                m?.ok_or_else(|| err_msg("hub closed the session"))?
+            }
         };
         let Some(m) = m.msg else { continue };
         match m {
             hub_message::Msg::Assignment(a) => {
-                if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, bulk, ctx).await? {
+                if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
                     let res = active.get_mut(&id).unwrap().negotiate().await;
                     advance_staging(active, &mut ready, &id, res, &env).await?;
                 }
@@ -179,7 +204,8 @@ async fn session_loop(
                 declare_capacity(active, &ready, &env).await?;
             }
             hub_message::Msg::Need(n) => {
-                serve_chunks(ctx, n.build_id, &n.hashes, bulk.0.clone());
+                let senders = (out_tx.clone(), bulk.0.clone());
+                serve_chunks(ctx, n.build_id, &n.hashes, senders);
             }
             hub_message::Msg::ResultAck(a) => {
                 ack_delivery(ctx, &a.dedupe_key, &a.build_id);
@@ -237,7 +263,7 @@ async fn advance_staging(
                 return Ok(());
             }
             let build = active.remove(id).unwrap();
-            launch_build(env.ctx, build, &env.bulk.0, env.build_timeout);
+            launch_build(env.ctx, build, env.out_tx, env.build_timeout);
             declare_capacity(active, ready, env).await?;
         }
     }
@@ -276,9 +302,9 @@ async fn handle_cancel(
 /// Everything needed to launch a staged build.
 struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
+    /// The session's Control, which a build's threads get too: a log and
+    /// Resumed must come before their result, which only one stream orders.
     out_tx: &'a mpsc::Sender<WorkerMessage>,
-    /// The sender a build's threads get: its logs and its result.
-    bulk: &'a chunkio::Bulk<WorkerMessage>,
     build_timeout: Duration,
 }
 
@@ -299,7 +325,7 @@ fn grant_slots(
         };
         build.slot = Some(slot);
         let build = active.remove(&ready.pop_front().unwrap()).unwrap();
-        launch_build(env.ctx, build, &env.bulk.0, env.build_timeout);
+        launch_build(env.ctx, build, env.out_tx, env.build_timeout);
     }
 }
 
@@ -309,7 +335,6 @@ async fn handle_assignment(
     active: &mut HashMap<String, ActiveBuild>,
     wake: &mpsc::UnboundedSender<Wake>,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    bulk: &chunkio::Bulk<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
 ) -> Result<Option<String>> {
     // A key we already hold means a hub (likely freshly restarted)
@@ -318,7 +343,7 @@ async fn handle_assignment(
     // Resumed has its room first, so that the result cannot pass it.
     let room = out_tx.reserve().await;
     let room = room.map_err(|_| err_msg("hub connection lost"))?;
-    if ctx.adopt_assignment(&a, &bulk.0) {
+    if ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
         room.send(msg(worker_message::Msg::Resumed(Resumed {
             build_id: a.build_id.clone(),

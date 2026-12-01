@@ -38,6 +38,8 @@ async fn a_needs_frames_take_the_bulk_channel() {
     while let Ok(m) = bulk_rx.try_recv() {
         match m.unwrap().msg {
             Some(hub_message::Msg::Chunk(c)) => frames.push((c.hash, c.eof)),
+            // The build's tmp dir, with its first Need.
+            Some(hub_message::Msg::TmpDir(_)) => {}
             other => panic!("on the bulk channel: {other:?}"),
         }
     }

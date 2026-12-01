@@ -3,7 +3,6 @@
 
 use std::io;
 use std::path::Path;
-use std::pin::pin;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -25,7 +24,15 @@ struct Hub(Mutex<Option<ToWorker>>);
 
 #[tonic::async_trait]
 impl WorkerHub for Hub {
+    type ControlStream = ReceiverStream<Result<HubMessage, Status>>;
     type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
+
+    async fn control(
+        &self,
+        r: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Self::ControlStream>, Status> {
+        self.session(r).await
+    }
 
     async fn session(
         &self,
@@ -116,12 +123,14 @@ async fn output_chunks_take_the_bulk_channel() {
     let held = ctx.resumable.lock().unwrap()["k"].finished.clone().unwrap();
     let (to_worker, from_hub) = mpsc::channel(64);
     let mut inbound = hub_stream(from_hub).await;
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (bulk, mut bulk_rx) = mpsc::channel(64);
     let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
-    let wait = Duration::ZERO;
-    let session = session_loop(&mut inbound, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
     let hub = async {
         let need = Need {
             build_id: "held".into(),
@@ -182,24 +191,27 @@ async fn sent_by_builds(
     (on_channel, on_bulk)
 }
 
-/// A resumed build's log and its result take the bulk channel, the
-/// log first: the hub's reader of output chunks fails on a log that
-/// comes after the result. The test reads both channels until the
+/// A resumed build's log and its result take the session's Control,
+/// as Resumed does, the log first: the hub's reader of output chunks
+/// fails on a log or a Resumed that comes after the result, and only
+/// one stream orders them. The test reads both channels until the
 /// result has come.
 #[tokio::test]
-async fn a_resumed_builds_log_and_result_take_the_bulk_channel() {
+async fn a_resumed_builds_log_and_result_take_the_control() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
     finished(&ctx, dir.path());
     fs::write(dir.path().join("build.log"), "log").unwrap();
     let (to_worker, from_hub) = mpsc::channel(64);
     let mut inbound = hub_stream(from_hub).await;
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (bulk, mut bulk_rx) = mpsc::channel(64);
     let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
-    let wait = Duration::ZERO;
-    let session = session_loop(&mut inbound, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
     let hub = async {
         let again = BuildAssignment {
             build_id: "again".into(),
@@ -208,8 +220,8 @@ async fn a_resumed_builds_log_and_result_take_the_bulk_channel() {
         };
         tell(&to_worker, hub_message::Msg::Assignment(again)).await;
         let sent = sent_by_builds(&mut out_rx, &mut bulk_rx, 1).await;
-        let on_bulk = vec!["log of again".to_string(), "result of again".to_string()];
-        assert_eq!(sent, (vec![], on_bulk), "(the channel, the bulk channel)");
+        let on_control = vec!["log of again".to_string(), "result of again".to_string()];
+        assert_eq!(sent, (on_control, vec![]), "(the Control, the Session)");
     };
     tokio::select! {
         r = session => panic!("the session ended: {r:?}"),
@@ -228,20 +240,18 @@ fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
     ActiveBuild::new(a, ctx.clone(), mpsc::unbounded_channel().0).unwrap()
 }
 
-/// The result of a build the loop launched takes the bulk channel, as
-/// its logs do, from both places that launch one. The test reads both
+/// The result of a build the loop launched takes the session's Control,
+/// as its logs do, from both places that launch one. The test reads both
 /// channels until both results have come.
 #[tokio::test]
-async fn a_launched_builds_result_takes_the_bulk_channel() {
+async fn a_launched_builds_result_takes_the_control() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let (bulk, mut bulk_rx) = mpsc::channel(64);
-    let bulk = chunkio::Bulk(bulk);
+    let (_bulk, mut bulk_rx) = mpsc::channel(64);
     let env = LaunchEnv {
         ctx: &ctx,
         out_tx: &out_tx,
-        bulk: &bulk,
         build_timeout: Duration::ZERO,
     };
     let mut active = HashMap::new();
@@ -254,62 +264,37 @@ async fn a_launched_builds_result_takes_the_bulk_channel() {
     ready.push_back("granted".to_string());
     grant_slots(&mut active, &mut ready, &env);
 
-    let (on_channel, mut on_bulk) = sent_by_builds(&mut out_rx, &mut bulk_rx, 2).await;
-    on_bulk.sort_unstable();
+    let (mut on_control, on_bulk) = sent_by_builds(&mut out_rx, &mut bulk_rx, 2).await;
+    on_control.sort_unstable();
     let both = vec![
         "result of granted".to_string(),
         "result of staged".to_string(),
     ];
     assert_eq!(
-        (on_channel, on_bulk),
-        (vec![], both),
-        "(the channel, the bulk channel)"
+        (on_control, on_bulk),
+        (both, vec![]),
+        "(the Control, the Session)"
     );
 }
 
-/// A held build that ends while the loop waits for room to send
-/// Resumed sends no result until Resumed has its room: a result on
-/// the bulk channel would be handed on first, and the hub's reader of
-/// output chunks fails on a Resumed that comes after the result. The
-/// channel is full when the hub assigns the build's key again; the
-/// call is polled once and the build ends while it waits.
+/// A chunk request the worker cannot serve is answered with a failed
+/// result on the session's Control, not among the chunks on its
+/// Session. The test drops its senders: the channels end with the
+/// thread.
 #[tokio::test]
-async fn a_build_that_ends_while_resumed_waits_sends_no_result() {
+async fn a_chunk_request_it_cannot_serve_fails_on_the_control() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
-    ResumableBuild::insert(&ctx, "k".into(), "held".into(), dir.path().into(), None);
-    let (out_tx, _out_rx) = mpsc::channel(64);
+    finished(&ctx, dir.path());
+    let (out_tx, mut out_rx) = mpsc::channel(64);
     let (bulk, mut bulk_rx) = mpsc::channel(64);
-    let bulk = chunkio::Bulk(bulk);
-    for _ in 0..64 {
-        let beat = msg(worker_message::Msg::Heartbeat(Heartbeat::default()));
-        out_tx.send(beat).await.unwrap();
-    }
-    let again = BuildAssignment {
-        build_id: "again".into(),
-        dedupe_key: "k".into(),
-        ..Default::default()
+    serve_chunks(&ctx, "held".into(), &[9; 32], (out_tx, bulk));
+    let failed = out_rx.recv().await.and_then(|m| m.msg);
+    let Some(worker_message::Msg::Result(r)) = failed else {
+        panic!("no failure on the Control");
     };
-    let mut active = HashMap::new();
-    let wake = mpsc::unbounded_channel().0;
-    let adopt = handle_assignment(again, &mut active, &wake, &out_tx, &bulk, &ctx);
-    let mut adopt = pin!(adopt);
-    let waits = adopt.as_mut().now_or_never().is_none();
-    assert!(waits, "the channel is full: the call waits for room");
-    let fin = FinishedBuild {
-        exit_code: 0,
-        usage: Usage::default(),
-        error: String::new(),
-        outputs: vec![],
-        extras: vec![],
-        dir: dir.path().into(),
-        finished_at: Instant::now(),
-    };
-    let ctx2 = ctx.clone();
-    let ended = tokio::task::spawn_blocking(move || record_finished(&ctx2, "k", fin));
-    ended.await.unwrap();
-    let sent = bulk_rx.try_recv().map(|m| m.msg);
-    assert!(sent.is_err(), "sent ahead of Resumed: {sent:?}");
+    assert_eq!((r.build_id.as_str(), r.exit_code), ("held", 1));
+    assert!(bulk_rx.recv().await.is_none(), "sent on the Session");
 }
 
 /// An assignment for a build the worker does not hold gives the room
@@ -320,12 +305,10 @@ async fn an_assignment_for_a_build_not_held_keeps_no_room() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
     let (out_tx, mut out_rx) = mpsc::channel(1);
-    let (bulk, _bulk_rx) = mpsc::channel(1);
-    let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
     let wake = mpsc::unbounded_channel().0;
     let invalid = BuildAssignment::default();
-    let refused = handle_assignment(invalid, &mut active, &wake, &out_tx, &bulk, &ctx);
+    let refused = handle_assignment(invalid, &mut active, &wake, &out_tx, &ctx);
     let refused = refused.now_or_never().expect("the call waits for room");
     assert!(refused.unwrap().is_none());
     let sent = out_rx.try_recv().unwrap().msg;
