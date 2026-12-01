@@ -261,6 +261,9 @@ message BuildRequest {
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
+  // Who asked for the build: build.json's client, else the nix-daemon
+  // connection running attach. Not part of the build.
+  optional string client = 15;
 }
 
 message AttachEvent {

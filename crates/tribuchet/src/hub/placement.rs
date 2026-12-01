@@ -63,6 +63,29 @@ pub(super) fn fuller((a, a_cores): (u64, u32), (b, b_cores): (u64, u32)) -> cmp:
     on(a, b_cores).cmp(&on(b, a_cores))
 }
 
+/// The least dominant share (Dominant Resource Fairness) among
+/// `owners`, a build's clients: the milli-cores the builds the sessions
+/// route hold for a client, over the sessions' cores, registered or else
+/// their max-jobs. Cores are what a build is expected to use here. 0
+/// for no client.
+pub(super) fn share(rooms: &Rooms, owners: &[Option<Arc<str>>]) -> f64 {
+    let rooms = rooms.lock().unwrap();
+    let (mut total, mut held) = (0, vec![0; owners.len()]);
+    for room in rooms.values() {
+        total += u64::from(room.cores.unwrap_or(room.caps.max_jobs).max(1)) * 1000;
+        for routed in room.router.builds.lock().unwrap().values() {
+            for (owner, held) in owners.iter().zip(&mut held) {
+                if routed.owners.contains(owner) {
+                    *held += routed.weight;
+                }
+            }
+        }
+    }
+    let f = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    let least = held.into_iter().min().filter(|_| total > 0);
+    least.map_or(0.0, |least| f(least) / f(total))
+}
+
 /// Every session looks at the queue again.
 pub(super) fn wake_all(rooms: &Rooms) {
     let rooms = rooms.lock().unwrap();

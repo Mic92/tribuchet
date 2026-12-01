@@ -38,7 +38,7 @@ pub use serve::run;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Priority, Room, hand_over, wake_all};
+use placement::{Priority, Room, hand_over, share, wake_all};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -115,18 +115,26 @@ struct Router {
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its channel, and the milli-cores it was
-/// taken to use when the session took it.
+/// A build a session routes: its channel, the milli-cores it was taken
+/// to use when the session took it, and the clients it holds them for,
+/// those waiting for it then (placement::share).
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
+    owners: Vec<Option<Arc<str>>>,
 }
 
 impl Router {
-    fn register(&self, build_id: &str, weight: u64) -> mpsc::Receiver<worker_message::Msg> {
+    fn register(
+        &self,
+        build_id: &str,
+        weight: u64,
+        owners: Vec<Option<Arc<str>>>,
+    ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let mut builds = self.builds.lock().unwrap();
-        builds.insert(build_id.to_string(), Routed { tx, weight });
+        let routed = Routed { tx, weight, owners };
+        builds.insert(build_id.to_string(), routed);
         rx
     }
 
@@ -376,9 +384,12 @@ async fn worker_loop(
             }
         };
         let p = Priority::of(&job, Instant::now());
+        // Read before this build is routed: its own hold is not in it.
+        let owners = job.replay.owners().await;
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            share = share(&state.rooms, &owners),
             path = p.path,
             waited = p.wait,
             expect_below = p.path,
@@ -391,7 +402,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, state.used.expect(&job.req));
+        let in_rx = router.register(&job.id, state.used.expect(&job.req), owners);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

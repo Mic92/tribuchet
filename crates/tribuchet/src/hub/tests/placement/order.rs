@@ -6,7 +6,7 @@ use tower::service_fn;
 
 use super::*;
 
-use crate::hub::placement::{Priority, Used, enqueue};
+use crate::hub::placement::{Priority, Used, enqueue, share};
 use crate::hub::submit::AttachSvc;
 use crate::proto::{
     BuildMessage, BuildUsage, TmpDirChunk, attach_hub_client::AttachHubClient,
@@ -336,4 +336,64 @@ async fn a_submitted_build_is_queued_by_what_followed_its_name() {
 async fn with_nothing_learned_submitted_builds_are_taken_as_they_came() {
     let first = first_taken_of_a_leaf_and_a_later_lib(&hub()).await;
     assert_eq!(first, format!("{STORE}-leaf-1"));
+}
+
+/// `leaf-1` asked for by `client`, over the attach service.
+fn asked_by(client: &str) -> BuildRequest {
+    BuildRequest {
+        client: Some(client.into()),
+        ..request("leaf-1", &[])
+    }
+}
+
+/// The share the client `owner` holds once a real session of 8 cores,
+/// beside a full session of max-jobs 2, was assigned what `requests`
+/// submitted: a build of a name never seen weighs one core of the 10.
+async fn share_after(requests: Vec<BuildRequest>, owner: &str) -> String {
+    let state = hub();
+    let _full = full(&state);
+    let mut client = attach(&state).await;
+    let mut events = Vec::new();
+    for req in requests {
+        // Bounded: a submission whose outputs another build holds waits.
+        let events_of = timeout(QUIET, submit(&mut client, req)).await;
+        events.push(events_of.expect("the hub answers the submission"));
+    }
+    let register = Register {
+        caps: vec![SystemCaps {
+            system: "x86_64-linux".into(),
+            features: vec![],
+        }],
+        cores: Some(8),
+        ..Default::default()
+    };
+    let (out_tx, mut from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    to_hub.send(two_free_slots()).await.unwrap();
+    loop {
+        let m = timeout(QUIET, from_hub.recv()).await;
+        let m = m.expect("the hub is quiet").expect("the session ended");
+        if let Ok(HubMessage {
+            msg: Some(hub_message::Msg::Assignment(_)),
+        }) = m
+        {
+            break;
+        }
+    }
+    share(&state.rooms, &[Some(owner.into())]).to_string()
+}
+
+/// A dispatched build holds for the client its request names.
+#[tokio::test]
+async fn a_dispatched_build_holds_for_the_client_that_asked() {
+    assert_eq!(share_after(vec![asked_by("a")], "a").await, "0.1");
+}
+
+/// A client of another name joins the build in flight, and the build
+/// holds for it too.
+#[tokio::test]
+async fn a_client_that_joins_a_build_shares_its_hold() {
+    let asked = vec![asked_by("a"), asked_by("b")];
+    assert_eq!(share_after(asked, "b").await, "0.1");
 }

@@ -73,6 +73,24 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    one without teaches nothing, as behind a floating content-addressed
    producer, whose scratch path is not its final one, or one this hub
    did not run.
+   A request names its client: build.json's `client` where the Nix
+   writing it says, else the nix-daemon connection that runs attach
+   (Nix starts an external builder from the process serving the
+   connection that asked for the build), by boot, pid and start time.
+   The hub logs it as `owner` on the queueing line. It is not part of
+   the build: a client of another name joins a build in flight, and an
+   assignment does not carry it. Each dispatch logs the build's
+   `share`: the least, over the clients still waiting for it, of the
+   client's dominant share (Dominant Resource Fairness, Ghodsi et al.,
+   NSDI 2011), the cores the builds routed to workers hold for it, the
+   build itself not counted, over the connected workers' cores. A
+   routed build holds for the clients waiting for it when it was
+   taken, each once; the clients no request names are one client.
+   Share is not in the order: behind nix-grpc-store, which opens a
+   nix-daemon connection per build, each build is its own client and
+   holds nothing while it waits, so a client the hub can name would
+   wait behind every one of them. It can enter the order once
+   nix-grpc-store forwards each build's originating client.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
