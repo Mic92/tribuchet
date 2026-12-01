@@ -30,10 +30,25 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // The build is staged and its run starts: sent before its builder
+    // is spawned. A Resumed stands for it on a resume.
+    Started started = 9;
+    // Answer to the hub's Need for output chunks where the worker has
+    // no finished result under that build id, or has one and cannot
+    // read it. The run under that build id is lost.
+    ResultGone result_gone = 10;
   }
 }
 
+message ResultGone {
+  string build_id = 1;
+}
+
 message Resumed {
+  string build_id = 1;
+}
+
+message Started {
   string build_id = 1;
 }
 
