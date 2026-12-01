@@ -1,7 +1,7 @@
 //! A subscriber that joins after the cap pushed events out of the replay
 //! buffer: what it reads, and what it does not hold up.
 
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::Instant;
 use tonic::Code;
 use zstd::bulk::compress;
@@ -11,6 +11,7 @@ use super::*;
 use crate::chunker::Recipe;
 use crate::chunkstore::Hash;
 use crate::hub::chunkcache::ChunkCache;
+use crate::hub::testlog;
 use crate::proto::OutputNar;
 
 type Rx = mpsc::Receiver<Result<AttachEvent, Status>>;
@@ -29,7 +30,7 @@ const AHEAD: usize = 5;
 const PATHS: [&str; 2] = ["/nix/store/a-out", "/nix/store/b-dev"];
 /// Enough extra paths that the buffer lets go of the first ones.
 const EXTRAS: [&str; 3] = ["/nix/store/c-1", "/nix/store/d-2", "/nix/store/e-3"];
-const REFUSED: Read = Some(Err(Code::ResourceExhausted));
+const RESUBMIT: Read = Some(Err(Code::Unavailable));
 
 impl Replay {
     /// A replay whose buffer keeps `cap` bytes of events.
@@ -216,7 +217,7 @@ async fn a_late_subscriber_after_a_requeue_reads_nothing_of_the_attempt_before()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_requeue_ends_the_stream_of_a_subscriber_that_reads_from_the_cache() {
+async fn a_requeue_restarts_the_output_a_subscriber_that_reads_from_the_cache_holds() {
     let test = async {
         let (build, delivery) = a_build(MANY).await;
         build.replay.deliver(delivery).await;
@@ -227,20 +228,26 @@ async fn a_requeue_ends_the_stream_of_a_subscriber_that_reads_from_the_cache() {
         // The next attempt's delivery is not the one it was reading.
         let next = a_delivery(&build, Vec::new()).await;
         let restart = Event::OutputRestart(PATHS[0].into());
-        build.replay.publish(restart).await;
+        build.replay.publish(restart.clone()).await;
         build.replay.deliver(next).await;
+        build.replay.finish().await;
         let mut read = 3;
-        while let Some(ev) = recv(&mut late).await {
-            assert_eq!(ev, Ok(build.events[read].clone()));
-            read += 1;
-        }
+        let gap = loop {
+            match recv(&mut late).await {
+                Some(Ok(ev)) if build.events.get(read) == Some(&ev) => read += 1,
+                gap => break gap,
+            }
+        };
         assert!(read < build.events.len());
+        assert_eq!(gap, Some(Ok(note())), "its stream ended");
+        assert_eq!(recv(&mut late).await, Some(Ok(restart)));
+        assert_eq!(recv(&mut late).await, None);
     };
     bounded(test).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_chunk_the_cache_does_not_give_back_refuses_the_late_subscriber() {
+async fn a_chunk_the_cache_does_not_give_back_tells_the_late_subscriber_to_resubmit() {
     let test = async {
         let good = (*blake3::hash(b"chunk 0").as_bytes(), 7);
         let other = *blake3::hash(b"chunk 1").as_bytes();
@@ -254,7 +261,7 @@ async fn a_chunk_the_cache_does_not_give_back_refuses_the_late_subscriber() {
             let mut late = build.replay.subscribe().await;
             assert_eq!(recv(&mut late).await, Some(Ok(note())));
             reads(&mut late, &build.events[..1]).await;
-            assert_eq!(recv(&mut late).await, REFUSED);
+            assert_eq!(recv(&mut late).await, RESUBMIT);
             assert_eq!(recv(&mut late).await, None);
         }
     };
@@ -262,88 +269,52 @@ async fn a_chunk_the_cache_does_not_give_back_refuses_the_late_subscriber() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn at_the_cap_publish_keeps_to_a_slow_subscriber_beside_one_that_reads_from_the_cache() {
+async fn a_chunk_gone_from_the_cache_is_logged_with_its_build_and_output() {
+    testlog::capture();
+    let test = async {
+        let (build, _) = a_build(6).await;
+        let replay = Replay::new("b1".into());
+        replay.shared.inner.try_lock().unwrap().cap = Some(CAP);
+        let outputs = vec![(PATHS[1].to_owned(), vec![([0xff; 32], 7)])];
+        replay.deliver(a_delivery(&build, outputs).await).await;
+        publish(&replay, &build.events).await;
+        let mut late = replay.subscribe().await;
+        assert_eq!(recv(&mut late).await, Some(Ok(note())));
+        assert_eq!(recv(&mut late).await, RESUBMIT);
+    };
+    bounded(test).await;
+    let line = testlog::line("output chunk left the hub's cache");
+    assert!(line.contains(r#"id="b1""#), "{line}");
+    assert!(line.contains(r#"path="/nix/store/b-dev""#), "{line}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn at_the_cap_a_slow_subscriber_holds_no_publish_and_gets_every_output() {
     let test = async {
         let (build, delivery) = a_build(MANY).await;
         let mut slow = build.replay.subscribe().await;
         let relay = relay(&build, delivery);
         reads(&mut slow, &build.events[..AHEAD]).await;
         tokio::time::sleep(SLOW).await;
-        let _late = build.replay.subscribe().await;
-        for (i, ev) in build.events.iter().enumerate().skip(AHEAD) {
-            if (AHEAD + 1..AHEAD + 3).contains(&i) {
-                tokio::time::sleep(SLOW).await;
-                assert!(!relay.is_finished());
-            }
-            assert_eq!(recv(&mut slow).await, Some(Ok(ev.clone())));
-        }
-        assert_eq!(relay.await.unwrap(), 3 * SLOW);
+        assert_eq!(relay.await.unwrap(), Duration::ZERO, "publish waited");
+        reads(&mut slow, &build.events[AHEAD..]).await;
     };
     bounded(test).await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_subscribers_neither_spare_a_stalled_one_at_the_cap_nor_go_with_it() {
-    let test = async {
-        let (build, delivery) = a_build(MANY).await;
-        let mut stuck = build.replay.subscribe().await;
-        let relay = relay(&build, delivery);
-        reads(&mut stuck, &build.events[..AHEAD]).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // One that hangs up, one whose reader comes to rest at the
-        // oldest buffered event, and one whose reader takes that event.
-        drop(build.replay.subscribe().await);
-        let mut rests = build.replay.subscribe().await;
-        let mut takes = build.replay.subscribe().await;
-        for (late, read) in [(&mut rests, AHEAD), (&mut takes, AHEAD + 1)] {
-            assert_eq!(recv(late).await, Some(Ok(note())));
-            reads(late, &build.events[..read]).await;
-        }
-        assert_eq!(relay.await.unwrap(), SUB_STALL);
-        reads(&mut rests, &build.events[AHEAD..]).await;
-    };
-    bounded(test).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_subscriber_dropped_at_the_cap_that_rejoins_and_stalls_holds_publish_no_second_time() {
-    let test = async {
-        let (build, delivery) = a_build(2 * MANY).await;
-        let (first, rest) = build.events.split_at(MANY);
-        let mut stuck = build.replay.subscribe().await;
-        build.replay.deliver(delivery).await;
-        let start = Instant::now();
-        publish(&build.replay, first).await;
-        assert_eq!(start.elapsed(), SUB_STALL);
-        // Its stream ends; attach then submits again.
-        while recv(&mut stuck).await.is_some() {}
-        let mut again = build.replay.subscribe().await;
-        assert_eq!(recv(&mut again).await, Some(Ok(note())));
-        reads(&mut again, first).await;
-        let start = Instant::now();
-        publish(&build.replay, rest).await;
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    };
-    bounded(test).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_subscriber_dropped_at_the_cap_that_rejoins_reads_every_output_once_the_build_is_gone() {
+async fn a_subscriber_the_cap_overtook_reads_every_output_once_the_build_is_gone() {
     let test = async {
         let (build, delivery) = a_build(MANY).await;
         let mut stuck = build.replay.subscribe().await;
         relay(&build, delivery).await.unwrap();
-        // Its stream ends; attach then submits again.
-        while recv(&mut stuck).await.is_some() {}
-        let mut again = build.replay.subscribe().await;
         build.replay.publish(Event::ExitCode(0)).await;
         build.replay.finish().await;
         drop(build.replay);
         assert_eq!(Arc::strong_count(&build.cache), 2);
-        assert_eq!(recv(&mut again).await, Some(Ok(note())));
-        reads(&mut again, &build.events).await;
-        assert_eq!(recv(&mut again).await, Some(Ok(Event::ExitCode(0))));
-        assert_eq!(recv(&mut again).await, None);
+        reads(&mut stuck, &build.events).await;
+        assert_eq!(recv(&mut stuck).await, Some(Ok(Event::ExitCode(0))));
+        assert_eq!(recv(&mut stuck).await, None);
         // The delivery, and with it the pin, went with the last reader.
         assert_eq!(Arc::strong_count(&build.cache), 1);
     };
@@ -351,7 +322,7 @@ async fn a_subscriber_dropped_at_the_cap_that_rejoins_reads_every_output_once_th
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_subscriber_the_cap_overtakes_outside_a_delivery_has_its_stream_ended() {
+async fn a_late_subscriber_the_cap_overtakes_outside_a_delivery_reads_on_told_once() {
     let test = async {
         let replay = Replay::capped(CAP);
         let logs: Vec<Event> = (0..9).map(|i| Event::Log(vec![i])).collect();
@@ -359,8 +330,34 @@ async fn a_late_subscriber_the_cap_overtakes_outside_a_delivery_has_its_stream_e
         let mut late = replay.subscribe().await;
         // The cap takes the line it would have read first.
         publish(&replay, &logs[8..]).await;
+        replay.finish().await;
+        let base = replay.shared.inner.lock().await.base;
         assert_eq!(recv(&mut late).await, Some(Ok(note())));
+        reads(&mut late, &logs[base..]).await;
         assert_eq!(recv(&mut late).await, None);
+    };
+    bounded(test).await;
+}
+
+/// Whether the delivery of `replay` still pins its chunks in the cache.
+async fn pinned(replay: &Replay) -> bool {
+    let inner = replay.shared.inner.lock().await;
+    let delivery = inner.delivery.as_ref().unwrap();
+    delivery.pin.lock().unwrap().is_some()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_finished_build_keeps_its_outputs_pinned_for_catch_up_pin() {
+    let test = async {
+        let (build, delivery) = a_build(6).await;
+        build.replay.deliver(delivery).await;
+        publish(&build.replay, &build.events).await;
+        build.replay.finish().await;
+        let second = Duration::from_secs(1);
+        tokio::time::sleep(delivery::CATCH_UP_PIN.saturating_sub(second)).await;
+        assert!(pinned(&build.replay).await, "unpinned before CATCH_UP_PIN");
+        tokio::time::sleep(2 * second).await;
+        assert!(!pinned(&build.replay).await, "pinned past CATCH_UP_PIN");
     };
     bounded(test).await;
 }

@@ -36,7 +36,7 @@ const MAX_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Per-subscriber channel headroom beyond the buffered backlog: how far
 /// a subscriber's reader runs ahead of what the client has read. A
-/// stalled attach client is dropped once the replay buffer is full.
+/// stalled attach client is left behind once the replay buffer is full.
 const SUB_CHANNEL_SLACK: usize = 1024;
 
 pub(super) struct Job {

@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio::task::spawn_blocking;
 use tonic::Status;
 
 #[path = "replay/delivery.rs"]
@@ -14,14 +13,18 @@ mod delivery;
 #[cfg(test)]
 #[path = "replay/late.rs"]
 mod late;
+#[path = "replay/reader.rs"]
+mod reader;
 
 pub(in crate::hub) use delivery::Delivery;
+use reader::read;
 
 const SUB_STALL: Duration = Duration::from_mins(1);
 
-/// The first thing a subscriber reads that joined after the cap pushed
-/// events out of the buffer.
-const TRUNCATED: &str = "tribuchet: joined a running build; its earlier log lines are not shown\n";
+/// Said to a subscriber that joined after the cap pushed events out of
+/// the buffer, or that the cap overtook, before what follows its gap.
+const TRUNCATED: &str =
+    "tribuchet: part of this build's log was dropped for this client; outputs follow in full\n";
 
 use super::{EventTx, MAX_REPLAY_BYTES, SUB_CHANNEL_SLACK};
 use crate::proto::{AttachEvent, attach_event};
@@ -29,9 +32,10 @@ use crate::proto::{AttachEvent, attach_event};
 /// Buffered event log of one in-flight build; late identical submissions
 /// (dedupe) replay the buffer and then follow live. The buffer holds the
 /// compressed output chunks too, capped at MAX_REPLAY_BYTES. Each
-/// subscriber has a reader that copies the buffer to it at its own pace.
-/// A subscriber that joins after the cap pushed events out misses log
-/// lines; it gets the outputs that went from the chunk cache.
+/// subscriber has a reader that copies the buffer to it at its own pace;
+/// publish waits for none. A subscriber that joins after the cap pushed
+/// events out, or that the cap overtakes, misses log lines; it gets the
+/// outputs that went from the chunk cache.
 #[derive(Default)]
 pub(in crate::hub) struct Replay {
     shared: Arc<Shared>,
@@ -40,15 +44,14 @@ pub(in crate::hub) struct Replay {
 /// What a Replay shares with its subscribers' readers.
 #[derive(Default)]
 struct Shared {
+    /// The build's id, for the log lines.
+    id: String,
     inner: Mutex<ReplayInner>,
     /// The Replay is gone: like `done`, for a build nobody finished. From
     /// then on a reader gives up on a client that stopped reading.
     dropped: AtomicBool,
     /// Wakes the readers: an event was published or the log ended.
     grew: Notify,
-    /// Wakes a publish that waits at the cap: the reader of a subscriber
-    /// that is not late took an event or left.
-    moved: Notify,
 }
 
 /// A subscriber whose reader runs.
@@ -56,9 +59,6 @@ struct Sub {
     tx: EventTx,
     /// The number of the event its reader takes next.
     next: usize,
-    /// It joined after the cap pushed events out. Publish never waits
-    /// for it, and nothing it does counts for the stall bound.
-    late: bool,
 }
 
 #[derive(Default)]
@@ -80,6 +80,8 @@ struct ReplayInner {
     /// The number after the last OutputRestart: what a requeue took
     /// back is of no use to a subscriber that joins after it.
     fresh: usize,
+    /// The outputs a requeue restarted.
+    restarted: Vec<String>,
 }
 
 /// What a reader does next.
@@ -88,11 +90,13 @@ enum Next {
     /// The subscriber is behind the buffer: this event of the delivery
     /// is read from the chunk cache.
     Cached(Arc<Delivery>, usize),
+    /// The subscriber is behind the buffer and no delivery under way
+    /// holds its next event: it goes on from where one joining now
+    /// starts, after a restart of these outputs it may hold part of.
+    Missed(Vec<String>),
     /// Nothing to read yet.
     Wait,
-    /// The log ended and the subscriber has all of it, the subscriber
-    /// was dropped for stalling at the cap, or it is behind the buffer
-    /// and no delivery under way holds its next event.
+    /// The log ended and the subscriber has all of it, or it left.
     End,
 }
 
@@ -110,43 +114,43 @@ fn event_size(ev: &attach_event::Event) -> usize {
 }
 
 impl ReplayInner {
-    /// Push out the oldest events until `sz` more bytes fit. False while
-    /// a subscriber that is not late has not taken the oldest event: no
-    /// such subscriber loses an event to the cap.
-    fn make_room(&mut self, sz: usize) -> bool {
+    /// Push out the oldest events until `sz` more bytes fit; a
+    /// subscriber that has not taken them is behind the buffer.
+    fn make_room(&mut self, sz: usize) {
         let cap = self.cap.unwrap_or(MAX_REPLAY_BYTES);
         while self.bytes + sz > cap
             && let Some(oldest) = self.events.front()
         {
-            if self.subs.iter().any(|s| !s.late && s.next == self.base) {
-                return false;
-            }
             if self.base == 0 {
-                tracing::warn!(
-                    "replay buffer cap reached; late dedupe subscribers will miss log lines"
-                );
+                tracing::warn!("replay buffer cap reached; subscribers behind it miss log lines");
             }
             self.bytes -= oldest.event.as_ref().map_or(0, event_size);
             self.events.pop_front();
             self.base += 1;
         }
-        true
     }
 
     /// The next step of the reader of the subscriber on `tx`.
     fn next(&mut self, tx: &EventTx, dropped: bool) -> Next {
+        let start = self.start();
         let Some(sub) = self.subs.iter_mut().find(|s| s.tx.same_channel(tx)) else {
             return Next::End;
         };
         if sub.next < self.base {
-            return match &self.delivery {
-                Some(delivery) if delivery.start <= sub.next => {
-                    let i = sub.next - delivery.start;
-                    sub.next += 1;
-                    Next::Cached(delivery.clone(), i)
-                }
-                _ => Next::End,
+            if let Some(delivery) = &self.delivery
+                && delivery.start <= sub.next
+            {
+                let i = sub.next - delivery.start;
+                sub.next += 1;
+                return Next::Cached(delivery.clone(), i);
+            }
+            let restarts = if sub.next < self.fresh {
+                self.restarted.clone()
+            } else {
+                Vec::new()
             };
+            sub.next = start;
+            return Next::Missed(restarts);
         }
         match self.events.get(sub.next - self.base) {
             Some(ev) => {
@@ -157,91 +161,41 @@ impl ReplayInner {
             None => Next::Wait,
         }
     }
-}
 
-/// The delivery's event `i` from the chunk cache, read off the runtime's
-/// threads. When the cache cannot give it, the status every late
-/// subscriber got before: attach takes it as final, where a closed
-/// stream would make it resubmit into the same gap.
-async fn cached(delivery: Arc<Delivery>, i: usize) -> Result<AttachEvent, Status> {
-    if let Ok(Some(ev)) = spawn_blocking(move || delivery.event(i)).await {
-        return Ok(AttachEvent { event: Some(ev) });
-    }
-    Err(Status::resource_exhausted(
-        "build output exceeded the replay buffer; retry after it finishes",
-    ))
-}
-
-/// One subscriber's reader: copies the log into the subscriber's channel
-/// at the client's pace and closes the stream after the log's end. Once
-/// the Replay is gone it closes the stream of a client that has taken
-/// nothing for SUB_STALL, so that the buffer goes with the build.
-async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
-    'log: loop {
-        let grew = shared.grew.notified();
-        let dropped = shared.dropped.load(Ordering::Relaxed);
-        let next = shared.inner.lock().await.next(&tx, dropped);
-        let mut ev = match next {
-            Next::Send(ev) => {
-                if !late {
-                    shared.moved.notify_waiters();
-                }
-                Ok(ev)
-            }
-            Next::Cached(delivery, i) => cached(delivery, i).await,
-            Next::Wait => {
-                grew.await;
-                continue;
-            }
-            Next::End => break,
-        };
-        let refused = ev.is_err();
-        while let Err(e) = tx.send_timeout(ev, SUB_STALL).await {
-            let mpsc::error::SendTimeoutError::Timeout(unsent) = e else {
-                break 'log;
-            };
-            if shared.dropped.load(Ordering::Relaxed) {
-                break 'log;
-            }
-            ev = unsent;
+    /// Where a subscriber behind the buffer goes on: at the delivery
+    /// under way, read from the chunk cache, or else at the later of
+    /// `base` and `fresh`.
+    fn start(&self) -> usize {
+        match &self.delivery {
+            Some(delivery) if delivery.start < self.base => delivery.start,
+            _ => self.base.max(self.fresh),
         }
-        if refused {
-            break;
-        }
-    }
-    let mut inner = shared.inner.lock().await;
-    inner.subs.retain(|s| !s.tx.same_channel(&tx));
-    drop(inner);
-    if !late {
-        shared.moved.notify_waiters();
     }
 }
 
 impl Replay {
-    /// Append `ev` to the log and wake the readers. Below the cap it
-    /// waits for no subscriber; at the cap, for every subscriber that is
-    /// not late to take the oldest event. Once none of their readers has
-    /// taken anything for SUB_STALL, those still at the oldest event are
-    /// dropped: their streams end. A late subscriber the cap overtakes
-    /// is behind the buffer.
+    pub(in crate::hub) fn new(id: String) -> Self {
+        let shared = Shared {
+            id,
+            ..Shared::default()
+        };
+        Self {
+            shared: shared.into(),
+        }
+    }
+
+    /// Append `ev` to the log and wake the readers; waits for no
+    /// subscriber. At the cap the oldest events go: a subscriber that has
+    /// not taken them is kept, behind the buffer.
     pub(in crate::hub) async fn publish(&self, ev: attach_event::Event) {
         let sz = event_size(&ev);
         let ev = AttachEvent { event: Some(ev) };
-        let mut inner = loop {
-            let moved = self.shared.moved.notified();
-            let mut inner = self.shared.inner.lock().await;
-            if inner.make_room(sz) {
-                break inner;
+        let mut inner = self.shared.inner.lock().await;
+        inner.make_room(sz);
+        if let Some(attach_event::Event::OutputRestart(path)) = &ev.event {
+            if !inner.restarted.contains(path) {
+                inner.restarted.push(path.clone());
             }
-            drop(inner);
-            if tokio::time::timeout(SUB_STALL, moved).await.is_err() {
-                tracing::warn!("dropping attach subscriber that stalled");
-                let mut inner = self.shared.inner.lock().await;
-                let base = inner.base;
-                inner.subs.retain(|s| s.late || s.next != base);
-            }
-        };
-        if matches!(ev.event, Some(attach_event::Event::OutputRestart(_))) {
             inner.delivery = None;
             inner.fresh = inner.base + inner.events.len() + 1;
         }
@@ -252,8 +206,8 @@ impl Replay {
     }
 
     /// Note the delivery whose events are published next. Its chunks
-    /// stay pinned until a requeue, or else until the Replay and its
-    /// last reader are gone.
+    /// stay pinned until a requeue, CATCH_UP_PIN after the build ends,
+    /// or the Replay and its last reader are gone, whichever is first.
     pub(in crate::hub) async fn deliver(&self, mut delivery: Delivery) {
         let mut inner = self.shared.inner.lock().await;
         delivery.start = inner.base + inner.events.len();
@@ -268,12 +222,9 @@ impl Replay {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::Log(TRUNCATED.into())),
             }));
-            let next = match &inner.delivery {
-                Some(delivery) if delivery.start < inner.base => delivery.start,
-                _ => inner.base.max(inner.fresh),
-            };
+            let next = inner.start();
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub { tx, next, late });
+            inner.subs.push(Sub { tx, next });
             return rx;
         }
         // Enough capacity for the whole backlog plus live slack (and
@@ -300,14 +251,19 @@ impl Replay {
         } else {
             let next = inner.events.len();
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub { tx, next, late });
+            inner.subs.push(Sub { tx, next });
         }
         rx
     }
 
     /// Close all subscriber streams, each after the rest of the log.
     pub(in crate::hub) async fn finish(&self) {
-        self.shared.inner.lock().await.done = true;
+        let mut inner = self.shared.inner.lock().await;
+        inner.done = true;
+        if let Some(kept) = &inner.delivery {
+            tokio::spawn(delivery::unpin_after(Arc::downgrade(kept)));
+        }
+        drop(inner);
         self.shared.grew.notify_waiters();
     }
 
@@ -328,7 +284,6 @@ impl Drop for Replay {
 
 #[cfg(test)]
 mod tests {
-    use tokio::task::JoinHandle;
     use tokio::time::Instant;
     use tonic::Code;
 
@@ -408,105 +363,48 @@ mod tests {
         bounded(test).await;
     }
 
-    /// A client that reads the whole log as fast as it comes.
-    fn reads_all(mut rx: Rx) -> JoinHandle<Rx> {
-        tokio::spawn(async move {
-            for i in 0..N {
-                assert_eq!(recv(&mut rx).await, Some(Ok(i)));
-            }
-            rx
-        })
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn at_the_cap_publish_keeps_to_the_pace_of_a_slow_subscriber_that_reads() {
+    async fn at_the_cap_publish_waits_for_no_subscriber_that_stopped_reading() {
         let test = async {
             let replay = capped();
-            let mut slow = replay.subscribe().await;
-            let fast = reads_all(replay.subscribe().await);
+            let _stuck = replay.subscribe().await;
             let start = Instant::now();
-            let publisher = tokio::spawn(publish(replay.clone(), N));
-            for i in 0..N {
-                if i < 3 {
-                    tokio::time::sleep(SLOW).await;
-                    assert!(!publisher.is_finished());
-                }
-                assert_eq!(recv(&mut slow).await, Some(Ok(i)));
-            }
-            publisher.await.unwrap();
-            assert_eq!(start.elapsed(), 3 * SLOW);
-            let _fast = fast.await.unwrap();
+            publish(replay.clone(), N).await;
+            assert_eq!(start.elapsed(), Duration::ZERO, "publish waited");
             let inner = replay.shared.inner.lock().await;
             let kept = (inner.events.len(), inner.bytes);
             assert_eq!(kept, (KEPT, KEPT * event_size(&log(0))));
-            assert_eq!(inner.subs.len(), 2);
+            assert_eq!(inner.subs.len(), 1);
         };
         bounded(test).await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_subscriber_stalled_at_the_cap_holds_publish_once_and_its_stream_ends() {
+    async fn a_subscriber_the_cap_overtakes_is_kept_behind_and_told_once_per_gap() {
         let test = async {
             let replay = capped();
             let mut stuck = replay.subscribe().await;
-            let fast = reads_all(replay.subscribe().await);
-            let start = Instant::now();
             publish(replay.clone(), N).await;
-            assert!((SUB_STALL..2 * SUB_STALL).contains(&start.elapsed()));
-            let _fast = fast.await.unwrap();
-            assert_eq!(replay.shared.inner.lock().await.subs.len(), 1);
-            for i in 0..=SUB_CHANNEL_SLACK {
-                assert_eq!(recv(&mut stuck).await, Some(Ok(i)));
-            }
-            assert_eq!(recv(&mut stuck).await, None);
-        };
-        bounded(test).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_slow_subscriber_that_reads_is_kept_while_room_is_made_for_a_large_event() {
-        let test = async {
-            let replay = capped();
-            let mut slow = replay.subscribe().await;
-            // As large as three of the other events: room for it takes
-            // three of them out of the full buffer, one for each event
-            // the slow client reads.
-            let large = attach_event::Event::Log(vec![0; 3 * event_size(&log(0)) - 64]);
-            assert_eq!(event_size(&large), 3 * event_size(&log(0)));
-            let start = Instant::now();
-            let publisher = tokio::spawn({
-                let replay = replay.clone();
-                async move {
-                    publish(replay.clone(), SUB_CHANNEL_SLACK + 1 + KEPT).await;
-                    replay.publish(large).await;
+            replay.finish().await;
+            let note = Some(attach_event::Event::Log(TRUNCATED.into()));
+            let (mut read, mut told, mut gap) = (Vec::new(), 0, false);
+            while let Some(ev) = stuck.recv().await {
+                match ev.unwrap().event {
+                    ev if ev == note => {
+                        assert!(!gap, "told twice of one gap");
+                        (told, gap) = (told + 1, true);
+                    }
+                    Some(attach_event::Event::Log(d)) => {
+                        read.push(usize::from_be_bytes(d.try_into().unwrap()));
+                        gap = false;
+                    }
+                    ev => panic!("{ev:?}"),
                 }
-            });
-            for i in 0..3 {
-                tokio::time::sleep(SLOW).await;
-                assert!(!publisher.is_finished());
-                assert_eq!(recv(&mut slow).await, Some(Ok(i)));
             }
-            publisher.await.unwrap();
-            assert_eq!(start.elapsed(), 3 * SLOW);
-            assert_eq!(replay.shared.inner.lock().await.subs.len(), 1);
-        };
-        bounded(test).await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_subscriber_that_leaves_at_the_cap_holds_publish_no_longer() {
-        let test = async {
-            let replay = capped();
-            let rx = replay.subscribe().await;
-            let start = Instant::now();
-            let publisher = tokio::spawn(publish(replay.clone(), N));
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            assert!(!publisher.is_finished());
-            assert!(replay.has_subscribers().await);
-            drop(rx);
-            publisher.await.unwrap();
-            assert!(start.elapsed() < SUB_STALL);
-            assert!(replay.shared.inner.lock().await.subs.is_empty());
+            assert!(told > 0, "not kept behind");
+            assert!(read.is_sorted_by(|a, b| a < b), "{read:?}");
+            let kept: Vec<usize> = (N - KEPT..N).collect();
+            assert!(read.ends_with(&kept), "{read:?}");
         };
         bounded(test).await;
     }
