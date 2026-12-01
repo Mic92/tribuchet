@@ -23,6 +23,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/listed.rs"]
+mod listed;
 #[path = "state/replay.rs"]
 mod replay;
 
@@ -99,6 +101,8 @@ pub(super) struct HubState {
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker id -> heartbeats it sent, and the keys the last one listed
+    pub(super) listed: StdMutex<HashMap<u64, (u64, HashSet<String>)>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -189,6 +193,7 @@ impl HubState {
             started_at: Instant::now(),
             departed: StdMutex::default(),
             held: StdMutex::default(),
+            listed: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,

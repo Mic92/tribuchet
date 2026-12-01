@@ -37,7 +37,7 @@ mod state;
 mod submit;
 pub use serve::run;
 
-use crate::errors::{Result, chain};
+use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
 use losses::Dispatch;
 use metrics::Metrics;
@@ -95,6 +95,7 @@ impl Drop for CapsGuard {
     fn drop(&mut self) {
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
+        self.state.listed.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
         // Remember the platform so a build for it briefly waits for the
         // worker to reconnect instead of declining immediately.
@@ -178,6 +179,7 @@ async fn route_loop(
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
+            state.beat(worker, keys.clone());
             state.held.lock().unwrap().insert(worker, keys);
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
@@ -427,7 +429,7 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatch = Dispatch::default();
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatch).await;
+    let res = run_job(&state, &job, &out_tx, worker.0, in_rx, sess, &mut dispatch).await;
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
@@ -435,11 +437,14 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
+    // A worker that no longer lists a build it resumed lost it as much
+    // as one whose session died, though the session lives on.
+    let gone = matches!(err, Error::Unlisted);
     let err = chain(&err);
-    let session_dead = router.is_closed() || out_tx.is_closed();
+    let session_dead = gone || router.is_closed() || out_tx.is_closed();
     if session_dead && dispatch.sent {
         // What the dispatch said settles how its loss counts (losses.rs).
-        let Some(job) = losses::lost(&state, job, &dispatch, worker).await else {
+        let Some(job) = losses::lost(&state, job, &dispatch, gone, worker).await else {
             return;
         };
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
