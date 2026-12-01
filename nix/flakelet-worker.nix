@@ -49,11 +49,8 @@
     in
     {
       inherit (units) generators;
-      sockets."agent@" = units.agentSocketConfig // {
-        instances = units.agentInstances;
-      };
+      sockets."agent@" = units.agentSocketConfig;
       services."agent@" = units.agentServiceConfig;
-      services."agent-user@" = units.agentUserServiceConfig;
       services.${name} = units.workerServiceConfig;
 
       # READY only means local setup finished; roll back a worker that

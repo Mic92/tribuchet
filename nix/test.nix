@@ -273,6 +273,8 @@ in
         imports = [ nixosModule ];
         services.tribuchet-worker = {
           enable = true;
+          # the generator's fixed count in one phase, as many as "auto"
+          agents = if phase == "lifecycle" then 2 else "auto";
           package = tribuchet;
           keyFile = "/etc/tribuchet/tls/worker.key";
           settings = {
@@ -319,16 +321,9 @@ in
             worker.succeed(f"cat > /etc/tribuchet/tls/{f} << 'PEMEOF'\n{pem}PEMEOF")
         worker.succeed("chmod 600 /etc/tribuchet/tls/worker.key")
 
-    with subtest("each agent's user unit"):
-        # An agent starts after its user unit, a oneshot, has run.
-        user_unit = "tribuchet-agent-user@1.service"
-        for prop in ["Wants", "After"]:
-            ordered = worker.succeed(f"systemctl show tribuchet-agent@1.service -P {prop}")
-            assert user_unit in ordered.split(), prop
-        assert worker.succeed(f"systemctl show {user_unit} -P Type") == "oneshot\n"
-        # The unit writes userdb records that resolve by name and by id:
-        # started here for agent 2, by its agent for agent 1.
-        worker.succeed("systemctl start tribuchet-agent-user@2.service")
+    with subtest("each agent's user"):
+        # The generator wrote userdb records at boot that resolve by
+        # name and by id, before any agent started.
         users = worker.succeed(
             "id -un 1325400062; id -gn 1325400062; id -u tribuchet-agent-2;"
             " getent group tribuchet-agent-2 | cut -d: -f1,3"
@@ -341,14 +336,9 @@ in
         ], users
 
     with subtest("the worker refuses to start without its agents' users"):
-        # on a first start too: agent 1's user unit runs before the check
-        for prop in ["Wants", "After"]:
-            ordered = worker.succeed(f"systemctl show tribuchet-worker.service -P {prop}")
-            assert "tribuchet-agent-user@1.service" in ordered.split(), prop
-        # and after user lookups are up
+        # the check runs after user lookups are up
         after = worker.succeed("systemctl show tribuchet-worker.service -P After")
         assert "nss-user-lookup.target" in after.split(), after
-        worker.succeed("systemctl start tribuchet-agent-user@1.service")
         worker.succeed("mv /run/userdb/tribuchet-agent-1.user /run/")
         worker.succeed("systemctl start --no-block tribuchet-worker")
         worker.wait_until_succeeds(
@@ -379,10 +369,12 @@ in
             "ProtectSystem=strict",
             "RemoveIPC=yes",
         ], confined
-        # the user unit ran once and is not run again for every build
-        worker.succeed(f"systemctl is-active {user_unit}")
-        # agents = "auto": the generator made one agent socket per core
-        worker.succeed("systemctl is-active tribuchet-agent@1.socket tribuchet-agent@2.socket")
+        # the generator made one agent socket per core, or the lifecycle
+        # phase's count of 2
+        worker.succeed(
+            # one unit per call: with several, is-active succeeds if any is
+            "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@2.socket"
+        )
         worker.fail("systemctl is-active tribuchet-agent@3.socket")
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
@@ -414,21 +406,6 @@ in
 
   ''
   + lib.optionalString (phase == "builds") ''
-    with subtest("a running build outlives a stop of its agent's user unit"):
-        hub.succeed(
-            "systemd-run --unit=userunitbuild bash -lc "
-            "'nix-build /etc/tt/drain.nix --no-out-link && touch /tmp/userunit.ok'"
-        )
-        # the builder's own process, and the agent whose cgroup holds it
-        agent = worker.wait_until_succeeds(
-            "grep -o 'tribuchet-agent@[0-9]*' /proc/$(pgrep -f 'SECONDS -lt 2[0]' | head -n1)/cgroup | head -n1"
-        ).strip()
-        stopped = worker.execute(f"systemctl stop {agent.replace('agent@', 'agent-user@')}.service")[0]
-        active = worker.execute(f"systemctl is-active {agent}.service")[0]
-        hub.wait_until_fails("systemctl is-active userunitbuild.service")
-        hub.succeed("test -e /tmp/userunit.ok")
-        assert (stopped, active) == (0, 0), (stopped, active)
-
     # Independent builds, multi-threaded. The worker/hub max-jobs
     # queues bound real build concurrency. test-threads only caps ssh
     # sessions. build_nspawn runs in the nspawn phase.
