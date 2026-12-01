@@ -128,6 +128,10 @@ fn configure_auth(
     })
 }
 
+/// How often the hub, folding its build record, asks systemd for more
+/// start time (sd::extending_start).
+const EXTEND_EVERY: Duration = Duration::from_secs(10);
+
 pub fn run(cfg: HubConfig) -> Result<()> {
     let rt = rt::runtime("trib-hub").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(run_async(cfg))
@@ -144,9 +148,15 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         cfg.nix_config.clone(),
         chunks,
     ));
-    // What the hub learned is the build record's fold, before it serves.
+    // What the hub learned is the build record's fold, before it serves:
+    // a long one may outlast the start timeout, so extend it while it
+    // progresses.
     let record = cfg.placement.record.clone().unwrap_or_else(default_record);
-    state.record.open(&record, &state.used);
+    let opening = state.clone();
+    let open = tokio::task::spawn_blocking(move || opening.record.open(&record, &opening.used));
+    sd::extending_start(open, &state.record.progress, EXTEND_EVERY)
+        .await
+        .map_err(err_ctx("opening the build record"))?;
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 

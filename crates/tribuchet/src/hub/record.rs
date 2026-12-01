@@ -88,6 +88,10 @@ pub(in crate::hub) struct Record {
     writer: Mutex<Option<Writer>>,
     /// Rows that were handed over and are not in the file.
     pub(in crate::hub) dropped: Arc<AtomicU64>,
+    /// How far the fold has read: SQLite's steps, by the thousand. What
+    /// the hub's start reads to tell a long fold from a stalled one
+    /// (sd::extending_start).
+    pub(in crate::hub) progress: Arc<AtomicU64>,
 }
 
 /// An unsigned count as SQLite's signed integer, saturating.
@@ -122,8 +126,17 @@ fn release(conn: Connection, lock: File) {
 /// its request, usage, worker and dispatch; `Used::learn` where the
 /// row has no worker. None where the file holds nothing.
 /// Reads only: a file that is not this record is left as it is.
-fn fold(path: &Path) -> Result<Option<Used>> {
+/// `progress` counts its reading, every 1,000 of SQLite's steps.
+fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Used>> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let progress = progress.clone();
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            progress.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let (table, ran) = if version == 2 {
         (TABLE, "NULL, NULL")
@@ -180,14 +193,18 @@ fn fold(path: &Path) -> Result<Option<Used>> {
 /// gets the table, and one of version 2 the columns of version 3.
 /// Only once it folds is the file asked for WAL (a reader does not
 /// wait for the writer), with every commit synced.
-fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
+fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, File, Used)>> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let Some(lock) = lock(path)? else {
         return Ok(None);
     };
-    let folded = if path.exists() { fold(path)? } else { None };
+    let folded = if path.exists() {
+        fold(path, progress)?
+    } else {
+        None
+    };
     let conn = Connection::open(path)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if folded.is_none() {
@@ -228,7 +245,7 @@ impl Record {
     /// file is not written to. Blocking: called before the hub serves.
     pub(in crate::hub) fn open(&self, path: &Path, used: &Used) {
         let at = path.display();
-        let (conn, lock, folded) = match take(path) {
+        let (conn, lock, folded) = match take(path, &self.progress) {
             Ok(Some(taken)) => taken,
             Ok(None) => {
                 tracing::error!(path = %at, "build record written by another process: nothing recorded");

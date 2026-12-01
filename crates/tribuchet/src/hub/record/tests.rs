@@ -158,7 +158,7 @@ fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
 #[test]
 fn a_record_that_is_missing_is_made_and_its_commits_are_synced() {
     let (_dir, path) = nowhere();
-    let (conn, lock, _used) = take(&path).unwrap().unwrap();
+    let (conn, lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
     assert_eq!(pragma::<i64>(&conn, "synchronous"), 2, "FULL");
     batch(&conn, &AtomicU64::new(0), &["hello-2.12"]);
     release(conn, lock);
@@ -260,6 +260,23 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
 }
 
+/// The fold of a record counts its reading, which the hub's start
+/// reads to ask for more time while it moves (sd::extending_start):
+/// 500 rows take SQLite well past a thousand steps.
+#[test]
+fn the_fold_counts_its_progress() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    assert_eq!(record.progress.load(Ordering::Relaxed), 0, "nothing read");
+    for _ in 0..500 {
+        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
+    }
+    closed(&record);
+    let (next, _used) = opened(&path);
+    closed(&next);
+    assert!(next.progress.load(Ordering::Relaxed) > 0);
+}
+
 /// A run of `ms` milliseconds at one core.
 fn took(ms: u64) -> BuildUsage {
     BuildUsage {
@@ -345,10 +362,11 @@ fn a_second_opener_records_nothing() {
 #[test]
 fn a_released_record_is_free_while_a_copy_of_its_lock_lives() {
     let (_dir, path) = nowhere();
-    let (conn, lock, _used) = take(&path).unwrap().unwrap();
+    let (conn, lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
     let copy = lock.try_clone().unwrap();
     release(conn, lock);
-    assert!(take(&path).unwrap().is_some(), "the copy holds the lock");
+    let free = take(&path, &Arc::default()).unwrap().is_some();
+    assert!(free, "the copy holds the lock");
     drop(copy);
 }
 
@@ -358,7 +376,7 @@ fn a_released_record_is_free_while_a_copy_of_its_lock_lives() {
 #[test]
 fn a_batch_whose_commit_fails_is_dropped_and_counted() {
     let (_dir, path) = nowhere();
-    let (conn, _lock, _used) = take(&path).unwrap().unwrap();
+    let (conn, _lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
     let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON result WHEN NEW.name = 'refused-1' \
                   BEGIN SELECT RAISE(ABORT, 'refused'); END;";
     run(&path, refuse);
