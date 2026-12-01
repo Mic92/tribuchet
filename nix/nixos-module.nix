@@ -108,7 +108,19 @@ in
       nixConfigPath = lib.mkOption {
         type = lib.types.path;
         default = "/run/tribuchet/nix.conf";
-        description = "Path of the hub-generated nix.conf fragment (dynamic mode). The hub also keeps `<path>.machines.json`: the connected workers as machines with their job slots.";
+        description = "Path of the hub-generated nix.conf fragment (dynamic mode).";
+      };
+      farmPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/tribuchet/farm.json";
+        description = ''
+          Where the hub also writes its known workers as machines (dynamic
+          mode), for a scheduler that places builds by their free slots:
+          per worker, the features it honors for each system and its
+          max-jobs scaled by `oversubscribePercent` (at least 1), 0 while
+          it is away.
+        '';
       };
       oversubscribePercent = lib.mkOption {
         type = lib.types.ints.positive;
@@ -268,6 +280,9 @@ in
         attach-program = toString attachWrapper;
         oversubscribe-percent = hub.externalBuilders.oversubscribePercent;
         max-jobs-cap = hub.externalBuilders.maxJobsCap;
+      }
+      // lib.optionalAttrs (hub.externalBuilders.farmPath != null) {
+        farm-path = toString hub.externalBuilders.farmPath;
       };
       # Apply a regenerated fragment: restart swaps only the daemon's
       # accept loop, in-flight build children keep running.

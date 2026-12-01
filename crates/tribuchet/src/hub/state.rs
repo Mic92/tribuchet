@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic;
@@ -147,8 +147,12 @@ fn render_nix_config(
     out
 }
 
+/// Replace `path` with `content`, written beside it first as its name and
+/// .tmp, which no other file's write shares.
 pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     {
         let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
         f.write_all(content.as_bytes())?;
@@ -198,18 +202,19 @@ impl HubState {
     }
 
     /// Mirror the known workers' systems and the connected workers'
-    /// capacity to the nix.conf fragment. Called as the hub starts and
-    /// after a register, deregister or decommission.
+    /// capacity to the nix.conf fragment, and the known workers to the
+    /// farm-path (regen_machines). Called as the hub starts and after a
+    /// register, deregister or decommission.
     pub(super) fn regen_nix_config(&self) {
         let Some(cfg) = &self.nix_config else {
             return;
         };
+        self.regen_machines(cfg);
         // Render and write under both locks, in a registration's order, so
         // concurrent changes serialize and never leave stale content behind.
         self.known.with_systems(|systems| {
             let caps = self.worker_caps.lock().unwrap();
             let content = render_nix_config(systems, &caps, cfg);
-            machines::write_changed(&machines::path(&cfg.path), &machines::render(&caps, cfg));
             machines::write_changed(&cfg.path, &content);
         });
     }
@@ -505,6 +510,7 @@ mod tests {
             attach_program: "/nix/store/attach".into(),
             oversubscribe_percent: 200,
             max_jobs_cap: 256,
+            farm_path: None,
         };
         let mut workers = HashMap::new();
         workers.insert(1, {
@@ -535,6 +541,7 @@ mod tests {
             attach_program: r"/nix/store/at\tach".into(),
             oversubscribe_percent: 100,
             max_jobs_cap: 1,
+            farm_path: None,
         };
         let mut workers = HashMap::new();
         workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
@@ -557,6 +564,7 @@ mod tests {
             attach_program: "/nix/store/attach".into(),
             oversubscribe_percent: 200,
             max_jobs_cap: 256,
+            farm_path: None,
         };
         let out = render_nix_config(&BTreeSet::new(), &HashMap::new(), &cfg);
         assert!(out.contains(r#""systems":[]"#), "{out}");

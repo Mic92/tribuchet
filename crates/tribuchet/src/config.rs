@@ -91,9 +91,7 @@ pub struct HubConfig {
     /// external-builders and max-jobs settings) whenever the
     /// known or the connected workers change, so a local nix-daemon
     /// hands it the builds of every known worker's systems, even while
-    /// those workers are away. Beside it, at the fragment's path with
-    /// `.machines.json` appended, it keeps the connected workers as a
-    /// list of machines with their job slots.
+    /// those workers are away.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.
@@ -148,6 +146,13 @@ pub struct NixConfig {
     /// to local execution.
     #[serde(default = "default_max_jobs_cap")]
     pub max_jobs_cap: u32,
+    /// When set, the hub also writes its known workers to this file as
+    /// machines, for a scheduler that places builds by their free slots:
+    /// per worker, the features it honors for each system, and its
+    /// max-jobs scaled by `oversubscribe_percent` (at least 1), 0 while
+    /// it is not connected.
+    #[serde(default)]
+    pub farm_path: Option<PathBuf>,
 }
 
 fn default_oversubscribe_percent() -> u32 {
@@ -348,6 +353,14 @@ mod tests {
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
         assert!(!parse("").sandbox);
         assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn nix_config_takes_a_farm_path() {
+        let set = "[nix-config]\npath = '/n'\nattach-program = '/a'\nfarm-path = '/f.json'";
+        let cfg: HubConfig = toml::from_str(set).unwrap();
+        let farm = cfg.nix_config.and_then(|n| n.farm_path);
+        assert_eq!(farm, Some(PathBuf::from("/f.json")), "farm-path");
     }
 
     #[test]

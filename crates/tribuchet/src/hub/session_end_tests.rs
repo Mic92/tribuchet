@@ -25,6 +25,7 @@ fn hub(path: &Path, max_jobs_cap: u32) -> Arc<HubState> {
         attach_program: "/attach".into(),
         oversubscribe_percent: 100,
         max_jobs_cap,
+        farm_path: None,
     });
     Arc::new(state)
 }

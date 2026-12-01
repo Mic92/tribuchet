@@ -1,46 +1,58 @@
-//! The machines file beside the nix.conf fragment: the connected
-//! workers as the machines the hub's nix-daemon hands builds on to,
-//! for a scheduler that places builds here by their free slots.
+//! The machines file at nix-config's farm-path: the known workers as the
+//! machines the hub's nix-daemon hands builds on to, for a scheduler that
+//! places builds here by their free slots.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::json;
 
-use super::{WorkerCaps, write_atomic};
+use super::super::known::Systems;
+use super::{HubState, WorkerCaps, write_atomic};
 use crate::config::NixConfig;
 
 #[cfg(test)]
 #[path = "machines_tests.rs"]
 mod tests;
 
-/// The fragment's path with `.machines.json` appended.
-pub(super) fn path(fragment: &Path) -> PathBuf {
-    let mut name = fragment.as_os_str().to_owned();
-    name.push(".machines.json");
-    name.into()
-}
-
-/// One machine per connected session, ordered by worker name: the
-/// features it honors for each system, and its job slots scaled and
-/// capped as the fragment's max-jobs is. At least 1: a reader takes
-/// `"jobs": 0` as a machine that takes no build.
-pub(super) fn render(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String {
-    let sessions: BTreeMap<_, _> = caps.iter().map(|(id, c)| ((&c.name, id), c)).collect();
-    let machines: Vec<_> = sessions
-        .values()
-        .map(|c| {
-            let systems: BTreeMap<_, BTreeSet<_>> = c
-                .systems
-                .iter()
-                .map(|(s, f)| (s, f.iter().collect()))
-                .collect();
-            let scaled = u64::from(c.max_jobs) * u64::from(cfg.oversubscribe_percent) / 100;
-            json!({"jobs": scaled.min(u64::from(cfg.max_jobs_cap)).max(1), "systems": systems})
+/// One machine per known worker, ordered by name: the features it honors
+/// for each system, and its job slots: 0 exactly while it is not
+/// connected; once connected, the most any of its sessions has, scaled by
+/// `percent`, and at least 1, since a reader takes `"jobs": 0` as a
+/// machine that takes no build.
+pub(super) fn render(
+    known: &BTreeMap<String, Systems>,
+    caps: &HashMap<u64, WorkerCaps>,
+    percent: u32,
+) -> String {
+    let mut jobs: HashMap<&str, u64> = HashMap::new();
+    for c in caps.values() {
+        let scaled = (u64::from(c.max_jobs) * u64::from(percent) / 100).max(1);
+        let have = jobs.entry(c.name.as_str()).or_default();
+        *have = (*have).max(scaled);
+    }
+    let machines: Vec<_> = (known.iter())
+        .map(|(name, systems)| {
+            let jobs = jobs.get(name.as_str()).copied().unwrap_or(0);
+            json!({"jobs": jobs.min(u64::from(u32::MAX)), "systems": systems})
         })
         .collect();
     format!("{}\n", json!({ "machines": machines }))
+}
+
+impl HubState {
+    /// Mirror the known workers to `cfg`'s farm-path, when set, under the
+    /// known set's lock and then the connected set's, as the fragment.
+    pub(super) fn regen_machines(&self, cfg: &NixConfig) {
+        let Some(path) = &cfg.farm_path else {
+            return;
+        };
+        self.known.with_workers(|known| {
+            let caps = self.worker_caps.lock().unwrap();
+            write_changed(path, &render(known, &caps, cfg.oversubscribe_percent));
+        });
+    }
 }
 
 /// Write the fragment or the machines file unless it holds `content`.

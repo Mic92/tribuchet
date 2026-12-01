@@ -32,7 +32,7 @@
     };
     nixConfigPath = {
       type = types.option types.string;
-      description = "Enable dynamic external-builders: path of the hub-written nix.conf fragment. The hub also keeps `<path>.machines.json`: the connected workers as machines with their job slots.";
+      description = "Enable dynamic external-builders: path of the hub-written nix.conf fragment.";
     };
     oversubscribePercent = {
       type = types.int;

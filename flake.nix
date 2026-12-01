@@ -196,6 +196,38 @@
                 }
               )
             );
+
+          # Evaluation-only check that the NixOS module hands farmPath to the
+          # hub's nix-config; no VM test runs the hub in dynamic mode.
+          nixos-module-farm-path =
+            let
+              eval = nixpkgs.lib.nixosSystem {
+                modules = [
+                  self.nixosModules.default
+                  {
+                    nixpkgs.hostPlatform = "x86_64-linux";
+                    boot.isContainer = true;
+                    system.stateVersion = nixpkgs.lib.trivial.release;
+                    services.tribuchet-hub = {
+                      enable = true;
+                      externalBuilders = {
+                        enable = true;
+                        dynamic = true;
+                        farmPath = "/run/tribuchet/farm.json";
+                      };
+                    };
+                  }
+                ];
+              };
+              got = eval.config.services.tribuchet-hub.settings.nix-config.farm-path or "none";
+            in
+            pkgs.runCommand "nixos-module-farm-path" { } ''
+              if [ ${nixpkgs.lib.escapeShellArg got} != /run/tribuchet/farm.json ]; then
+                echo "farm-path in the hub's nix-config: ${got}" >&2
+                exit 1
+              fi
+              touch $out
+            '';
         }
       );
 

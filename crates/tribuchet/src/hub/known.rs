@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use super::state::{WorkerCaps, write_atomic};
 
 /// System -> the features a worker honors for it.
-type Systems = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Systems = BTreeMap<String, BTreeSet<String>>;
 
 /// Why a worker was not decommissioned.
 #[derive(Debug, PartialEq, Eq)]
@@ -91,6 +91,11 @@ impl Known {
         if let Err(e) = fs::create_dir_all(dir).and_then(|()| write_atomic(path, &json)) {
             tracing::error!(path = %path.display(), "storing the known workers: {e}");
         }
+    }
+
+    /// `f` of the known workers, by name, under this set's lock.
+    pub(super) fn with_workers<T>(&self, f: impl FnOnce(&BTreeMap<String, Systems>) -> T) -> T {
+        f(&self.workers.lock().unwrap())
     }
 
     /// `f` of the systems the known workers serve, under this set's lock,

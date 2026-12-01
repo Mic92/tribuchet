@@ -26,6 +26,7 @@ fn hub(dir: &Path) -> Arc<HubState> {
         attach_program: "/attach".into(),
         oversubscribe_percent: 100,
         max_jobs_cap: 1,
+        farm_path: None,
     });
     state.known = Known::open(&dir.join("known-workers"));
     Arc::new(state)

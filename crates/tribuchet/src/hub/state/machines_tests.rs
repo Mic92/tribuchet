@@ -1,26 +1,30 @@
-//! The machines file the hub keeps beside its nix.conf fragment.
+//! The machines file the hub keeps at nix-config's farm-path.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::render;
 use crate::config::NixConfig;
 use crate::hub::CapsGuard;
-use crate::hub::state::{HubState, WorkerCaps};
+use crate::hub::state::{HubState, WorkerCaps, write_atomic};
 
-/// A hub whose fragment is in `dir`, and the path of its machines file.
-fn hub(dir: &Path) -> (Arc<HubState>, PathBuf) {
+/// A hub whose fragment is in `dir`, with farm-path set there when
+/// `farm`, and the path of its machines file.
+fn hub(dir: &Path, farm: bool) -> (Arc<HubState>, PathBuf) {
+    let file = dir.join("farm.json");
     let mut state = HubState::for_test(Duration::from_secs(30));
     state.nix_config = Some(NixConfig {
         path: dir.join("nix.conf"),
         attach_program: "/attach".into(),
         oversubscribe_percent: 150,
         max_jobs_cap: 256,
+        farm_path: farm.then(|| file.clone()),
     });
-    (Arc::new(state), dir.join("nix.conf.machines.json"))
+    (Arc::new(state), file)
 }
 
 fn caps(name: &str, system: &str, features: &[&str], max_jobs: u32) -> WorkerCaps {
@@ -33,56 +37,88 @@ fn caps(name: &str, system: &str, features: &[&str], max_jobs: u32) -> WorkerCap
     }
 }
 
-/// Each connected session is one machine, ordered by worker name and
-/// then by session: its features for each system, and its job slots
-/// scaled by the percent, at least 1 and at most the cap.
+/// One machine per known worker, ordered by name: its features for each
+/// system, and the most job slots any of its sessions has, scaled by the
+/// percent and not capped, at least 1; 0 for a worker that left.
 #[test]
-fn sessions_are_machines_with_scaled_job_slots() {
+fn known_workers_are_machines_with_scaled_job_slots() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, file) = hub(dir.path());
-    let mut both = caps("b", "x86_64-linux", &["kvm", "big-parallel"], 3);
-    both.systems.insert("i686-linux".to_owned(), HashSet::new());
-    let _both = CapsGuard::new(state.clone(), both);
-    let _idle = CapsGuard::new(state.clone(), caps("a", "aarch64-linux", &[], 0));
-    let _wide = CapsGuard::new(state, caps("a", "aarch64-linux", &[], 1000));
+    let (state, file) = hub(dir.path(), true);
+    let left = CapsGuard::new(state.clone(), caps("c", "aarch64-linux", &[], 2));
+    drop(left);
+    let a = |max_jobs| {
+        let mut w = caps("a", "x86_64-linux", &["kvm", "big-parallel"], max_jobs);
+        w.systems.insert("i686-linux".to_owned(), HashSet::new());
+        CapsGuard::new(state.clone(), w)
+    };
+    let (_small, _wide) = (a(3), a(1000));
+    let _idle = CapsGuard::new(state, caps("b", "aarch64-linux", &[], 0));
 
     let arm = r#""systems":{"aarch64-linux":[]}"#;
     let x86 = r#""systems":{"i686-linux":[],"x86_64-linux":["big-parallel","kvm"]}"#;
-    let want = format!(r#"[{{"jobs":1,{arm}}},{{"jobs":256,{arm}}},{{"jobs":4,{x86}}}]"#);
+    let want = format!(r#"[{{"jobs":1500,{x86}}},{{"jobs":1,{arm}}},{{"jobs":0,{arm}}}]"#);
     let want = format!("{{\"machines\":{want}}}\n");
     let machines = fs::read_to_string(file).unwrap_or_default();
-    assert_eq!(machines, want, "three sessions");
+    assert_eq!(machines, want, "three known workers");
 }
 
-/// The file follows the sessions: written at a registration, left as
-/// it is while its text does not change, written again at a session's end.
+/// The file follows a worker: written at its registration, left as it
+/// is while its text does not change, at 0 once it left, and without it
+/// once it is forgotten.
 #[test]
-fn the_file_follows_the_sessions() {
+fn the_file_follows_a_worker() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, file) = hub(dir.path());
-    let worker = CapsGuard::new(state.clone(), caps("w", "x86_64-linux", &["kvm"], 2));
-    let machines = fs::read_to_string(&file).unwrap_or_default();
-    let want = r#"{"machines":[{"jobs":3,"systems":{"x86_64-linux":["kvm"]}}]}"#;
-    assert_eq!(machines.trim_end(), want, "a worker is connected");
-    let fragment = fs::read_to_string(dir.path().join("nix.conf")).unwrap_or_default();
-    assert!(
-        fragment.starts_with("external-builders = "),
-        "the fragment too"
-    );
+    let (state, file) = hub(dir.path(), true);
+    let read = || fs::read_to_string(&file).unwrap_or_default();
+    let at = |jobs: u32| {
+        format!("{{\"machines\":[{{\"jobs\":{jobs},\"systems\":{{\"x86_64-linux\":[]}}}}]}}\n")
+    };
+    let worker = CapsGuard::new(state.clone(), caps("w", "x86_64-linux", &[], 2));
+    assert_eq!(read(), at(3), "a worker is connected");
 
     let written = fs::metadata(&file).unwrap().ino();
     state.regen_nix_config();
     let kept = fs::metadata(&file).unwrap().ino();
     assert_eq!(kept, written, "nothing changed");
 
-    let idle = CapsGuard::new(state, caps("w", "x86_64-linux", &["kvm"], 0));
-    let machines = fs::read_to_string(&file).unwrap_or_default();
-    let kvm = r#""systems":{"x86_64-linux":["kvm"]}"#;
-    let two = format!(r#"{{"machines":[{{"jobs":3,{kvm}}},{{"jobs":1,{kvm}}}]}}"#);
-    assert_eq!(machines.trim_end(), two, "two machines");
-
-    drop(idle);
     drop(worker);
-    let machines = fs::read_to_string(&file).unwrap_or_default();
-    assert_eq!(machines, "{\"machines\":[]}\n", "the worker left");
+    assert_eq!(read(), at(0), "the worker left");
+    state.known.forget("w", || false).unwrap();
+    state.regen_nix_config();
+    assert_eq!(read(), "{\"machines\":[]}\n", "the worker is forgotten");
+}
+
+/// Without farm-path the hub writes no machines file: the fragment's
+/// directory holds the fragment alone.
+#[test]
+fn no_farm_path_writes_no_machines_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _) = hub(dir.path(), false);
+    let _worker = CapsGuard::new(state, caps("w", "x86_64-linux", &[], 1));
+    let names: Vec<_> = (fs::read_dir(dir.path()).unwrap())
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["nix.conf"], "a file beside the fragment");
+}
+
+/// A write never takes another file's temporary: a machines file beside a
+/// fragment of its stem (hub.json, hub.conf) leaves hub.tmp alone.
+#[test]
+fn a_write_leaves_another_files_temporary_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("hub.tmp");
+    fs::write(&other, "the other write's").unwrap();
+    write_atomic(&dir.path().join("hub.json"), "farm").unwrap();
+    let left = fs::read_to_string(&other).unwrap_or_default();
+    assert_eq!(left, "the other write's", "the other temporary");
+}
+
+/// Job slots that the percent takes past u32 are written as u32's largest,
+/// the most a reader takes.
+#[test]
+fn job_slots_past_u32_are_clamped() {
+    let known = BTreeMap::from([("w".to_owned(), BTreeMap::new())]);
+    let sessions = HashMap::from([(1, caps("w", "x86_64-linux", &[], u32::MAX))]);
+    let want = "{\"machines\":[{\"jobs\":4294967295,\"systems\":{}}]}\n";
+    assert_eq!(render(&known, &sessions, 150), want, "clamped to u32");
 }
