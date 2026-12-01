@@ -234,24 +234,24 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services and
-abstract sockets are never reachable from there. On top of that the
-optional `fod-network` setting filters which destinations such builds
-may connect to. It lives in the worker's freeform settings, so with
+[presto-pasta] user-mode NAT. The worker's loopback services, its
+abstract sockets and the addresses of its own interfaces are never
+reachable from there. A destination that is not public, or that is on
+a network one of the worker's interfaces is on, is reachable only where
+a rule allows it. The optional `fod-network` setting holds the rules
+and filters which destinations such builds may connect to. It lives in
+the worker's freeform settings, so with
 the NixOS module it is plain Nix:
 
 ```nix
 services.tribuchet-worker.settings.fod-network = {
-  # action when no rule matches (default: "allow")
+  # action when no rule matches a public destination (default: "allow")
   default = "allow";
 
   # ordered rules, first match wins
   rules = [
     {
-      action = "deny";
-      dst = "private"; # loopback, RFC 1918, link-local, ULA, CGNAT, ...
-    }
-    {
+      # a private destination needs a rule
       action = "allow";
       dst = "10.20.0.15"; # single IP or CIDR, IPv4 or IPv6
       ports = [ "443" ];
@@ -276,9 +276,11 @@ Without the module the same structure goes into worker.toml as a
 
 Each rule matches on the destination of a new outbound connection:
 
-- `dst`: `"any"`, `"private"` (everything non-public: loopback,
-  RFC 1918, link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
-  like `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
+  link-local, ULA, CGNAT, multicast, and any host on a network the
+  worker is on), a single IP, or a CIDR
+  like `"192.0.2.0/24"` or `"2001:db8::/32"`. No rule opens loopback
+  or an address of the worker itself.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
 - `ports`: destination ports, single (`"443"`) or inclusive ranges
   (`"8000-8999"`). Empty or omitted means any port.
