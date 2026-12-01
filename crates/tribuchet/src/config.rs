@@ -89,9 +89,9 @@ pub struct HubConfig {
     pub tailscale_allowed_tags: Vec<String>,
     /// When set, the hub rewrites a nix.conf fragment (the
     /// external-builders and max-jobs settings) whenever the
-    /// connected-worker set changes or a departed worker's
-    /// `worker_grace_secs` ends, so a local nix-daemon offloads to the
-    /// systems of the connected workers and of those still awaited.
+    /// known or the connected workers change, so a local nix-daemon
+    /// hands it the builds of every known worker's systems, even while
+    /// those workers are away.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.

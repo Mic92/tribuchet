@@ -98,27 +98,6 @@ impl Drop for CapsGuard {
     }
 }
 
-/// Keeps a departed worker's systems in the nix.conf fragment until
-/// dropped: Nix hands the hub the builds that wait for the worker.
-struct Away {
-    state: Arc<HubState>,
-    id: u64,
-}
-
-impl Away {
-    fn new(state: Arc<HubState>, id: u64, caps: WorkerCaps) -> Self {
-        state.away.lock().unwrap().insert(id, caps);
-        Self { state, id }
-    }
-}
-
-impl Drop for Away {
-    fn drop(&mut self) {
-        self.state.away.lock().unwrap().remove(&self.id);
-        self.state.regen_nix_config();
-    }
-}
-
 /// Routes the single worker stream to per-build channels so multiple
 /// jobs share one session. Dropping a sender closes the job's receiver,
 /// which it observes as the worker going away.
@@ -366,15 +345,7 @@ async fn worker_loop(
     // Builds in flight fail through their closed router channels.
     route.abort();
     router.close_all();
-    // The worker is awaited for the grace, and listed that long. A hub
-    // that stops drops the task, and with it the listing.
-    let away = Away::new(state.clone(), worker_id, caps);
     drop(caps_guard);
-    let grace = state.worker_grace;
-    tokio::spawn(async move {
-        tokio::time::sleep(grace).await;
-        drop(away);
-    });
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }

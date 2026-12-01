@@ -68,7 +68,6 @@ impl Known {
 
     /// `f` of the systems the known workers serve, under this set's lock,
     /// which a registration takes before the connected set's.
-    #[cfg(test)]
     pub(super) fn with_systems<T>(&self, f: impl FnOnce(&BTreeSet<&str>) -> T) -> T {
         let workers = self.workers.lock().unwrap();
         f(&workers

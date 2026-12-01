@@ -5,7 +5,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::runtime::Builder;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
@@ -75,11 +74,10 @@ fn listed(path: &Path) -> (bool, Option<u32>) {
     (fragment.contains(SYSTEM), jobs)
 }
 
-/// A worker whose session has just ended is awaited for the grace: a
-/// build for its platform waits for it. The fragment says the same to
-/// Nix: it lists the worker's system until the grace ends.
+/// A worker whose session has ended stays known: the fragment lists its
+/// system after the grace too, so Nix hands the hub its builds.
 #[tokio::test(start_paused = true)]
-async fn the_fragment_lists_the_system_of_a_worker_that_just_left() {
+async fn the_fragment_lists_the_system_of_a_worker_that_left() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nix.conf");
     a_session_ends(&hub(&path, 1)).await;
@@ -102,33 +100,8 @@ async fn the_fragment_lists_the_system_of_a_worker_that_just_left() {
     sleep(Duration::from_secs(2)).await;
     let fragment = fs::read_to_string(&path).unwrap();
     assert!(
-        !fragment.contains(SYSTEM),
-        "the grace ended a second ago, and the fragment lists the system: {fragment}"
-    );
-}
-
-/// A hub that stops lists no system: its runtime drops the task that
-/// holds the departed worker's listing.
-#[test]
-fn a_stopped_hub_lists_no_system() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("nix.conf");
-    let rt = Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .unwrap();
-    rt.block_on(a_session_ends(&hub(&path, 1)));
-    let fragment = fs::read_to_string(&path).unwrap();
-    assert!(
         fragment.contains(SYSTEM),
-        "the worker left just now, and the fragment does not list its system: {fragment}"
-    );
-    drop(rt);
-    let fragment = fs::read_to_string(&path).unwrap();
-    assert!(
-        !fragment.contains(SYSTEM),
-        "the hub stopped, and the fragment lists the system: {fragment}"
+        "the grace ended a second ago, and the fragment does not list the system: {fragment}"
     );
 }
 
@@ -159,7 +132,7 @@ async fn a_worker_back_inside_the_grace_changes_nothing() {
 
 /// Two workers of one system. While one is connected the system is
 /// listed and `max-jobs` counts that one alone; once both have left,
-/// the system is listed until the grace of the last to leave ends.
+/// the system is still listed, with no `max-jobs`.
 #[tokio::test(start_paused = true)]
 async fn two_workers_of_one_system_leave_one_after_the_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,28 +151,5 @@ async fn two_workers_of_one_system_leave_one_after_the_other() {
     sleep(Duration::from_secs(29)).await;
     assert_eq!(listed(&path), (true, None), "a second of grace left");
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(listed(&path), (false, None), "the last grace has ended");
-}
-
-/// A listing belongs to a session, not to a worker's name or system:
-/// a worker reconnects before the hub sees its old session end, then
-/// leaves again. The end of the old session's grace leaves the system
-/// listed until the new session's grace ends.
-#[tokio::test(start_paused = true)]
-async fn a_listing_ends_with_the_grace_of_its_own_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("nix.conf");
-    let state = hub(&path, 8);
-    let old = connect(&state, "w", SYSTEM).await;
-    let new = connect(&state, "w", SYSTEM).await;
-
-    leaves(old).await;
-    assert_eq!(listed(&path), (true, Some(1)), "the old session ended");
-    sleep(Duration::from_secs(10)).await;
-    leaves(new).await;
-    assert_eq!(listed(&path), (true, None), "the new session ended");
-    sleep(Duration::from_secs(21)).await;
-    assert_eq!(listed(&path), (true, None), "the old grace has ended");
-    sleep(Duration::from_secs(10)).await;
-    assert_eq!(listed(&path), (false, None), "the new grace has ended");
+    assert_eq!(listed(&path), (true, None), "the last grace has ended");
 }

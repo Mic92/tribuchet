@@ -135,11 +135,13 @@ pub fn run(cfg: HubConfig) -> Result<()> {
 }
 
 /// The hub's state as `cfg` sets it, with the known workers stored at
-/// `known`.
+/// `known`, its nix.conf fragment listing them before any connects (/run
+/// is emptied by a reboot).
 fn open_state(cfg: &HubConfig, chunks: Arc<ChunkCache>, known: &Path) -> HubState {
     let grace = Duration::from_secs(cfg.worker_grace_secs);
     let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
     state.known = Known::open(known);
+    state.regen_nix_config();
     state
 }
 
@@ -266,11 +268,15 @@ mod tests {
     use super::*;
     use crate::hub::state::WorkerCaps;
 
-    /// The hub opens the known workers as it starts.
+    /// The hub opens the known workers as it starts, and lists their
+    /// systems in the nix.conf fragment before any of them connects.
     #[test]
-    fn a_starting_hub_knows_its_workers() {
+    fn a_starting_hub_lists_its_known_workers() {
         let dir = tempfile::tempdir().unwrap();
-        let known = dir.path().join("known-workers");
+        let (known, path) = (
+            dir.path().join("known-workers"),
+            dir.path().join("nix.conf"),
+        );
         let caps = WorkerCaps {
             name: "w".into(),
             connected_at: Instant::now(),
@@ -278,7 +284,8 @@ mod tests {
             max_jobs: 1,
         };
         Known::open(&known).join(&caps, || {});
-        let cfg: HubConfig = toml::from_str("").unwrap();
+        let set = format!("[nix-config]\npath = {path:?}\nattach-program = '/a'");
+        let cfg: HubConfig = toml::from_str(&set).unwrap();
         let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
         let state = open_state(&cfg, chunks, &known);
         assert!(
@@ -286,5 +293,7 @@ mod tests {
                 .known
                 .with_systems(|s| *s == BTreeSet::from(["x86_64-linux"]))
         );
+        let listed = fs::read_to_string(&path).unwrap_or_default();
+        assert!(listed.contains(r#""systems":["x86_64-linux"]"#), "{listed}");
     }
 }
