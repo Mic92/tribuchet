@@ -5,9 +5,10 @@
   tribuchet,
   nixosModule,
   # "builds", "nspawn", "lifecycle", or one whose tests are
-  # crates/tribuchet/tests/e2e/PHASE.rs: independent derivations
-  # instead of one long serial run, and only nspawn seeds the ~900 MB
-  # container closure into the VM stores.
+  # crates/tribuchet/tests/e2e/PHASE.rs and whose additions to the nodes,
+  # if any, tests/phase-PHASE.nix: independent derivations instead of one
+  # long serial run, and only nspawn seeds the ~900 MB container closure
+  # into the VM stores.
   phase,
 }:
 { pkgs, lib, ... }:
@@ -17,6 +18,11 @@ let
     "nspawn"
     "lifecycle"
   ];
+  phaseNodes =
+    let
+      f = ./tests + "/phase-${phase}.nix";
+    in
+    if builtins.pathExists f then import f { inherit pkgs lib tribuchet; } else { };
   # A phase whose filter matches no test fails before any VM boots,
   # instead of passing with "0 passed".
   listed = lib.optionalString (!upstreamPhase) ''
@@ -214,7 +220,10 @@ in
           }
         '';
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.hub or { })
+        ];
         services.tribuchet-hub = {
           enable = true;
           # keep the no-worker decline quick for the fallback subtest
@@ -270,7 +279,10 @@ in
         virtualisation.cores = 2;
         virtualisation.additionalPaths = nspawnPaths;
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.worker or { })
+        ];
         services.tribuchet-worker = {
           enable = true;
           package = tribuchet;
