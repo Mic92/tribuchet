@@ -63,6 +63,39 @@ async fn a_further_loss_past_the_cap_fails_the_waiting_client() {
     assert!(state.queue.lock().await.is_empty(), "kept again");
 }
 
+/// A client that finds a build whose answer was decided, before it is
+/// unlisted, does not join it: once it is unlisted the client starts a
+/// build of its own, never reading the answer meant for the others.
+#[tokio::test(start_paused = true)]
+async fn a_client_after_the_decision_starts_a_build_of_its_own() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let _worker = register(&state, "w1", &[]);
+    let svc = submit::AttachSvc {
+        state: state.clone(),
+    };
+    let h = "00000000000000000000000000000000";
+    let req = |can_local| BuildRequest {
+        system: "x86_64-linux".into(),
+        builder: format!("/nix/store/{h}-bash/bin/bash"),
+        outputs: [("out".to_owned(), format!("/nix/store/{h}-out"))].into(),
+        tmp_dir_in_sandbox: "/build".into(),
+        store_dir: "/nix/store".into(),
+        can_local: Some(can_local),
+        ..Default::default()
+    };
+    let _other = svc.admit(req(false), Vec::new()).await.unwrap();
+    let job = state.queue.lock().await.pop_front().expect("queued");
+    job.replay.decide(Vec::new(), true, false).await;
+    let late = svc.admit(req(true), Vec::new());
+    tokio::pin!(late);
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut late).await;
+    assert!(early.is_err(), "joined a build whose answer was decided");
+    state.finish(&job).await;
+    let late = tokio::time::timeout(Duration::from_secs(10), late).await;
+    assert!(late.expect("no build of its own").is_ok(), "refused");
+    assert_eq!(state.queue.lock().await.len(), 1, "no build of its own");
+}
+
 /// A loss past a cap before the assignment went out (preparing it failed:
 /// an input the hub's daemon does not have) is a loss too: a client whose
 /// Nix would not build it is not failed at once; it waits on, requeued.

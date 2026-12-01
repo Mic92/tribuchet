@@ -39,6 +39,8 @@ struct ReplayInner {
     overflowed: bool,
     subs: Vec<Sub>,
     done: bool,
+    /// Its answer was decided (`decide`): no client joins.
+    closed: bool,
 }
 
 /// A client listening, and whether its own Nix can build the key
@@ -99,13 +101,26 @@ impl Replay {
         &self,
         can_local: bool,
     ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        (self.join(can_local).await).expect("a build answered before it was listed")
+    }
+
+    /// A client joins the build, whose own Nix can build the key or not,
+    /// unless its answer was decided (`decide`): then None, and the build
+    /// is being unlisted.
+    pub(in crate::hub) async fn join(
+        &self,
+        can_local: bool,
+    ) -> Option<mpsc::Receiver<Result<AttachEvent, Status>>> {
         let mut inner = self.inner.lock().await;
+        if inner.closed {
+            return None;
+        }
         if inner.overflowed {
             let (tx, rx) = mpsc::channel(1);
             let _ = tx.try_send(Err(Status::resource_exhausted(
                 "build output exceeded the replay buffer; retry after it finishes",
             )));
-            return rx;
+            return Some(rx);
         }
         // Enough capacity for the whole backlog plus live slack (and
         // one error slot), so the snapshot below cannot drop events.
@@ -131,23 +146,29 @@ impl Replay {
         } else {
             inner.subs.push(Sub { tx, can_local });
         }
-        rx
+        Some(rx)
     }
 
-    /// Send `events` to each client still listening whose own Nix can
-    /// build the key, and drop it (it was declined); the others listen on.
-    /// When no other is left, `events` are published as the build's own,
-    /// as a decline of every client was. How many were declined, and how
-    /// many others still listen.
-    pub(in crate::hub) async fn decline_local(
+    /// Decide the build's answer at this instant: send `events` to each
+    /// client still listening whose own Nix can build the key, if `local`,
+    /// and drop it (it was declined); the others listen on. No client joins
+    /// after it (`join`), unless `keep` and others listen: one that comes
+    /// later starts a build of its own. When no other is left, `events` are
+    /// published as the build's own, as a decline of every client was. How
+    /// many were declined, and how many others still listen.
+    pub(in crate::hub) async fn decide(
         &self,
         events: Vec<attach_event::Event>,
+        local: bool,
+        keep: bool,
     ) -> (usize, usize) {
         let mut inner = self.inner.lock().await;
         let open = |s: &&Sub| !s.tx.is_closed();
-        let waiting = inner.subs.iter().filter(open).filter(|s| !s.can_local);
+        let builds_it = |s: &&Sub| local && s.can_local;
+        let waiting = inner.subs.iter().filter(open).filter(|s| !builds_it(s));
         let waiting = waiting.count();
         let declined = inner.subs.iter().filter(open).count() - waiting;
+        inner.closed = !(keep && waiting > 0);
         if waiting == 0 {
             drop(inner);
             for ev in events {
@@ -159,7 +180,7 @@ impl Replay {
             .map(|e| AttachEvent { event: Some(e) })
             .collect();
         for sub in mem::take(&mut inner.subs) {
-            if !sub.can_local {
+            if !(local && sub.can_local) {
                 inner.subs.push(sub);
                 continue;
             }
@@ -239,5 +260,22 @@ mod tests {
         }
         publisher.await.unwrap();
         assert!(replay.has_subscribers().await);
+    }
+
+    /// A client that comes after the build's answer was decided does not
+    /// join it; one that comes while some wait on past a loss cap does.
+    #[tokio::test]
+    async fn a_client_joining_after_the_decision_is_turned_away() {
+        let kept = Replay::default();
+        let _waiting = kept.subscribe_as(false).await;
+        assert_eq!(kept.decide(Vec::new(), true, true).await, (0, 1));
+        assert!(kept.join(true).await.is_some(), "turned away while kept");
+        let decided = Replay::default();
+        let _waiting = decided.subscribe_as(false).await;
+        assert_eq!(decided.decide(Vec::new(), true, false).await, (0, 1));
+        assert!(
+            decided.join(true).await.is_none(),
+            "joined after its answer"
+        );
     }
 }
