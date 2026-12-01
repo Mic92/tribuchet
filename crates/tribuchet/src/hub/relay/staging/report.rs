@@ -51,6 +51,7 @@ impl Staging<'_> {
             serving = self.serving.is_some(),
             needs = self.needs,
             chunks = self.chunks,
+            idle = ?self.sess.admission.lock().unwrap().idle(),
             "worker has not said the build started"
         );
     }

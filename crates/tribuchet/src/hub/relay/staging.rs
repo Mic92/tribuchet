@@ -20,6 +20,7 @@ use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, err_ctx, err_msg};
+use crate::hub::Admission;
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
@@ -41,13 +42,21 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// What the hub may still send it: its idle slots go into a report.
+    admission: Arc<Mutex<Admission>>,
 }
 
 impl WorkerSession {
+    #[cfg(test)]
     pub(in crate::hub) fn new() -> Self {
+        Self::of(Arc::default())
+    }
+
+    pub(in crate::hub) fn of(admission: Arc<Mutex<Admission>>) -> Self {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            admission,
         }
     }
 

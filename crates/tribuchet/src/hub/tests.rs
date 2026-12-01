@@ -4,7 +4,7 @@ mod placement;
 
 use state::Replay;
 
-use crate::proto::{AttachEvent, BuildRequest, BuildResult, SystemCaps};
+use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, SystemCaps};
 
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
@@ -267,4 +267,28 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
+}
+
+/// A build its worker has not said it started is reported with the
+/// session's idle slots: three of four free, one since sent.
+#[tokio::test(start_paused = true)]
+async fn a_report_names_the_sessions_idle_slots() {
+    testlog::capture();
+    let mut s = session(queued(1), &[]).await;
+    let declared = RequestJob {
+        capacity: 4,
+        assignments: Some(0),
+        free_slots: Some(3),
+    };
+    let msg = Some(worker_message::Msg::RequestJob(declared));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
+    // Past one report, heard from within the silence timeout.
+    for _ in 0..5 {
+        let msg = Some(worker_message::Msg::Heartbeat(Heartbeat::default()));
+        s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(150)).await;
+    }
+    let line = testlog::line("worker has not said the build started");
+    assert!(line.contains("idle=Some(2)"), "{line}");
 }
