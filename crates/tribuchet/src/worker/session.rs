@@ -269,9 +269,11 @@ async fn handle_cancel(
         // concurrently in record_finished cannot slip between the
         // check and the insert.
         let mut map = ctx.resumable.lock().unwrap();
-        // Running or finished, its result is kept a TTL on, no longer
-        // for the hub.
-        if let Some(e) = map.get_mut(&c.dedupe_key) {
+        // Running or finished, its result is kept a TTL on: its dispatch
+        // wants it no longer. A cancel for an earlier adoption leaves it
+        // to the later.
+        let latest = |e: &&mut ResumableBuild| e.build_id == c.build_id;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(latest) {
             e.release();
         }
         if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {

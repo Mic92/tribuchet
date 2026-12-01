@@ -369,3 +369,17 @@ fn a_result_cancelled_while_it_ran_is_kept_a_ttl() {
     let held = held_after_a_heartbeat_and_a_pass(&ctx);
     assert!(!held, "kept a TTL past its Cancel");
 }
+
+/// A Cancel acts only for the latest adoption of its key: the Cancel of
+/// build "b" leaves the result a later assignment adopted as build
+/// "later" to that assignment's session.
+#[test]
+fn a_cancel_for_an_earlier_adoption_leaves_the_result() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = holding(state.path());
+    let (tx, _rx) = assign(&ctx, "later");
+    cancel(&ctx, &tx);
+    release_long_ago(&ctx);
+    let held = held_after_a_heartbeat_and_a_pass(&ctx);
+    assert!(held, "reaped by the Cancel of an earlier adoption");
+}
