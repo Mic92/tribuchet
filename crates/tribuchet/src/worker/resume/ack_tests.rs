@@ -1,6 +1,7 @@
 //! What the hub's acknowledgement of a delivered result leaves on
 //! disk, and when.
 
+use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::{Sender, channel};
 
 use tokio::runtime::{Builder, Runtime};
@@ -114,5 +115,120 @@ fn an_ack_while_the_result_is_read_keeps_it() {
         drop(read);
         ack_delivery(&ctx, "k", "");
         assert!(!held(&ctx), "a result nothing reads was kept");
+    });
+}
+
+/// How many dirs under builds/ hold a state.json, which a restarted
+/// worker adopts a build from.
+fn states(ctx: &WorkerCtx) -> usize {
+    let dirs = fs::read_dir(ctx.state_dir.join("builds")).unwrap();
+    let dirs = dirs.map(|d| d.unwrap().path());
+    dirs.filter(|d| d.join("state.json").exists()).count()
+}
+
+/// Once an ack has removed the key, no state.json of its result is
+/// left, though its files are removed later.
+#[test]
+fn an_acks_state_json_goes_before_its_key() {
+    one_blocking_thread().block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let dir = finished(&ctx, 32);
+        fs::write(dir.join("state.json"), "{}").unwrap();
+
+        let _held = hold();
+        ack_delivery(&ctx, "k", "");
+        assert!(!ctx.resumable.lock().unwrap().contains_key("k"));
+        assert_eq!(states(&ctx), 0, "a state.json outlived its key");
+    });
+}
+
+/// An ack whose state.json cannot be removed (here a dir with a file in
+/// it) keeps the key and the files; once it can, an ack removes them.
+#[test]
+fn an_ack_whose_state_json_stays_keeps_the_result() {
+    one_blocking_thread().block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let dir = finished(&ctx, 32);
+        fs::create_dir_all(dir.join("state.json/stuck")).unwrap();
+        let held = |ctx: &WorkerCtx| ctx.resumable.lock().unwrap().contains_key("k");
+
+        ack_delivery(&ctx, "k", "");
+        assert!(held(&ctx), "the key went while its state.json stays");
+        assert!(dir.join("state.json").exists(), "its files went");
+        fs::remove_dir_all(dir.join("state.json")).unwrap();
+        ack_delivery(&ctx, "k", "");
+        assert!(!held(&ctx), "a result whose state.json went was kept");
+    });
+}
+
+/// Writes the state.json a finished build of key "k" leaves in `dir`.
+fn record(dir: &Path) {
+    let state = BuildState::Finished {
+        dedupe_key: "k".into(),
+        build_id: String::new(),
+        exit_code: 0,
+        usage: Usage::default(),
+        error: String::new(),
+        outputs: vec![],
+        extras: vec![],
+    };
+    fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+/// Whether a worker started anew on `state` adopts a result of key "k".
+async fn adopted_after_a_restart(state: &Path) -> bool {
+    let ctx = WorkerCtx::for_test(state, 1, vec![]);
+    adopt_builds(&ctx).await;
+    ctx.resumable.lock().unwrap().contains_key("k")
+}
+
+/// An ack while a delivery reads the result keeps its key and files,
+/// but not its state.json: a restart does not adopt the acked result.
+#[test]
+fn an_ack_while_the_result_is_read_removes_its_state_json() {
+    one_blocking_thread().block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let dir = finished(&ctx, 32);
+        record(&dir);
+        if let Some(e) = ctx.resumable.lock().unwrap().get_mut("k") {
+            e.delivering = true;
+        }
+
+        ack_delivery(&ctx, "k", "");
+        assert!(ctx.resumable.lock().unwrap().contains_key("k"));
+        let adopted = adopted_after_a_restart(state.path()).await;
+        assert!(!adopted, "a restart adopted the acked result");
+    });
+}
+
+/// Makes every dir under builds/ searchable again.
+fn searchable(ctx: &WorkerCtx) {
+    for d in fs::read_dir(ctx.state_dir.join("builds")).unwrap() {
+        fs::set_permissions(d.unwrap().path(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// An ack that cannot even tell whether state.json is still there
+/// (here its dir may not be searched) keeps the key: the key goes only
+/// with no state.json left.
+#[test]
+fn an_ack_that_cannot_see_its_state_json_keeps_the_key() {
+    one_blocking_thread().block_on(async {
+        let state = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let dir = finished(&ctx, 32);
+        record(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let held = hold();
+        ack_delivery(&ctx, "k", "");
+        let key = ctx.resumable.lock().unwrap().contains_key("k");
+        searchable(&ctx);
+        let left = states(&ctx);
+        let_go(held).await;
+        assert!(key || left == 0, "the key went while its state.json stays");
     });
 }
