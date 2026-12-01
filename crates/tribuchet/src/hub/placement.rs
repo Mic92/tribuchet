@@ -61,7 +61,7 @@ pub(super) async fn hand_over(rooms: &Rooms, room: &Room, publish: impl Future<O
 
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot; any other keeps what it
-/// finds, as does one whose worker does not tell its idle slots.
+/// finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,

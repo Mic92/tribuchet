@@ -145,8 +145,8 @@ struct Admission {
     free: u32,
     /// Builds handed to this session, each sent as one assignment.
     sent: u64,
-    /// The one build `free` held beyond the worker's free slots at its
-    /// last declaration. A worker that does not tell them has none.
+    /// What `free` held beyond the worker's free slots at its last
+    /// declaration: all of it from a worker that does not tell them.
     lookahead: Option<u32>,
 }
 
@@ -161,7 +161,7 @@ impl Admission {
         self.free = r
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
-        self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
+        self.lookahead = Some(r.capacity.saturating_sub(r.free_slots.unwrap_or(0)));
     }
 
     /// Build slots with no build in them or on its way to them.

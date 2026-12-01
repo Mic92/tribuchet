@@ -82,9 +82,9 @@ fn idle_slots_are_what_is_free_less_the_lookahead() {
     // The lookahead build is sent as well: still none, and not below.
     taken.free = 0;
     assert_eq!(taken.idle(), Some(0));
-    // More free slots than capacity leave no lookahead. Untold is no number.
+    // More free slots than capacity leave no lookahead. Untold, all is.
     assert_eq!(declared(0, 1, Some(5)).idle(), Some(1));
-    assert_eq!(declared(0, 3, None).idle(), None);
+    assert_eq!(declared(0, 3, None).idle(), Some(0), "untold idle");
 }
 
 /// A worker stages no build ahead while one already waits for a slot:
@@ -114,11 +114,11 @@ async fn a_build_is_left_to_a_session_with_a_free_slot() {
     assert!(take(&state, &a).await.is_none(), "staged ahead");
 }
 
-/// A worker that predates `free_slots` takes what it asks for, as
-/// before, and nothing is left to it: the hub cannot tell its
-/// lookahead from a free slot.
+/// A worker that predates `free_slots` has no free slot the hub can
+/// tell from its lookahead: nothing is left to it, and it leaves a
+/// build to a session with a free slot as a full one does.
 #[tokio::test]
-async fn a_session_that_tells_nothing_takes_as_before_and_is_left_nothing() {
+async fn a_session_that_tells_nothing_is_full_and_is_left_nothing() {
     let state = hub();
     let a = full(&state);
     let untold = seat(&state, "x86_64-linux", 2, None);
@@ -126,7 +126,7 @@ async fn a_session_that_tells_nothing_takes_as_before_and_is_left_nothing() {
     let j = take(&state, &a).await.expect("left to an untold session");
     state.queue.lock().await.push_back(j);
     let _m = idle(&state, 1);
-    assert!(take(&state, &untold).await.is_some(), "it left a build");
+    assert!(take(&state, &untold).await.is_none(), "it kept a build");
 }
 
 #[tokio::test]
