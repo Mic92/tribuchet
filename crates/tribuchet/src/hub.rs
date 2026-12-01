@@ -29,6 +29,8 @@ use crate::proto::{
 mod chunkcache;
 mod metrics;
 mod relay;
+#[cfg(test)]
+mod semantics;
 mod serve;
 mod state;
 mod submit;
