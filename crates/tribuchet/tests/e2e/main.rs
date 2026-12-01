@@ -23,6 +23,7 @@
 
 mod arbiter;
 mod canlocal;
+mod daemon;
 mod frozen;
 mod harness;
 mod limits;

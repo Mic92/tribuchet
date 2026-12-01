@@ -16,6 +16,7 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::losses::Loss;
 use super::metrics::Metrics;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::submit::resumes;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -28,7 +29,7 @@ mod inflight;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -86,6 +87,9 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
@@ -181,10 +185,11 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
@@ -439,11 +444,8 @@ mod tests {
         let state = HubState::for_test(Duration::ZERO);
         let replay = Arc::new(Replay::default());
         let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
+        let job = queued("x86_64-linux", replay);
+        state.queue.lock().await.push_back(job);
         let keys = ["k1".to_string()].into();
         state.held.lock().unwrap().insert(7, keys);
         let c = caps("x86_64-linux", &[]);
@@ -455,11 +457,8 @@ mod tests {
     async fn queued_job_fails_when_last_capable_worker_leaves() {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let replay = Arc::new(Replay::default());
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay.clone()));
+        let job = queued("x86_64-linux", replay.clone());
+        state.queue.lock().await.push_back(job);
         state.fail_unservable().await;
         assert!(state.queue.lock().await.is_empty());
         let mut rx = replay.subscribe().await;

@@ -1,6 +1,7 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
 use std::mem;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
@@ -17,6 +18,16 @@ use crate::proto::{AttachEvent, attach_event};
 #[derive(Default)]
 pub(in crate::hub) struct Replay {
     inner: Mutex<ReplayInner>,
+    /// The waits (`Wait` bits) the clients were told of since the build
+    /// was last dispatched.
+    told_waiting: AtomicU8,
+}
+
+/// What a build can wait for, told to its clients once per dispatch.
+#[derive(Clone, Copy)]
+pub(in crate::hub) enum Wait {
+    /// The hub's own nix-daemon.
+    Daemon = 1,
 }
 
 #[derive(Default)]
@@ -54,6 +65,9 @@ fn event_size(ev: &attach_event::Event) -> usize {
 impl Replay {
     pub(in crate::hub) async fn publish(&self, ev: attach_event::Event) {
         let sz = event_size(&ev);
+        if matches!(ev, attach_event::Event::Dispatched(_)) {
+            self.told_waiting.store(0, Ordering::Relaxed);
+        }
         let ev = AttachEvent { event: Some(ev) };
         let mut inner = self.inner.lock().await;
         for sub in mem::take(&mut inner.subs) {
@@ -156,6 +170,18 @@ impl Replay {
             }
         }
         (declined, waiting)
+    }
+
+    /// Tell the clients the build waits for `wait`, once until it is
+    /// dispatched. True if this call told them.
+    pub(in crate::hub) async fn tell_waiting(&self, wait: Wait, note: String) -> bool {
+        let bit = wait as u8;
+        if self.told_waiting.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return false;
+        }
+        self.publish(attach_event::Event::Log(note.into_bytes()))
+            .await;
+        true
     }
 
     /// Close all subscriber streams.
