@@ -25,6 +25,7 @@ fn ran(milli: u64) -> BuildUsage {
         cpu_usec: milli * 1000,
         peak_memory_bytes: 7 << 20,
         oom_killed: milli == 64_000,
+        frozen_ms: 0,
     }
 }
 
@@ -231,6 +232,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         cpu_usec: u64::MAX,
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
+        frozen_ms: 0,
     };
     record.result(&used, &named("hello-2.12"), 1, &usage, &Of::default());
     closed(&record);

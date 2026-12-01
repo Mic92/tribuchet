@@ -202,6 +202,7 @@ fn fold(path: &Path) -> Result<Option<Folded>> {
             cpu_usec: count(4)?,
             peak_memory_bytes: count(5)?,
             oom_killed: r.get(6)?,
+            frozen_ms: 0,
         };
         used.result(&req, r.get(2)?, &usage);
     }

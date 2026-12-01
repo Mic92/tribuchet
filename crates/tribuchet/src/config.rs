@@ -212,7 +212,8 @@ pub struct WorkerConfig {
     #[serde(default = "default_build_timeout")]
     pub build_timeout_secs: u64,
     /// Kill builds producing no log output for this many seconds
-    /// (Nix's max-silent-time); 0 disables.
+    /// (Nix's max-silent-time); 0 disables. Neither this nor the
+    /// timeout above counts the time a build's cgroup was frozen.
     #[serde(default)]
     pub max_silent_time_secs: u64,
     /// Kill builds whose log exceeds this many bytes (Nix's

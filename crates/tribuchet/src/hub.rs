@@ -367,7 +367,7 @@ async fn worker_loop(
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
-            if let Some(job) = state.take_job_by_key(worker_id).await {
+            if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 admission.lock().unwrap().sent += 1;
                 break (job, true);
             }
