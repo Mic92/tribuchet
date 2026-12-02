@@ -351,6 +351,9 @@ fn fuller_is_exact() {
     assert!(fuller((1 << 63, 1), (1, 2)).is_gt());
     // Apart by one in 2^53, where a float has no room for it.
     assert!(fuller(((1 << 53) + 1, 1), (1 << 53, 1)).is_gt());
+    // On a size of 0: the fullest, but none is the emptiest.
+    assert!(fuller((1, 0), (u64::MAX, 1)).is_gt());
+    assert!(fuller((0, 0), (1, 2)).is_lt());
 }
 
 /// Telling a build's clients where it runs can wait on a stalled one.

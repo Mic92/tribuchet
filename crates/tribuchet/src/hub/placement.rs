@@ -27,7 +27,7 @@ pub(super) struct Room {
     router: Router,
     /// What its worker registered, where that is a number of cores.
     cores: Option<u32>,
-    /// And where that is a number of bytes its builds may use.
+    /// And the bytes its builds may use: 0 is full by memory.
     memory: Option<u64>,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
@@ -51,7 +51,7 @@ impl Room {
             caps,
             router: router.clone(),
             cores: cores.filter(|c| *c > 0),
-            memory: memory.filter(|m| *m > 0),
+            memory,
             handing: AtomicBool::new(false),
             wake: Notify::new(),
         }
@@ -59,8 +59,12 @@ impl Room {
 }
 
 /// How builds of `a` on a size of `a_size` compare with builds of `b`
-/// on `b_size`: milli-cores on milli-cores, or bytes on bytes.
+/// on `b_size`: milli-cores on milli-cores, or bytes on bytes. Builds
+/// on a size of 0 are the fullest, unless there are none.
 pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
+    if a == 0 || b == 0 {
+        return a.cmp(&b);
+    }
     let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
     on(a, b_size).cmp(&on(b, a_size))
 }
