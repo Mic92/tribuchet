@@ -23,8 +23,8 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
@@ -199,7 +199,8 @@ Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
@@ -225,6 +226,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_build_peak_memory_bytes` | histogram | system | peak memory of a build |
 | `tribuchet_worker_messages_total` | counter | type | messages received from workers |
 | `tribuchet_worker_message_bytes_total` | counter | type | encoded bytes of those messages |
+| `tribuchet_hub_record_dropped_rows_total` | counter | | build results handed to the build record that are not in its file |
 
 `GET /workers` on the same port lists the connected workers as indented
 JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`
