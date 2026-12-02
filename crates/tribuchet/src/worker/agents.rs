@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::Shutdown;
 use std::thread;
 use std::time::Duration;
 
@@ -198,11 +199,11 @@ impl AgentPool {
     }
 
     /// Set an agent aside until a probe reaches it again. False if it
-    /// already was.
+    /// already was, or is not one of the pool's (as `release`).
     pub(super) fn mark_down(&self, socket: &Path) -> bool {
         let mut pool = self.0.lock().unwrap();
         pool.free.retain(|s| s != socket);
-        if pool.down.iter().any(|s| s == socket) {
+        if !pool.all.iter().any(|s| s == socket) || pool.down.iter().any(|s| s == socket) {
             return false;
         }
         pool.down.push(socket.to_path_buf());
@@ -351,6 +352,12 @@ impl AgentBuild {
         };
         Ok(notice)
     }
+
+    /// Stop waiting on the lease: a `wait_exit` blocked on it returns
+    /// an error.
+    pub(super) fn close(&self) {
+        let _ = self.conn.shutdown(Shutdown::Both);
+    }
 }
 
 /// Connect within `within`, waiting at most that long on an agent
@@ -379,9 +386,12 @@ fn bound(conn: &UnixStream, within: Option<Duration>) -> Result<()> {
         .map_err(err_ctx("bounding an agent call"))
 }
 
-/// Fire a control call that replies with an empty message.
-fn control(socket: &Path, call: call::Call) -> Result<()> {
-    control_on(&connect(socket, AGENT_ANSWER)?, call)
+/// Fire a control call that replies with an empty message, within
+/// `within` if given.
+fn control(socket: &Path, within: Option<Duration>, call: call::Call) -> Result<()> {
+    let conn = connect(socket, AGENT_ANSWER)?;
+    bound(&conn, within)?;
+    control_on(&conn, call)
 }
 
 fn control_on(conn: &UnixStream, call: call::Call) -> Result<()> {
@@ -402,20 +412,23 @@ pub(super) fn current_build(socket: &Path) -> Result<Option<String>> {
     Ok(reply.current)
 }
 
-/// Kill the build's processes. The agent keeps the build until Cleanup.
+/// Kill the build's processes, within AGENT_ANSWER: the agent sends
+/// the signals and answers. It keeps the build until Cleanup.
 pub(super) fn kill(socket: &Path, build_id: &str) -> Result<()> {
-    control(
-        socket,
+    control_on(
+        &connect_bounded(socket)?,
         call::Call::Kill(KillRequest {
             build_id: build_id.into(),
         }),
     )
 }
 
-/// Make the finished build's outputs readable by the worker.
-pub(super) fn finish(socket: &Path, build_id: &str) -> Result<()> {
+/// Make the finished build's outputs readable by the worker, within
+/// `within` where the build has a time limit.
+pub(super) fn finish(socket: &Path, build_id: &str, within: Option<Duration>) -> Result<()> {
     control(
         socket,
+        within,
         call::Call::Finish(FinishRequest {
             build_id: build_id.into(),
         }),
@@ -423,10 +436,11 @@ pub(super) fn finish(socket: &Path, build_id: &str) -> Result<()> {
 }
 
 /// Remove the build's scratch dir and scratch outputs; the agent
-/// forgets the build.
-pub(super) fn cleanup(socket: &Path, build_id: &str) -> Result<()> {
+/// forgets the build. Within `within` where the build has a time limit.
+pub(super) fn cleanup(socket: &Path, build_id: &str, within: Option<Duration>) -> Result<()> {
     control(
         socket,
+        within,
         call::Call::Cleanup(CleanupRequest {
             build_id: build_id.into(),
         }),

@@ -91,6 +91,8 @@ struct WorkerCtx {
     fod_network: NetPolicy,
     max_silent_time: Duration,
     max_log_size: u64,
+    /// The build-timeout-secs setting; none sets no limit.
+    build_timeout: Option<Duration>,
     /// memory.max for each build's cgroup.
     build_memory_max_bytes: Option<u64>,
     /// Builder gets the host nix-daemon socket bind-mounted in; the
@@ -414,6 +416,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         fod_network: opts.fod_network.clone(),
         max_silent_time: Duration::from_secs(opts.max_silent_time_secs),
         max_log_size: opts.max_log_size,
+        build_timeout: opts.build_timeout_secs.map(Duration::from_secs),
         build_memory_max_bytes: opts.build_memory_max_bytes,
         recursive_nix: opts.recursive_nix,
         agents: agents::AgentPool::new(opts.agent_sockets.clone()),
@@ -500,6 +503,7 @@ mod tests {
                 fod_network: NetPolicy::default(),
                 max_silent_time: Duration::ZERO,
                 max_log_size: 0,
+                build_timeout: None,
                 build_memory_max_bytes: None,
                 recursive_nix: false,
                 agents: agents::AgentPool::new(agents),

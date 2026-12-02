@@ -1,15 +1,18 @@
 use super::*;
 use std::collections::HashMap;
-use std::os::fd::IntoRawFd;
+use std::os::{fd::IntoRawFd, unix::net::UnixListener};
+use std::sync::mpsc;
 use std::{env, thread};
 
+use sandbox_proto::agent::{Empty, StartReply};
+
 use crate::tmpdir::pack_zstd_dir;
-use crate::worker::agent;
+use crate::worker::build::supervise_agent;
+use crate::worker::resume::ResumeState;
+use crate::worker::{WorkerCtx, agent, sandbox, unix_now};
 
 #[cfg(target_os = "linux")]
-use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, listen};
-#[cfg(target_os = "linux")]
-use std::sync::mpsc;
+mod full_queue;
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -101,10 +104,10 @@ fn agent_runs_a_build_end_to_end() -> Result<()> {
     let (_, exit) = AgentBuild::adopt(&socket, build_id)?;
     assert_eq!(exit, Some(0));
 
-    finish(&socket, build_id)?;
+    finish(&socket, build_id, None)?;
     assert_eq!(fs::read_to_string(output.join("file"))?, "data\n");
 
-    cleanup(&socket, build_id)?;
+    cleanup(&socket, build_id, None)?;
     assert!(!output.exists());
     assert!(!build.scratch_dir.exists());
     Ok(())
@@ -131,7 +134,7 @@ fn an_adopted_lease_has_no_bound() {
     let (adopted, _) = AgentBuild::adopt(&socket, build_id).unwrap();
     assert_eq!(adopted.conn.read_timeout().unwrap(), None);
     assert_eq!(adopted.conn.write_timeout().unwrap(), None);
-    cleanup(&socket, build_id).unwrap();
+    cleanup(&socket, build_id, None).unwrap();
 }
 
 /// A stopped socket unit's file, a missing socket and one that
@@ -164,7 +167,7 @@ fn start_skips_unreachable_agents() -> Result<()> {
     let busy = pool.start(&req, &pack, &log, || false, || {});
     assert!(busy.is_err());
     assert_eq!(pool.usable(), 1);
-    cleanup(&live, build_id)
+    cleanup(&live, build_id, None)
 }
 
 /// With no agent reachable a build waits instead of failing, until
@@ -192,115 +195,255 @@ fn start_waits_for_an_agent() -> Result<()> {
         let (leased, build) = started.join().unwrap()?;
         assert_eq!(leased, socket);
         assert_eq!(build.wait_exit()?.exit_code, 0);
-        cleanup(&socket, build_id)
+        cleanup(&socket, build_id, None)
     })
 }
 
-/// `call` on a socket whose listen queue is full (an agent stopped, or
-/// accepting none), and whether the call was still waiting after
-/// three times `within`: a guard then closes the listener, failing a
-/// connect that waits instead of hanging the test.
-#[cfg(target_os = "linux")]
-fn on_a_full_queue<T>(within: Duration, call: impl FnOnce(&Path) -> T) -> (T, bool) {
+/// A Kill the agent takes and never answers fails within AGENT_ANSWER
+/// instead of holding the build's supervision for ever.
+#[test]
+fn a_silent_agent_does_not_hold_a_kill() {
     let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("full.sock");
-    let listener = rustix::net::socket_with(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .unwrap();
-    bind(&listener, &SocketAddrUnix::new(&socket).unwrap()).unwrap();
-    // Full once it holds more than 0 connections.
-    listen(&listener, 0).unwrap();
-    let _queued = sockpath::connect(&socket).unwrap();
-    let (returned, wait) = mpsc::channel::<()>();
-    let guard = thread::spawn(move || {
-        let fired = wait.recv_timeout(3 * within).is_err();
-        drop(listener);
-        fired
+    let socket = dir.path().join("silent.sock");
+    // Bound and never accepted: the call is taken, no reply comes.
+    let _silent = sockpath::bind(&socket).unwrap();
+    let (done, killed) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(kill(&socket, "b1"));
     });
-    let out = call(&socket);
-    let _ = returned.send(());
-    (out, guard.join().unwrap())
-}
-
-/// A call to an agent with a full listen queue fails before three
-/// AGENT_ANSWER bounds, as unreachable and silent: Linux otherwise
-/// waits in connect(2) until the queue has room.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_full_listen_queue_bounds_the_connect() {
-    let (e, waited) = on_a_full_queue(AGENT_ANSWER, |s| current_build(s).unwrap_err());
-    assert!(!waited, "connect waited: {}", chain(&e));
-    assert!(silent(&e), "not silent: {}", chain(&e));
-    assert!(unreachable(&e), "not unreachable: {}", chain(&e));
-}
-
-/// A held adoption's connect waits its own bound, not AGENT_ANSWER.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_held_adoption_connects_within_its_own_bound() {
-    let within = Duration::from_secs(1);
-    let adopt = |s: &Path| AgentBuild::adopt_within(s, "b1", within).err();
-    let (failed, waited) = on_a_full_queue(within, adopt);
-    let Some(e) = failed else {
-        panic!("adopted from a full queue");
+    let killed = killed
+        .recv_timeout(Duration::from_secs(30))
+        .expect("kill still waits on the silent agent after 30 s");
+    let Err(e) = killed else {
+        panic!("a silent agent answered the kill");
     };
-    assert!(!waited, "adopt waited past its bound: {}", chain(&e));
-    assert!(silent(&e), "adopt not silent: {}", chain(&e));
+    assert!(unreachable(&e), "{}", chain(&e));
 }
 
-/// A handler that does nothing: SIGUSR1 then interrupts a blocked call.
-#[cfg(target_os = "linux")]
-extern "C" fn take_signal(_: libc::c_int) {}
+/// Finish or Cleanup on its own thread, to an agent bound at `name`
+/// that takes the call and never answers. Dropping the listener closes
+/// the connection.
+fn call_silent_agent(
+    dir: &Path,
+    name: &str,
+    call: fn(&Path, &str, Option<Duration>) -> Result<()>,
+    within: Option<Duration>,
+) -> (UnixListener, mpsc::Receiver<Result<()>>) {
+    let socket = dir.join(name);
+    let silent = sockpath::bind(&socket).unwrap();
+    let (done, answered) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(call(&socket, "b1", within));
+    });
+    (silent, answered)
+}
 
-/// `call`, its thread sent SIGUSR1 whenever it is found in connect(2),
-/// and how many signals were sent.
-#[cfg(target_os = "linux")]
-fn signalling_connect<T>(call: impl FnOnce() -> T) -> (T, u32) {
-    // SAFETY: the handler does nothing; the target thread outlives the
-    // signaller, which is joined before this returns.
-    let handler = take_signal as extern "C" fn(libc::c_int);
-    let _ = unsafe { libc::signal(libc::SIGUSR1, handler as libc::sighandler_t) };
-    let target = unsafe { libc::pthread_self() };
-    let tid = rustix::thread::gettid().as_raw_nonzero();
-    let state = format!("/proc/self/task/{tid}/syscall");
-    let connect = libc::SYS_connect.to_string();
-    let (stop, stopped) = mpsc::channel::<()>();
-    let signaller = thread::spawn(move || {
-        let mut sent = 0;
-        while let Err(mpsc::TryRecvError::Empty) = stopped.try_recv() {
-            let now = fs::read_to_string(&state).unwrap_or_default();
-            if now.split_whitespace().next() == Some(connect.as_str()) {
-                let _ = unsafe { libc::pthread_kill(target, libc::SIGUSR1) };
-                sent += 1;
-            }
-            thread::sleep(Duration::from_millis(1));
+/// Where the build has a time limit, Finish and Cleanup to an agent
+/// that never answers fail within the bound they are given.
+#[test]
+fn finish_and_cleanup_end_within_a_declared_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let within = Some(Duration::from_secs(1));
+    let (_f, finished) = call_silent_agent(dir.path(), "finish.sock", finish, within);
+    let (_c, cleaned) = call_silent_agent(dir.path(), "cleanup.sock", cleanup, within);
+    let observe = Duration::from_secs(30);
+    let finished = finished
+        .recv_timeout(observe)
+        .expect("finish still waits on the silent agent after 30 s");
+    let cleaned = cleaned
+        .recv_timeout(observe)
+        .expect("cleanup still waits on the silent agent after 30 s");
+    for (call, res) in [("finish", finished), ("cleanup", cleaned)] {
+        let Err(e) = res else {
+            panic!("a silent agent answered {call}");
+        };
+        assert!(unreachable(&e), "{call}: {}", chain(&e));
+    }
+}
+
+/// Without a time limit Finish and Cleanup are not bounded: they wait
+/// on an agent that never answers until its connection closes.
+#[test]
+fn finish_and_cleanup_set_no_bound_without_a_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (f, finished) = call_silent_agent(dir.path(), "finish.sock", finish, None);
+    let (c, cleaned) = call_silent_agent(dir.path(), "cleanup.sock", cleanup, None);
+    // Well past AGENT_ANSWER: a bound of that order has ended the
+    // calls by now.
+    thread::sleep(Duration::from_secs(30));
+    let waiting = |rx: &mpsc::Receiver<_>| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    assert!(waiting(&finished), "finish gave up with no limit");
+    assert!(waiting(&cleaned), "cleanup gave up with no limit");
+    drop((f, c));
+    let observe = Duration::from_secs(30);
+    let finished = finished
+        .recv_timeout(observe)
+        .expect("finish still waits after its agent closed");
+    let cleaned = cleaned
+        .recv_timeout(observe)
+        .expect("cleanup still waits after its agent closed");
+    assert!(
+        finished.is_err() && cleaned.is_err(),
+        "a closed agent answered"
+    );
+}
+
+/// An agent that starts a build and never reports its exit, as for a
+/// builder in uninterruptible sleep. Kill gets an error when
+/// `kill_fails`, every other call an empty reply.
+fn spawn_stuck_agent(socket: &Path, kill_fails: bool) {
+    let listener = sockpath::bind(socket).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming().flatten() {
+            let Ok((call, _)) = framing::recv_call(&conn) else {
+                continue;
+            };
+            let _ = match call {
+                call::Call::Start(_) => {
+                    framing::send_reply(&conn, reply::Reply::Start(StartReply::default()), &[])
+                }
+                call::Call::Kill(_) if kill_fails => framing::send_error(&conn, "kill failed"),
+                _ => framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &[]),
+            };
+            held.push(conn);
         }
-        sent
     });
-    let out = call();
-    drop(stop);
-    (out, signaller.join().unwrap())
 }
 
-/// Signals taken while a connect waits on a full queue neither fail it
-/// early nor stretch it past its bound.
-#[cfg(target_os = "linux")]
+/// A killed build whose builder never exits fails AGENT_ANSWER after
+/// the kill, whether the kill failed or was answered.
 #[test]
-fn a_signal_does_not_cut_or_stretch_the_connect() {
-    let within = Duration::from_secs(1);
-    let adopt = |s: &Path| AgentBuild::adopt_within(s, "b1", within).err();
-    let call = |s: &Path| signalling_connect(|| adopt(s));
-    let ((failed, sent), waited) = on_a_full_queue(within, call);
-    let Some(e) = failed else {
-        panic!("adopted from a full queue");
-    };
-    assert!(sent > 0, "no signal reached the connect");
-    assert!(!waited, "signal stretched the connect: {}", chain(&e));
-    assert!(silent(&e), "signalled connect not silent: {}", chain(&e));
+fn a_killed_build_that_never_exits_fails() {
+    for kill_fails in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stuck.sock");
+        spawn_stuck_agent(&socket, kill_fails);
+        let pack = fs::File::create(dir.path().join("pack")).unwrap();
+        let log = fs::File::create(dir.path().join("build.log")).unwrap();
+        let req = start_request("b1", "true".into(), vec![]);
+        let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+        // Read as an adopted build's state is; its deadline has passed.
+        let st: ResumeState = serde_json::from_value(serde_json::json!({
+            "dedupe_key": "key-b1",
+            "build_id": "b1",
+            "pid": build.pid,
+            "spec": sandbox::SandboxSpec::default(),
+            "deadline_unix": 0,
+            "agent_socket": &socket,
+        }))
+        .unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+        let build_dir = dir.path().to_path_buf();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = done.send(supervise_agent(&ctx, &st, build_dir, &socket, build));
+        });
+        let fin = finished
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!("still waits on a killed builder after 30 s ({kill_fails})")
+            });
+        assert_eq!((fin.exit_code, fin.error.as_str()), (1, "build timed out"));
+    }
+}
+
+/// An agent whose builds exit with `exit_code` at once, and which drops
+/// every Finish and Cleanup unanswered. A failed build gets no Finish,
+/// so only its Cleanup is lost.
+fn spawn_agent_dropping_finish(socket: &Path, exit_code: i32) {
+    let listener = sockpath::bind(socket).unwrap();
+    thread::spawn(move || {
+        let mut held = Vec::new();
+        for conn in listener.incoming().flatten() {
+            let Ok((call, _)) = framing::recv_call(&conn) else {
+                continue;
+            };
+            let replies = match call {
+                call::Call::Start(_) => vec![
+                    reply::Reply::Start(StartReply::default()),
+                    reply::Reply::Exit(ExitNotice {
+                        exit_code,
+                        ..ExitNotice::default()
+                    }),
+                ],
+                call::Call::Finish(_) | call::Call::Cleanup(_) => continue,
+                _ => vec![reply::Reply::Empty(Empty {})],
+            };
+            for r in replies {
+                let _ = framing::send_reply(&conn, r, &[]);
+            }
+            held.push(conn);
+        }
+    });
+}
+
+/// Supervise a build exiting with `exit_code` on an agent that drops
+/// Finish and Cleanup, with `deadline`; then whether the next build
+/// gets that agent.
+fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lost.sock");
+    spawn_agent_dropping_finish(&socket, exit_code);
+    let pack = fs::File::create(dir.path().join("pack")).unwrap();
+    let log = fs::File::create(dir.path().join("build.log")).unwrap();
+    let req = start_request("b1", "true".into(), vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();
+    let (leased, build) = ctx
+        .agents
+        .start(&req, &pack, &log, || false, || {})
+        .unwrap();
+    let st: ResumeState = serde_json::from_value(serde_json::json!({
+        "dedupe_key": "key-b1",
+        "build_id": "b1",
+        "pid": build.pid,
+        "spec": sandbox::SandboxSpec::default(),
+        "deadline_unix": deadline,
+        "agent_socket": &leased,
+    }))
+    .unwrap();
+    let (task_ctx, build_dir) = (ctx.clone(), dir.path().to_path_buf());
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(supervise_agent(&task_ctx, &st, build_dir, &leased, build));
+    });
+    let fin = finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the build is still supervised after 30 s");
+    assert_eq!(fin.exit_code, 1, "{}", fin.error);
+    let next = ctx.agents.start(&req, &pack, &log, || true, || {});
+    next.is_ok()
+}
+
+/// Where the build has a time limit, an agent that Finish found
+/// unreachable may still be in that call: it is marked down for the
+/// rescan, not handed to the next build. Without a limit it is
+/// released, as before.
+#[test]
+fn an_agent_lost_in_finish_does_not_take_the_next_build() {
+    let taken = next_build_gets_a_lost_agent(0, Some(unix_now() + 3600));
+    assert!(!taken, "the lost agent took the next build");
+    let taken = next_build_gets_a_lost_agent(0, None);
+    assert!(taken, "with no limit the agent was not released");
+}
+
+/// A failed build gets no Finish: an agent lost in its Cleanup alone
+/// is marked down too, where the build has a time limit.
+#[test]
+fn an_agent_lost_in_cleanup_does_not_take_the_next_build() {
+    let taken = next_build_gets_a_lost_agent(1, Some(unix_now() + 3600));
+    assert!(!taken, "the agent lost in Cleanup took the next build");
+}
+
+/// Marking down a socket the pool does not hold changes nothing: it is
+/// not counted down, so the usable count cannot underflow.
+#[test]
+fn marking_down_a_socket_not_in_the_pool_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = AgentPool::new(vec![dir.path().join("1.sock")]);
+    let marked = pool.mark_down(&dir.path().join("other.sock"));
+    assert!(!marked, "a socket not in the pool was marked down");
+    assert_eq!((pool.usable(), pool.down_sockets().len()), (1, 0));
 }
 
 /// The generated seatbelt profile, applied by a real agent: the
@@ -347,8 +490,8 @@ fn seatbelt_profile_confines_the_builder() -> Result<()> {
     let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert!(!outside.exists());
-    finish(&socket, build_id)?;
+    finish(&socket, build_id, None)?;
     assert_eq!(fs::read_to_string(output.join("file"))?, "data\n");
-    cleanup(&socket, build_id)?;
+    cleanup(&socket, build_id, None)?;
     Ok(())
 }

@@ -191,7 +191,6 @@ impl ActiveBuild {
         let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), &socket, build);
         log_done.store(true, Ordering::Relaxed);
         let _ = tailer.join();
-        self.ctx.agents.release(socket);
         Ok(fin)
     }
 
@@ -263,6 +262,14 @@ fn packing_time(deadline_unix: Option<u64>, now_unix: u64) -> Option<Duration> {
     Some(left.max(Duration::from_mins(10)))
 }
 
+/// How long Cleanup of an orphaned build may take: it has no record,
+/// so no deadline; it gets the packing time of a build started now,
+/// never less than a recorded build would. None without a limit.
+pub(in crate::worker) fn orphan_cleanup_time(limit: Option<Duration>) -> Option<Duration> {
+    let now = unix_now();
+    packing_time(deadline_at(now, limit), now)
+}
+
 #[cfg(test)]
 #[path = "no_limit_tests.rs"]
 mod no_limit_tests;
@@ -280,7 +287,14 @@ pub(in crate::worker) fn supervise_agent(
     let log_path = dir.join("build.log");
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
-    let waiter = thread::spawn(move || build.wait_exit());
+    let build = Arc::new(build);
+    let waiter = thread::spawn({
+        let build = build.clone();
+        move || build.wait_exit()
+    });
+    // Set at the kill: from then the builder has AGENT_ANSWER to exit,
+    // or the worker stops waiting and the build fails.
+    let mut killed: Option<Instant> = None;
     let mut aborted: Option<String> = None;
     while !waiter.is_finished() {
         if aborted.is_none() {
@@ -295,7 +309,15 @@ pub(in crate::worker) fn supervise_agent(
                         chain(&e)
                     );
                 }
+                killed = Some(Instant::now());
             }
+        } else if killed.is_some_and(|at| at.elapsed() >= agents::AGENT_ANSWER) {
+            tracing::warn!(
+                id = st.build_id,
+                "the builder did not exit after its kill; the build fails"
+            );
+            build.close();
+            killed = None;
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -311,6 +333,9 @@ pub(in crate::worker) fn supervise_agent(
         }
     };
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
+    // Set when a bounded Finish or Cleanup found the agent unreachable:
+    // it may still be in that call, so it must not take the next build.
+    let mut hung = false;
     let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
         (1, reason, vec![], vec![])
     } else if code != 0 {
@@ -325,8 +350,11 @@ pub(in crate::worker) fn supervise_agent(
         // Finish makes the outputs (at their real store paths on
         // macOS, under the sandbox root on Linux) readable for
         // packing.
-        let deadline = packing_time(st.deadline_unix, unix_now()).map(|t| Instant::now() + t);
-        let packed = agents::finish(socket, &st.build_id)
+        let within = packing_time(st.deadline_unix, unix_now());
+        let deadline = within.map(|t| Instant::now() + t);
+        let finished = agents::finish(socket, &st.build_id, within);
+        hung = within.is_some() && finished.as_ref().is_err_and(agents::unreachable);
+        let packed = finished
             .map_err(err_ctx("finishing the build on its agent"))
             .and_then(|()| {
                 tokio::runtime::Handle::current()
@@ -338,11 +366,22 @@ pub(in crate::worker) fn supervise_agent(
         }
     };
     // The agent removes its scratch dir and the scratch outputs
-    // (packing above already read them) and forgets the build.
-    if let Err(e) = agents::cleanup(socket, &st.build_id) {
+    // (packing above already read them) and forgets the build, within
+    // the packing time where the build has a limit.
+    let within = packing_time(st.deadline_unix, unix_now());
+    let cleaned = agents::cleanup(socket, &st.build_id, within);
+    hung |= within.is_some() && cleaned.as_ref().is_err_and(agents::unreachable);
+    if let Err(e) = cleaned {
         tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
     } else if let Err(e) = agents::shutdown(socket) {
         tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
+    }
+    // A hung agent goes to the rescan, which returns it once it
+    // answers; any other is free for the next build.
+    if hung {
+        ctx.agents.mark_down(socket);
+    } else {
+        ctx.agents.release(socket.to_path_buf());
     }
     FinishedBuild {
         exit_code,
