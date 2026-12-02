@@ -44,8 +44,9 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
    outputs, tmp dir archive size capped) and dedupes by a hash of the
-   request. Nix derives the scratch outputs deterministically from
-   the drvPath, so submissions of the same derivation hash identically:
+   request but its client's limits. Nix derives the scratch outputs
+   deterministically from the drvPath, so submissions of the same
+   derivation hash identically:
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
@@ -66,7 +67,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    `/build`. Logs stream back live through hub to the shim's stdout/stderr
    (Nix shows them as ordinary build output).
 5. On success the worker chunks every scratch output's NAR (bounded in
-   size and by the build deadline) and announces the chunk manifests.
+   size and by the build deadline, where the build has one) and
+   announces the chunk manifests.
    The hub requests the chunks its cache lacks and assembles each NAR,
    checking every chunk's BLAKE3 against the manifest as it relays. The shim unpacks into a temp
    path next to each scratch path and renames into place only after the
@@ -192,11 +194,31 @@ per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
 dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
-results. The hub covers the
+results. A build leases a slot and its agent together, only while
+fewer than min(`max-jobs`, reachable agents) leases are held. The
+builds it adopts all lease their own agent, also past that bound: it
+starts no new build until fewer run. The cleanup of an orphaned agent
+build counts in the same way while it runs. A build whose agent does
+not answer its start keeps its lease without an agent (that agent set
+down) until another is free or the build is cancelled; a lease given
+back, an agent back from down and a cancel each wake it. An agent that
+takes the Adopt call and does not answer it within 7 s does not hold
+up the worker's start. A build with a deadline keeps its key and its
+lease until the agent answers or the deadline passes, its agent then
+set down; one without is dropped like a build its agent no longer has.
+The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
 wait on disk until a worker starts again (or expire undelivered).
+
+On Linux a worker also reads `/proc/net/unix` every 10 s and sets
+aside each free agent whose socket nothing listens on, as a build
+started on it would; the agent is back once it answers a probe. The
+table lists the sockets of the worker's own network namespace, each
+under the path it was bound by. A live agent bound in another
+namespace, or whose socket file was renamed or is mounted at another
+path, is therefore set aside and returned at every rescan.
 
 ## Known limitations (MVP)
 
