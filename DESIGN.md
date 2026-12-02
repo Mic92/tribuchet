@@ -131,6 +131,13 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   agent, but not with the worker or other builds. Since the agent, not
   the worker, owns the builder process, running builds survive worker
   restarts and are re-adopted.
+* A gap, fixable: a fixed-output derivation that passes `outputHash`
+  as a file (`passAsFile`) is not told fixed-output by the rule below.
+  Its builder gets `outputHashPath`, a file in the build's tmp dir,
+  which attach does not read yet, so it sees no declared hash: the
+  build gets no network and no log line, and may be declined like any
+  other. attach could read the hash from that file under
+  `top_tmp_dir/build`.
 * A build has network iff it is fixed-output, told from the path Nix
   chose for its one output, `out`, never from the environment it sets
   for itself (`build_json.rs`): fixed-output where that path is the

@@ -87,13 +87,6 @@ impl BuildJson {
         let env = |name: &str| self.env.get(name).map(String::as_str);
         fixed_output(&self.store_dir, &self.outputs, env, attrs)
     }
-
-    /// Whether the client's Nix builds it once declined (canLocal), as Nix
-    /// says; never one with `network`, which would run in the client host's
-    /// own network. None if Nix does not say.
-    pub fn can_local(&self, network: bool) -> Option<bool> {
-        self.can_build_locally.map(|nix| nix && !network)
-    }
 }
 
 /// The structured attrs Nix wrote in the build's tmp dir `build_dir`, if
@@ -301,18 +294,9 @@ pub(crate) mod tests {
         assert_eq!((patched.timeout, patched.max_silent_time), (600, 60));
     }
 
-    /// canLocal is what Nix wrote, absent if it wrote none, and false for
-    /// a build with network whatever Nix says.
+    /// canBuildLocally is read as Nix wrote it.
     #[test]
-    fn can_local_is_what_nix_says_but_never_for_a_build_with_network() {
-        let mut got = Vec::new();
-        for said in [Some(true), Some(false), None] {
-            let mut doc = doc(&serde_json::json!({}));
-            doc.can_build_locally = said;
-            got.push([false, true].map(|network| doc.can_local(network)));
-        }
-        let want = [[Some(true), Some(false)], [Some(false); 2], [None; 2]];
-        assert_eq!(got, want);
+    fn can_build_locally_is_read_as_nix_wrote_it() {
         let written: BuildJson = serde_json::from_str(
             r#"{"version": 1, "builder": "/bin/sh", "args": [], "env": {},
                 "topTmpDir": "/tmp/x", "tmpDirInSandbox": "/build",

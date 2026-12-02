@@ -65,7 +65,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let fixed_output = sends_fixed_output(told);
     let required_features = required_system_features(&build.env, attrs.as_ref());
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
-    let can_local = build.can_local(fixed_output);
+    let can_local = sends_can_local(told, build.can_build_locally);
     tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
     let req = BuildRequest {
         system: build.system,
@@ -137,6 +137,14 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
 /// only one at the path of the hash it declares (BuildJson::fixed_output).
 fn sends_fixed_output(told: Option<bool>) -> bool {
     told == Some(true)
+}
+
+/// The canLocal attach sends for a build build_json `told` of, whose Nix
+/// wrote `nix`: false for any declaring a content hash, at its path or
+/// not, which the client's Nix would build in its host's network; for
+/// any other, what Nix wrote.
+fn sends_can_local(told: Option<bool>, nix: Option<bool>) -> Option<bool> {
+    told.map_or(nix, |_| Some(false))
 }
 
 /// The line for the log of a build that ended with `code`, as

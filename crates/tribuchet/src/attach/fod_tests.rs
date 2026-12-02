@@ -22,6 +22,17 @@ fn attach_sends_fixed_output_only_for_an_output_at_its_hash() {
     assert_eq!(sent, [true, false, false]);
 }
 
+/// Attach sends canLocal false for any build declaring a content hash,
+/// at its path or not, whatever Nix wrote; for any other, what Nix wrote.
+#[test]
+fn attach_sends_can_local_false_for_any_build_declaring_a_hash() {
+    let told = [Some(true), Some(false), None];
+    let nix = [Some(true), Some(false), None];
+    let got = told.map(|t| nix.map(|n| sends_can_local(t, n)));
+    let want = [[Some(false); 3], [Some(false); 3], nix];
+    assert_eq!(got, want);
+}
+
 /// Only a build declaring a hash it is not at gets the line, whatever its
 /// code but a decline.
 #[test]
