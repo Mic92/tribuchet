@@ -1,8 +1,9 @@
 # Worker and agent units shared by the NixOS module and the flakelet.
 # The worker runs unprivileged and leases every build to a per-uid,
 # socket-activated agent, which owns the builder process and its user
-# namespace, so builds survive worker restarts. Users are DynamicUser:
-# a host that defines tribuchet / tribuchet-agent-N statically wins.
+# namespace, so builds survive worker restarts. The worker is a
+# DynamicUser, each agent a userdb record written before it starts: a
+# host that defines tribuchet / tribuchet-agent-N statically wins.
 {
   pkgs,
   lib,
@@ -20,6 +21,8 @@ let
   auto = agents == "auto";
   agentIds = map toString (lib.range 1 agents);
   agentSocket = i: "${agentUnit}${i}.socket";
+  # agent i's user: unit name without the "@", plus "-user@i"
+  agentUserUnit = "${lib.removeSuffix "@" agentUnit}-user@%i.service";
   stateDir = "/var/lib/tribuchet/a%i";
   # ExecStart cannot do arithmetic or resolve the worker's uid
   agentStart = pkgs.writeShellScript "tribuchet-agent" ''
@@ -27,6 +30,28 @@ let
       --state-dir "/var/lib/tribuchet/a$1" \
       --uid-base "$(( ${toString agentUidBase} + ($1 - 1) * 65536 ))" \
       --worker-uid "$(${lib.getExe' pkgs.coreutils "id"} -u tribuchet)"
+  '';
+  # Agent i's user and group as userdb records, which nss-systemd
+  # resolves by name and, through the links, by id. The id follows
+  # from the name: the i-th below the agents' uid blocks.
+  agentUser = pkgs.writeShellScript "tribuchet-agent-user" ''
+    name=tribuchet-agent-$1 id=$(( ${toString agentUidBase} - $1 ))
+    ${pkgs.coreutils}/bin/mkdir -p /run/userdb
+    echo "{\"userName\":\"$name\",\"uid\":$id,\"gid\":$id}" > "/run/userdb/$name.user"
+    echo "{\"groupName\":\"$name\",\"gid\":$id}" > "/run/userdb/$name.group"
+    ${pkgs.coreutils}/bin/ln -sf "$name.user" "/run/userdb/$id.user" &&
+      ${pkgs.coreutils}/bin/ln -sf "$name.group" "/run/userdb/$id.group"
+  '';
+  # The agents' users are userdb records: without nss-systemd no agent
+  # could start. Refuse to start the worker instead, saying why.
+  firstAgentUserUnit = lib.replaceStrings [ "%i" ] [ "1" ] agentUserUnit;
+  checkAgentUser = pkgs.writeShellScript "${workerUnit}-check-agent-user" ''
+    for db in passwd group; do
+      ${lib.getExe' pkgs.getent "getent"} "$db" tribuchet-agent-1 >/dev/null || {
+        echo "agent user tribuchet-agent-1 not in $db: the agents' users are systemd userdb records in /run/userdb, which resolve only on systemd 249 or later with systemd (nss-systemd) on the $db line of /etc/nsswitch.conf" >&2
+        exit 1
+      }
+    done
   '';
 in
 {
@@ -55,8 +80,22 @@ in
     };
   };
 
+  # Runs before the first start of its agent and stays active: agents
+  # start too often to run it again each time. The agent only wants
+  # it: stopping or restarting it leaves a running build alone.
+  agentUserServiceConfig = {
+    description = "tribuchet build agent %i user";
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${agentUser} %i";
+    };
+  };
+
   agentServiceConfig = {
     description = "tribuchet build agent %i";
+    wants = [ agentUserUnit ];
+    after = [ agentUserUnit ];
     # Exiting after every build is the agent's normal lifecycle.
     unitConfig.StartLimitIntervalSec = 0;
     # One build per activation: let it finish, the next lease runs the
@@ -64,10 +103,15 @@ in
     restartIfChanged = false;
     serviceConfig = {
       ExecStart = "${agentStart} %i";
-      DynamicUser = true;
+      # Not DynamicUser: it forces RestrictSUIDSGID, whose system-call
+      # filter the builds inherit (openat2 fails with ENOSYS). What
+      # else it implied stays, written out.
       User = "tribuchet-agent-%i";
-      # Not StateDirectory: DynamicUser would move it below the 0700
-      # /var/lib/private, out of reach for the worker and the uid block.
+      PrivateTmp = true;
+      RemoveIPC = true;
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      NoNewPrivileges = true;
       # Traverse-only: the per-build scratch dirs are world-writable for
       # the block, but their names are random.
       ExecStartPre = [
@@ -100,14 +144,24 @@ in
   workerServiceConfig = {
     description = "tribuchet build worker";
     wantedBy = [ "multi-user.target" ];
-    # the agent sockets must exist before the worker leases builds
-    wants = lib.optionals (!auto) (map agentSocket agentIds);
-    after = lib.optionals (!auto) (map agentSocket agentIds);
+    # the agent sockets must exist before the worker leases builds;
+    # checkAgentUser needs agent 1's record and user lookups up,
+    # NixOS's nscd included (systemd.special(7))
+    wants = [
+      firstAgentUserUnit
+    ]
+    ++ lib.optionals (!auto) (map agentSocket agentIds);
+    after = [
+      firstAgentUserUnit
+      "nss-user-lookup.target"
+    ]
+    ++ lib.optionals (!auto) (map agentSocket agentIds);
     serviceConfig = {
       Type = "notify";
       DynamicUser = true;
       User = "tribuchet";
       WatchdogSec = "30";
+      ExecStartPre = checkAgentUser;
       ExecStart = "${lib.getExe' package "tribuchet"} worker --config ${workerToml}";
       # Running builds live in the agent services and are re-adopted by
       # the next worker instance.
