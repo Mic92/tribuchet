@@ -1,6 +1,8 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
+use std::collections::BTreeSet;
 use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
@@ -26,7 +28,8 @@ struct ReplayInner {
     /// Buffer cap hit: the backlog is incomplete, so late dedupe
     /// subscribers must error instead of getting a truncated stream.
     overflowed: bool,
-    subs: Vec<EventTx>,
+    /// Each client listening, with the name its request gave it.
+    subs: Vec<(EventTx, Option<Arc<str>>)>,
     done: bool,
 }
 
@@ -48,9 +51,9 @@ impl Replay {
         let sz = event_size(&ev);
         let ev = AttachEvent { event: Some(ev) };
         let mut inner = self.inner.lock().await;
-        for tx in mem::take(&mut inner.subs) {
+        for (tx, owner) in mem::take(&mut inner.subs) {
             match tokio::time::timeout(SUB_STALL, tx.send(Ok(ev.clone()))).await {
-                Ok(Ok(())) => inner.subs.push(tx),
+                Ok(Ok(())) => inner.subs.push((tx, owner)),
                 Ok(Err(_)) => {}
                 Err(_) => tracing::warn!("dropping attach subscriber that stalled"),
             }
@@ -69,7 +72,16 @@ impl Replay {
         inner.events.push(ev);
     }
 
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.subscribe_as(None).await
+    }
+
+    /// A client named `owner` (BuildRequest.client) listens.
+    pub(in crate::hub) async fn subscribe_as(
+        &self,
+        owner: Option<Arc<str>>,
+    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
         let mut inner = self.inner.lock().await;
         if inner.overflowed {
             let (tx, rx) = mpsc::channel(1);
@@ -100,9 +112,18 @@ impl Replay {
                 )));
             }
         } else {
-            inner.subs.push(tx);
+            inner.subs.push((tx, owner));
         }
         rx
+    }
+
+    /// The clients still listening, each name once; those whose request
+    /// named none are one client, None.
+    pub(in crate::hub) async fn owners(&self) -> Vec<Option<Arc<str>>> {
+        let inner = self.inner.lock().await;
+        let open = inner.subs.iter().filter(|(tx, _)| !tx.is_closed());
+        let names: BTreeSet<_> = open.map(|(_, owner)| owner.clone()).collect();
+        names.into_iter().collect()
     }
 
     /// Close all subscriber streams.
@@ -116,7 +137,7 @@ impl Replay {
     /// dropped count as gone even before publish() prunes them.
     pub(in crate::hub) async fn has_subscribers(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.subs.iter().any(|tx| !tx.is_closed())
+        inner.subs.iter().any(|(tx, _)| !tx.is_closed())
     }
 }
 
@@ -147,5 +168,19 @@ mod tests {
         }
         publisher.await.unwrap();
         assert!(replay.has_subscribers().await);
+    }
+
+    /// A build's clients are those still listening, each name once, the
+    /// unnamed as one.
+    #[tokio::test]
+    async fn the_owners_are_the_clients_still_listening() {
+        let replay = Replay::default();
+        let a: Option<Arc<str>> = Some("a".into());
+        let _a = replay.subscribe_as(a.clone()).await;
+        let _again = replay.subscribe_as(a.clone()).await;
+        let gone = replay.subscribe_as(Some("b".into())).await;
+        let _unnamed = replay.subscribe().await;
+        drop(gone);
+        assert_eq!(replay.owners().await, [None, a]);
     }
 }
