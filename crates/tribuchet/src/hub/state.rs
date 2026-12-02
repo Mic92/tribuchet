@@ -17,6 +17,7 @@ use super::producer;
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
+use super::shadow::Shadow;
 use super::submit::resumes;
 use crate::config::NixConfig;
 use crate::fsutil::write_atomic;
@@ -126,6 +127,7 @@ pub(super) struct HubState {
     pub(super) chunks: Arc<ChunkCache>,
     /// Numbers each dispatch's run.
     pub(super) runs: Runs,
+    pub(super) shadow: Arc<Shadow>,
 }
 
 #[derive(Clone)]
@@ -207,6 +209,7 @@ impl HubState {
             nix_config,
             chunks,
             runs: Runs::default(),
+            shadow: Arc::default(),
         }
     }
 

@@ -7,12 +7,12 @@ use std::time::Instant;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
 use super::producer;
+use super::shadow::{Attached, Client};
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, attach_event,
@@ -169,7 +169,7 @@ pub(super) struct AttachSvc {
     pub(super) state: Arc<HubState>,
 }
 
-type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+type BuildStream = Attached;
 
 impl AttachSvc {
     /// Block until a worker can serve `system`+`features`, or return a
@@ -189,7 +189,7 @@ impl AttachSvc {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
-            marked(ReceiverStream::new(rx))
+            marked(Attached::new(rx, Client::untracked()))
         };
         loop {
             // Arm the wakeup before checking, else a worker registering
@@ -213,7 +213,7 @@ impl AttachSvc {
 
 #[tonic::async_trait]
 impl attach_hub_server::AttachHub for AttachSvc {
-    type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+    type BuildStream = Attached;
 
     async fn build(
         &self,
@@ -272,7 +272,7 @@ impl AttachSvc {
         }
 
         let paths = producer::claims(&req);
-        let rx = loop {
+        let (rx, client, replay) = loop {
             // Registered before the checks so a release in between
             // is not missed.
             let released = self.state.inflight.lock().unwrap().released.clone();
@@ -292,9 +292,11 @@ impl AttachSvc {
                 // Its relay_started is this build's already: only the
                 // attach that listed it joins it, and says so only after
                 // this hub acknowledged its RelayStarted.
-                tracing::info!(key, "deduplicating build submission");
                 if let Some(rx) = replay.join(can_local).await {
-                    break (rx, replay);
+                    let sys = (req.system.as_str(), features.as_slice());
+                    let client = self.state.shadow.submit(&key, sys, can_local);
+                    tracing::info!(key, client = client.id, "deduplicating build submission");
+                    break (rx, client, replay);
                 }
                 // Its answer was decided before this client came: once it
                 // is unlisted, this client starts a build of its own.
@@ -319,6 +321,8 @@ impl AttachSvc {
                 notified.await;
                 continue;
             };
+            let sys = (req.system.as_str(), features.as_slice());
+            let client = self.state.shadow.submit(&key, sys, can_local);
             let rx = replay.subscribe_as(can_local).await;
             let joined = replay.clone();
             let job = Job {
@@ -334,13 +338,18 @@ impl AttachSvc {
                 queued_at: Instant::now(),
                 loss: None,
             };
-            tracing::info!(id = job.id, system = job.req.system, "queueing build");
+            tracing::info!(
+                id = job.id,
+                key = job.key,
+                client = client.id,
+                system = job.req.system,
+                "queueing build"
+            );
             Metrics::inc(&self.state.metrics.submitted);
             self.state.queue.lock().await.push_back(job);
             self.state.notify.notify_waiters();
-            break (rx, joined);
+            break (rx, client, joined);
         };
-        let (rx, replay) = rx;
         if let Some(inbound) = relayed {
             tokio::spawn(producer::relay_reader(inbound, replay, key_for_reader));
         }
@@ -348,7 +357,7 @@ impl AttachSvc {
         // have disconnected (and swept the queue) between the capability
         // check above and the push.
         self.state.fail_unservable().await;
-        Ok(marked(ReceiverStream::new(rx)))
+        Ok(marked(Attached::new(rx, client)))
     }
 }
 

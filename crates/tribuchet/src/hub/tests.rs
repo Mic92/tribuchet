@@ -388,3 +388,34 @@ async fn a_build_its_worker_drops_is_requeued() {
     let requeued = s.state.metrics.requeued.load(Ordering::Relaxed);
     assert_eq!(requeued, 1, "the build not requeued");
 }
+
+/// A run its worker's heartbeat says it lost ended with no known cause,
+/// though the hub never heard it start: the core runs its key alone.
+#[tokio::test(start_paused = true)]
+async fn a_run_a_heartbeat_says_lost_isolates_its_key() {
+    let mut j = job(0, Arc::new(Replay::default()));
+    j.key = "0".repeat(64);
+    let mut s = session(vec![j], &[]).await;
+    let _client = s
+        .state
+        .shadow
+        .submit(&"0".repeat(64), ("x86_64-linux", &[]), false);
+    s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    let run = loop {
+        match tokio::time::timeout(QUIET, s.from_hub.recv()).await {
+            Ok(Some(Ok(HubMessage {
+                msg: Some(hub_message::Msg::Assignment(a)),
+            }))) => break a.run.expect("an assignment names its run"),
+            Ok(Some(_)) => {}
+            other => panic!("no assignment: {other:?}"),
+        }
+    };
+    let lost = Heartbeat {
+        lost: vec![run],
+        ..Heartbeat::default()
+    };
+    let msg = Some(worker_message::Msg::Heartbeat(lost));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(s.state.shadow.isolated(&"0".repeat(64)), Some(true));
+}

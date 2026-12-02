@@ -76,6 +76,12 @@ pub(super) fn line(needle: &str) -> String {
         .to_owned()
 }
 
+/// How many lines this thread captured contain `needle`.
+pub(super) fn count(needle: &str) -> usize {
+    let log = SINK.with(|s| String::from_utf8(s.borrow().clone()).unwrap());
+    log.lines().filter(|l| l.contains(needle)).count()
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;

@@ -43,9 +43,9 @@ mod producer;
 mod record;
 mod relay;
 mod runs;
-#[cfg(test)]
 mod semantics;
 mod serve;
+mod shadow;
 mod state;
 mod submit;
 #[cfg(test)]
@@ -302,6 +302,7 @@ async fn route_loop(
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.beat(worker, keys.clone());
             state.held.lock().unwrap().insert(worker, keys);
+            state.shadow.lost(&h.lost);
             let changed = h.max_jobs.is_some_and(|jobs| {
                 let mut caps = state.worker_caps.lock().unwrap();
                 caps.get_mut(&worker)
@@ -420,6 +421,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    state.shadow.register(&register);
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -521,7 +523,8 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatch = Dispatch::default();
-    let res = run_job(&state, &job, &out_tx, worker.0, in_rx, sess, &mut dispatch).await;
+    let to = (&out_tx, worker.1.as_str(), worker.0);
+    let res = run_job(&state, &job, to, in_rx, sess, &mut dispatch).await;
     router.unregister(&job.id);
     if !dispatch.sent {
         // The worker will never count an assignment that was not sent.
@@ -534,9 +537,8 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
-    // A worker that no longer lists a build it resumed lost it as much
-    // as one whose session died, though the session lives on; so did
-    // one whose producer's listener reached no attach.
+    // Lost though the session lives on: a build the worker resumed and no
+    // longer lists, or a producer's run whose listener reached no attach.
     let gone = matches!(err, Error::Unlisted | Error::HandoffExpired);
     if matches!(err, Error::Relayed) {
         // A fresh run of a relayed producer: stopped before it staged.

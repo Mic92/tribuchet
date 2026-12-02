@@ -79,19 +79,35 @@ pub enum Event {
         run: Run,
     },
     /// Policy: send `client` back to its own Nix (exit 222).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no decline yet")
+    )]
     Defer {
         key: Key,
         client: Client,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no refusal yet")
+    )]
     Refuse {
         key: Key,
     },
     /// The hub's verdict: it cannot carry `key` (relay/daemon.rs), a fact
     /// about the hub, not an outcome of a run (L12).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no verdict yet")
+    )]
     Cannot {
         key: Key,
     },
     /// Policy: stop waiting on `worker`'s runs, a cause unknown (D4, D5).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no give-up yet")
+    )]
     Suspect {
         worker: Worker,
     },
