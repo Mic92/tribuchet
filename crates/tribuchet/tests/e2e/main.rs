@@ -21,7 +21,11 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod frozen;
 mod harness;
+mod limits;
+mod pairs;
 
 use std::time::Instant;
 
@@ -361,6 +365,18 @@ fn lifecycle() {
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
 
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
+
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
     let out = succeed(
@@ -435,11 +451,12 @@ fn lifecycle() {
         &format!("[ $(journalctl -u tribuchet-worker | grep -c 'build assigned') -gt {assigned} ]"),
         60,
     );
-    // Settings changes also arrive via restart: bump max-jobs in the config.
+    // Settings changes also arrive via restart: set max-jobs in the config
+    // (unset, one per core: 2).
     succeed(
         Node::Worker,
         "cp --remove-destination $(readlink -f /etc/tribuchet/worker.toml) /etc/tribuchet/worker.toml \
-         && sed -i 's/max-jobs = 2/max-jobs = 3/' /etc/tribuchet/worker.toml",
+         && sed -i '1i max-jobs = 3' /etc/tribuchet/worker.toml",
     );
     succeed(Node::Worker, "systemctl restart tribuchet-worker");
     wait_until_succeeds(Node::Hub, "test -f /tmp/reload.ok", 120);
