@@ -1,10 +1,21 @@
 use super::*;
+use std::fs;
 
 mod placement;
 
 use state::Replay;
 
-use crate::proto::{AttachEvent, BuildRequest, BuildResult, SystemCaps};
+use crate::config::NixConfig;
+use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, SystemCaps};
+
+fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
+    WorkerMessage {
+        msg: Some(worker_message::Msg::Heartbeat(Heartbeat {
+            max_jobs,
+            ..Default::default()
+        })),
+    }
+}
 
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
@@ -46,7 +57,17 @@ struct Session {
     to_hub: mpsc::Sender<WorkerMessage>,
     from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
     _clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
+    /// The worker's ends of its Session, held: the hub ends a worker
+    /// whose Session ends.
+    _bulk: Bulk,
 }
+
+/// The worker's ends of a Session: what the hub sends on it, and the
+/// sender of what it reads.
+type Bulk = (
+    mpsc::Receiver<Result<HubMessage, Status>>,
+    mpsc::Sender<WorkerMessage>,
+);
 
 /// The worker registers holding the builds `held`. The channels are as
 /// the Session handler makes them. No nix-daemon answers this hub.
@@ -73,15 +94,19 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         max_jobs: 2,
         cores: None,
         build_memory: None,
+        session: vec![],
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let ((bulk_tx, from_bulk), (to_bulk, bulk_rx)) = (mpsc::channel(64), mpsc::channel(64));
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     Session {
         state,
         to_hub,
         from_hub,
         _clients: clients,
+        _bulk: (from_bulk, to_bulk),
     }
 }
 
@@ -269,4 +294,40 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
+}
+
+/// A heartbeat carries the worker's current capacity, e.g. after
+/// an agent joined or went down, and the nix.conf fragment follows
+/// it. One from a worker predating the field keeps the value.
+#[tokio::test]
+async fn heartbeat_updates_the_advertised_capacity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nix.conf");
+    let mut state = HubState::for_test(Duration::ZERO);
+    state.nix_config = Some(NixConfig {
+        path: path.clone(),
+        attach_program: "/attach".into(),
+        oversubscribe_percent: 100,
+        max_jobs_cap: 256,
+    });
+    let state = Arc::new(state);
+    let caps = WorkerCaps {
+        name: "w".into(),
+        connected_at: Instant::now(),
+        systems: HashMap::new(),
+        max_jobs: 2,
+    };
+    let admission = Arc::new(Mutex::new(Admission::default()));
+    let room = Room::new(admission.clone(), caps.clone(), &Router::default(), None);
+    let guard = CapsGuard::new(state.clone(), caps, room);
+    let id = guard.id;
+    let (tx, rx) = mpsc::channel(4);
+    tx.send(heartbeat(Some(3))).await.unwrap();
+    tx.send(heartbeat(None)).await.unwrap();
+    drop(tx);
+    route_loop(rx, Router::default(), admission, state.clone(), id).await;
+    let jobs = state.worker_caps.lock().unwrap()[&id].max_jobs;
+    assert_eq!(jobs, 3);
+    let conf = fs::read_to_string(&path).unwrap();
+    assert!(conf.contains("max-jobs = 3\n"), "{conf}");
 }

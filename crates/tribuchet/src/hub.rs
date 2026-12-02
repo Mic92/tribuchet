@@ -8,7 +8,11 @@
 //! - reads input store paths directly from local disk
 //! - verifies output chunks against their manifest while relaying
 
+#[cfg(test)]
+mod bulk_tests;
+
 use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::chunkio;
 use crate::proto::worker_hub_server::WorkerHub;
 use crate::tailscale;
 
@@ -28,6 +33,7 @@ use crate::proto::{
 };
 
 mod chunkcache;
+mod link;
 mod metrics;
 mod placement;
 mod record;
@@ -40,16 +46,17 @@ mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
+use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use placement::{Room, hand_over, wake_all};
 use record::{Dispatched, Of};
-use relay::{WorkerSession, run_job, send};
+use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
-const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
+const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
@@ -68,6 +75,7 @@ enum PeerAuth {
 struct WorkerSvc {
     state: Arc<HubState>,
     auth: Arc<PeerAuth>,
+    pending: Pending,
 }
 
 /// Registers the worker's capabilities while alive; removes them on
@@ -110,8 +118,15 @@ impl Drop for CapsGuard {
     }
 }
 
-/// Routes the single worker stream to per-build channels so multiple
-/// jobs share one session. Dropping a sender closes the job's receiver,
+/// What a build's Inbox is fed by: control, never waited on, and output
+/// chunks, bounded so that a build slow to take them slows its worker.
+type Inlet = (
+    mpsc::UnboundedSender<worker_message::Msg>,
+    mpsc::Sender<worker_message::Msg>,
+);
+
+/// Routes a worker session's messages to per-build inboxes so multiple
+/// jobs share one session. Dropping the senders closes the job's inbox,
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
@@ -119,19 +134,45 @@ struct Router {
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its channel, and the milli-cores it was
+/// A build a session routes: its inlet, and the milli-cores it was
 /// taken to use when the session took it.
 struct Routed {
-    tx: mpsc::Sender<worker_message::Msg>,
+    inlet: Inlet,
     weight: u64,
 }
 
 impl Router {
-    fn register(&self, build_id: &str, weight: u64) -> mpsc::Receiver<worker_message::Msg> {
-        let (tx, rx) = mpsc::channel(64);
-        let mut builds = self.builds.lock().unwrap();
-        builds.insert(build_id.to_string(), Routed { tx, weight });
-        rx
+    fn register(&self, build_id: &str, weight: u64) -> Inbox {
+        let (ctl_tx, ctl) = mpsc::unbounded_channel();
+        let (bulk_tx, bulk) = mpsc::channel(64);
+        let inlet = (ctl_tx, bulk_tx);
+        self.builds
+            .lock()
+            .unwrap()
+            .insert(build_id.to_string(), Routed { inlet, weight });
+        Inbox { ctl, bulk }
+    }
+
+    /// Hand `m` to its build: an output chunk once the build has room.
+    async fn route(&self, m: worker_message::Msg) {
+        let Some(id) = msg_build_id(&m).map(str::to_string) else {
+            return;
+        };
+        // clone outside the lock: a send must not block other routing
+        let inlet = self
+            .builds
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|b| b.inlet.clone());
+        // send error = job already ended; drop the message
+        match inlet {
+            Some((_, bulk)) if matches!(m, worker_message::Msg::Chunk(_)) => {
+                drop(bulk.send(m).await);
+            }
+            Some((ctl, _)) => drop(ctl.send(m)),
+            None => tracing::warn!(id, "dropping worker message for unknown build"),
+        }
     }
 
     fn unregister(&self, build_id: &str) {
@@ -166,6 +207,19 @@ struct Admission {
 }
 
 impl Admission {
+    /// What the record keeps of a dispatch, by the last declaration.
+    fn dispatched(&self, resumed: bool, expect: u64, cores: Option<u32>) -> Dispatched {
+        Dispatched {
+            resumed,
+            capacity: self.capacity,
+            assignments: self.assignments,
+            free: self.free,
+            sent: self.sent,
+            expect,
+            cores,
+        }
+    }
+
     /// A declaration replaces the count, less what it had not seen.
     /// A worker predating `assignments` sends none and its value
     /// stands as is, as before.
@@ -193,6 +247,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -233,30 +288,29 @@ async fn route_loop(
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.held.lock().unwrap().insert(worker, keys);
+            let changed = h.max_jobs.is_some_and(|jobs| {
+                let mut caps = state.worker_caps.lock().unwrap();
+                caps.get_mut(&worker)
+                    .is_some_and(|c| mem::replace(&mut c.max_jobs, jobs) != jobs)
+            });
+            if changed {
+                state.regen_nix_config();
+            }
         }
-        let Some(id) = msg_build_id(&m).map(str::to_string) else {
-            continue;
-        };
-        // clone outside the lock: a send must not block other routing
-        let tx = router.builds.lock().unwrap().get(&id).map(|b| b.tx.clone());
-        if let Some(tx) = tx {
-            // send error = job already ended; drop the message
-            drop(tx.send(m).await);
-        } else {
-            tracing::warn!(id, "dropping worker message for unknown build");
-        }
+        router.route(m).await;
     }
     router.close_all();
 }
 
 #[tonic::async_trait]
 impl WorkerHub for WorkerSvc {
+    type ControlStream = ReceiverStream<Result<HubMessage, Status>>;
     type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
 
-    async fn session(
+    async fn control(
         &self,
         request: Request<Streaming<WorkerMessage>>,
-    ) -> Result<Response<Self::SessionStream>, Status> {
+    ) -> Result<Response<Self::ControlStream>, Status> {
         let remote = request
             .extensions()
             .get::<TcpConnectInfo>()
@@ -295,6 +349,9 @@ impl WorkerHub for WorkerSvc {
             // another in logs and metrics.
             register.worker_name = who.node_name;
         }
+        if register.session.is_empty() {
+            return Err(Status::invalid_argument("Register names no session"));
+        }
         tracing::info!(
             worker = register.worker_name,
             caps = ?register.caps,
@@ -304,25 +361,28 @@ impl WorkerHub for WorkerSvc {
         );
 
         let (out_tx, out_rx) = mpsc::channel::<Result<HubMessage, Status>>(64);
-        let (in_tx, in_rx) = mpsc::channel::<WorkerMessage>(64);
+        let streams = self.pending.control(&register, inbound, out_tx);
+        let state = self.state.clone();
         tokio::spawn(async move {
-            while let Ok(Some(m)) = inbound.message().await {
-                if in_tx.send(m).await.is_err() {
-                    break;
-                }
+            if let Some((ctl, bulk)) = streams.await {
+                worker_loop(state, register, ctl, bulk).await;
             }
         });
-        tokio::spawn(worker_loop(self.state.clone(), register, out_tx, in_rx));
         Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn session(
+        &self,
+        request: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        self.pending.session(request).await
     }
 }
 
-async fn worker_loop(
-    state: Arc<HubState>,
-    register: Register,
-    out_tx: mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: mpsc::Receiver<WorkerMessage>,
-) {
+/// A worker session: its Control, and its Session.
+async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
+    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
@@ -353,11 +413,12 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone()));
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk_tx)));
 
     'outer: loop {
         let (job, resumed) = loop {
-            if out_tx.is_closed() || route.is_finished() {
+            if out_tx.is_closed() || route.is_finished() || bulk.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
@@ -381,6 +442,7 @@ async fn worker_loop(
                 () = caps_guard.room.wake.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut route => break 'outer,
+                _ = &mut bulk => break 'outer,
             }
         };
         tracing::info!(
@@ -389,18 +451,10 @@ async fn worker_loop(
             "dispatching build"
         );
         let expect = state.used.expect(&job.req);
-        let dispatched = {
-            let a = admission.lock().unwrap();
-            Dispatched {
-                resumed,
-                capacity: a.capacity,
-                assignments: a.assignments,
-                free: a.free,
-                sent: a.sent,
-                expect,
-                cores: register.cores,
-            }
-        };
+        let dispatched = admission
+            .lock()
+            .unwrap()
+            .dispatched(resumed, expect, register.cores);
         let (of, worker) = (Of::new(&job), &register.worker_name);
         state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
@@ -424,6 +478,7 @@ async fn worker_loop(
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
+    bulk.abort();
     router.close_all();
     drop(caps_guard);
     state.fail_unservable().await;
@@ -436,7 +491,7 @@ async fn supervise_job(
     job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: mpsc::Receiver<worker_message::Msg>,
+    in_rx: Inbox,
     sess: Arc<WorkerSession>,
     admission: Arc<Mutex<Admission>>,
 ) {

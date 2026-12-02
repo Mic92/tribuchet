@@ -58,7 +58,7 @@ impl Drop for Running {
 }
 
 /// Names returned by `relay::msg_name`.
-const MSG_KINDS: [&str; 8] = [
+const MSG_KINDS: [&str; 9] = [
     "Register",
     "Heartbeat",
     "Log",
@@ -67,6 +67,7 @@ const MSG_KINDS: [&str; 8] = [
     "ChunkFrame",
     "RequestJob",
     "Resumed",
+    "Started",
 ];
 
 impl Metrics {
@@ -422,6 +423,14 @@ mod tests {
             (get("Result"), get("Log"), get("Need")),
             ((2, 30), (1, 5), (0, 0))
         );
+    }
+
+    #[test]
+    fn a_started_is_counted_as_its_own_kind() {
+        let m = Metrics::default();
+        m.count_msg("Started", 3);
+        let i = MSG_KINDS.iter().position(|n| *n == "Started");
+        assert_eq!(i.map(|i| m.msgs[i].load(Ordering::Relaxed)), Some(1));
     }
 
     #[test]

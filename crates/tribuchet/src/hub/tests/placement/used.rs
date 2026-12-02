@@ -224,7 +224,9 @@ async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let ((bulk_tx, _from_bulk), (_to_bulk, bulk_rx)) = (mpsc::channel(64), mpsc::channel(64));
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let assigned = |m: hub_message::Msg| match m {
         hub_message::Msg::Assignment(a) => Some(a.build_id),
         _ => None,
