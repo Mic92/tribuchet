@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -387,6 +388,9 @@ pub(in crate::worker) fn serve_chunks(
     });
 }
 
+/// Numbers the names acked results' dirs move to: each gets its own.
+static ACKED: AtomicU64 = AtomicU64::new(0);
+
 /// Drop a build whose result the hub confirmed: only now is it safe
 /// to forget it, a result merely handed to a dying session would
 /// otherwise be lost and cost a rebuild. Matched by dedupe key (the
@@ -396,12 +400,40 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     let removed = {
         let mut map = ctx.resumable.lock().unwrap();
         match map.get(key) {
-            Some(e) if e.finished.is_some() => map.remove(key),
+            Some(e) if e.finished.is_some() => {
+                // Its state.json goes first, read or not, else a worker
+                // stopped after the key went adopts the acked result
+                // again; while it may still be there, so are the key and
+                // the dir.
+                let state = e.dir.join("state.json");
+                if let Err(err) = fs::remove_file(&state)
+                    && !matches!(state.try_exists(), Ok(false))
+                {
+                    tracing::warn!(id = build_id, "keeping {}: {err}", state.display());
+                    None
+                } else if e.delivering || e.finished.as_ref().map(Arc::strong_count) != Some(1) {
+                    // A delivery or a chunk request reading the result
+                    // keeps it: the reaper ends it once nothing does.
+                    None
+                } else {
+                    map.remove(key)
+                }
+            }
             _ => None,
         }
     };
     if let Some(e) = removed {
-        remove_build_dir(&e.dir);
+        // Removing files blocks: they move to a name of their own here
+        // and are removed off the session's thread, so the id's path is
+        // free at once. A dir that cannot move is removed here.
+        let n = ACKED.fetch_add(1, Relaxed);
+        let aside = e.dir.with_extension(format!("acked-{n}"));
+        match fs::rename(&e.dir, &aside) {
+            Ok(()) => {
+                tokio::task::spawn_blocking(move || remove_build_dir(&aside));
+            }
+            Err(_) => remove_build_dir(&e.dir),
+        }
         tracing::info!(id = build_id, "build result acknowledged");
     }
 }
