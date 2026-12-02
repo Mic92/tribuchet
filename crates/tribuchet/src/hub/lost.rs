@@ -2,30 +2,70 @@
 //! have had no outcome since. Such a key may be the build that took its
 //! machine down, so on a worker that declared a build timeout it runs
 //! alone (HubState::take_job): every build there ends, so every wait
-//! this adds ends too.
+//! this adds ends too. Kept across hub restarts beside the known
+//! workers, so a restart does not run such a key beside others again.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::state::{HubState, Job};
+use super::state::{HubState, Job, write_atomic};
 
 #[derive(Default)]
 pub(super) struct Lost {
+    /// Where they are stored; none in tests.
+    path: Option<PathBuf>,
     /// Full dedupe keys.
     keys: Mutex<BTreeSet<String>>,
 }
 
 impl Lost {
+    /// The keys stored at `path`: none if it is absent, or unreadable,
+    /// which is said.
+    pub(super) fn open(path: &Path) -> Self {
+        let read = fs::read_to_string(path).map_err(|e| (e.kind(), e.to_string()));
+        let read = read.and_then(|s| {
+            serde_json::from_str(&s).map_err(|e| (ErrorKind::InvalidData, e.to_string()))
+        });
+        let keys: BTreeSet<String> = read.unwrap_or_else(|(kind, e)| {
+            if kind != ErrorKind::NotFound {
+                tracing::error!(path = %path.display(), "reading the lost keys: {e}");
+            }
+            BTreeSet::new()
+        });
+        tracing::info!(keys = keys.len(), "lost keys");
+        Self {
+            path: Some(path.to_owned()),
+            keys: Mutex::new(keys),
+        }
+    }
+
     /// A started run of `key` ended with no known cause.
     pub(super) fn mark(&self, key: &str) {
-        if self.keys.lock().unwrap().insert(key.to_owned()) {
+        let mut keys = self.keys.lock().unwrap();
+        if keys.insert(key.to_owned()) {
             tracing::info!(key, "lost: runs alone until it has an outcome");
+            self.store(&keys);
         }
     }
 
     /// `key` has an outcome.
     pub(super) fn clear(&self, key: &str) {
-        self.keys.lock().unwrap().remove(key);
+        let mut keys = self.keys.lock().unwrap();
+        if keys.remove(key) {
+            self.store(&keys);
+        }
+    }
+
+    fn store(&self, keys: &BTreeSet<String>) {
+        let (Some(path), Ok(json)) = (&self.path, serde_json::to_string_pretty(keys)) else {
+            return;
+        };
+        if let Err(e) = write_atomic(path, &json) {
+            tracing::error!(path = %path.display(), "storing the lost keys: {e}");
+        }
     }
 
     pub(super) fn has(&self, key: &str) -> bool {
@@ -129,5 +169,25 @@ impl HubState {
             session: id,
             build: job.id.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mark outlives a restart until its key's outcome lifts it.
+    #[test]
+    fn a_lost_key_stays_lost_across_a_restart_until_its_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost-keys");
+        Lost::open(&path).mark("k");
+        let lost = Lost::open(&path);
+        assert!(lost.has("k") && !lost.has("j"), "not kept across a restart");
+        lost.clear("k");
+        assert!(
+            !Lost::open(&path).has("k"),
+            "an outcome not kept across a restart"
+        );
     }
 }
