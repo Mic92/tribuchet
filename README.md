@@ -23,8 +23,8 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
@@ -199,7 +199,8 @@ Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
@@ -211,7 +212,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | metric | type | labels | meaning |
 |---|---|---|---|
 | `tribuchet_builds_submitted_total` | counter | | builds accepted for scheduling |
-| `tribuchet_builds_declined_total` | counter | | builds declined because no capable worker registered in time |
+| `tribuchet_builds_declined_total` | counter | | builds declined: no capable worker in time, lost too often, or the hub could not carry them |
 | `tribuchet_builds_requeued_total` | counter | | builds requeued after a worker session was lost |
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
