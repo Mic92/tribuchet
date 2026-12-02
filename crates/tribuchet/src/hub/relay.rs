@@ -3,6 +3,8 @@
 pub(super) mod daemon;
 mod extras;
 mod outputs;
+#[cfg(test)]
+mod report_tests;
 mod serve;
 #[cfg(test)]
 mod shadow_tests;
@@ -146,10 +148,11 @@ pub(super) async fn run_job(
                 (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                staging.summarize(r.run.as_ref());
             }
             worker_message::Msg::Started(s) => {
                 dispatch.reached = dispatch.reached.max(Run::Started);
-                staging.summarize();
+                staging.summarize(s.run.as_ref());
                 state.shadow.started(s.run.as_ref());
             }
             worker_message::Msg::Log(l) => {

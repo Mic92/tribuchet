@@ -241,7 +241,7 @@ fn a_staging_that_logged_at_the_start_logs_nothing_as_it_ends() {
         WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
     );
     let mut staging = Staging::new(&state, &job, &sess);
-    staging.summarize();
+    staging.summarize(None);
     testlog::line("needs served");
     testlog::capture();
     drop(staging);
