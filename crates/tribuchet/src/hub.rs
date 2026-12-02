@@ -31,6 +31,9 @@ mod chunkcache;
 #[cfg(test)]
 mod loss_tests;
 mod losses;
+mod lost;
+#[cfg(test)]
+mod lost_tests;
 mod metrics;
 mod relay;
 mod serve;
@@ -97,6 +100,7 @@ impl CapsGuard {
 impl Drop for CapsGuard {
     fn drop(&mut self) {
         self.state.build_timeouts.lock().unwrap().remove(&self.id);
+        self.state.residence.lock().unwrap().close(self.id);
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
@@ -363,7 +367,8 @@ async fn worker_loop(
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
-        tokio::spawn(supervise_job(
+        let resident = state.dispatched(worker_id, &job);
+        let supervise = supervise_job(
             state.clone(),
             job,
             router.clone(),
@@ -371,7 +376,11 @@ async fn worker_loop(
             in_rx,
             sess.clone(),
             (worker_id, register.worker_name.clone()),
-        ));
+        );
+        tokio::spawn(async move {
+            supervise.await;
+            drop(resident);
+        });
     }
     // Builds in flight fail through their closed router channels.
     route.abort();

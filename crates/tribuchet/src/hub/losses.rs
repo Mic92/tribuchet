@@ -96,6 +96,7 @@ pub(super) async fn lost(
     let before = job.loss.as_ref().map_or(Run::Unstarted, |l| l.run);
     if dispatch.staged && before == Run::Started {
         // Taken back by key and staged afresh: the run before is gone.
+        state.lost.mark(&job.key);
         job = charge(state, job, false).await?;
     }
     let run = dispatch.run(before);
@@ -137,6 +138,7 @@ pub(super) async fn settle(
     // Taken fresh with its worker back, that worker is back without it.
     // Not back, or another worker holds it: the run may go on.
     if !by_key && loss.back(state) {
+        state.lost.mark(&job.key);
         charge(state, job, false).await
     } else if loss.charged {
         Some(job)

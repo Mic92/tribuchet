@@ -15,6 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::losses::Loss;
+use super::lost::{Lost, Residence};
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -25,6 +26,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
+#[path = "state/take.rs"]
+mod take;
 
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
@@ -110,6 +113,10 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// Keys whose run ended with no known cause, until an outcome.
+    pub(super) lost: Lost,
+    /// What each session holds, for a lost key's run alone.
+    pub(super) residence: StdMutex<Residence>,
 }
 
 #[derive(Clone)]
@@ -196,6 +203,8 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            lost: Lost::default(),
+            residence: StdMutex::default(),
         }
     }
 
@@ -271,30 +280,6 @@ impl HubState {
             .filter(|(c, _)| c.serves(system, features))
             .map(|(_, at)| *at + self.worker_grace)
             .max()
-    }
-
-    pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
-        loop {
-            let job = {
-                let mut queue = self.queue.lock().await;
-                let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
-                queue.remove(pos)?
-            };
-            // Abandoned while queued (every attach client gone): drop it
-            // here, at the moment it would have occupied a build slot.
-            if job.replay.has_subscribers().await {
-                return Some(job);
-            }
-            tracing::info!(id = job.id, "dropping queued build: no client attached");
-            self.finish(&job).await;
-        }
     }
 
     /// Take a queued job `worker` can resume, regardless of its
