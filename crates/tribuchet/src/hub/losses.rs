@@ -11,6 +11,7 @@
 //! once.
 
 use super::metrics::Metrics;
+use super::producer;
 use super::state::{HubState, Job};
 use super::{MAX_JOB_ATTEMPTS, MAX_TRANSPORT_LOSSES};
 use crate::proto::{DECLINE_EXIT_CODE, attach_event};
@@ -103,6 +104,10 @@ pub(super) async fn lost(
     let run = dispatch.run(before);
     // Its worker says it no longer has the started run: it ended.
     let ended = gone && run == Run::Started;
+    if ended {
+        // A relayed producer's run ended: settled here, no fresh run.
+        job = producer::lost_relayed(state, job, "gone").await?;
+    }
     // A run started here may go on, or ended without an outcome: the
     // next dispatch settles which.
     let pending = run == Run::Started && dispatch.reached == Run::Started && !dispatch.resumed;
@@ -179,9 +184,19 @@ pub(super) fn count(job: &mut Job, transport: bool) -> Result<(), String> {
 /// build kept for them (Some) to run again; at its next loss past a cap,
 /// or when the hub cannot carry it, they fail with `why`.
 pub(super) async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<Job> {
+    cannot(state, job, (lost, true), why).await
+}
+
+/// `give_up`, declining no client unless `local`.
+pub(super) async fn cannot(
+    state: &HubState,
+    job: Job,
+    (lost, local): (bool, bool),
+    why: String,
+) -> Option<Job> {
     // The answer is decided at one instant: a client that comes after
     // starts a build of its own (Replay::decide).
-    if job.req.fixed_output {
+    if job.req.fixed_output || !local {
         job.replay.decide(Vec::new(), false, false).await;
     } else {
         let keep = lost && first_past_a_cap(&job);

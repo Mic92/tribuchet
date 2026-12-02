@@ -168,6 +168,9 @@ pub(super) async fn run_job(
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
             worker_message::Msg::Need(n) => {
+                if job.replay.relayed() {
+                    return Err(Error::Relayed);
+                }
                 dispatch.staged = true;
                 staging.handle_need(n, &sess.bulk.0).await?;
             }

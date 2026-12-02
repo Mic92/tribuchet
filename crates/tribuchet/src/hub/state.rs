@@ -13,6 +13,7 @@ use super::chunkcache::ChunkCache;
 use super::losses::Loss;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used};
+use super::producer;
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
@@ -304,6 +305,10 @@ impl HubState {
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
+                // A fresh take of a relayed producer: no fresh run.
+                let Some(job) = producer::lost_relayed(self, job, "taken afresh").await else {
+                    continue;
+                };
                 return Some(job);
             }
             tracing::info!(id = job.id, "dropping queued build: no client attached");

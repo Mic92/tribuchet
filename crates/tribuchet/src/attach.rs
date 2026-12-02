@@ -88,6 +88,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         max_silent_secs: build.max_silent_time,
         can_local,
         attach_id: Vec::new(),
+        relay_started: false,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.

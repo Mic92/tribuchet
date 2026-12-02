@@ -363,3 +363,6 @@ async fn a_lost_runs_relay_started_is_not_acknowledged_after_a_fresh_take() {
     let acks = picked(&mut events, 1, ack).await;
     assert_eq!(acks, [[9; 16]], "the RelayStarted acknowledged");
 }
+
+#[path = "relay_tests.rs"]
+mod relay_tests;

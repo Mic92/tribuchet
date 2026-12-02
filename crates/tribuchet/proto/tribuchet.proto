@@ -354,6 +354,10 @@ message BuildRequest {
   // kept across its reconnects. Part of the build: another client's goal
   // never joins this one's run.
   bytes attach_id = 16;
+  // A producer's resubmission: its run reached the client before (the hub
+  // acknowledged RelayStarted), so no fresh run of it may follow. Not part
+  // of the build; refused on any other build.
+  bool relay_started = 17;
 }
 
 message AttachEvent {

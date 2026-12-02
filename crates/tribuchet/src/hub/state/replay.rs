@@ -32,6 +32,9 @@ pub(in crate::hub) struct RelayRun {
     /// The handoff tokens of the run current now, from its fresh start
     /// through each resume; none once it was lost.
     pub(in crate::hub) tokens: Vec<Vec<u8>>,
+    /// Its attach said the run reached the client (RelayStarted,
+    /// acknowledged): no fresh run of it may follow.
+    pub(in crate::hub) started: bool,
 }
 
 /// What a build can wait for, told to its clients once per dispatch.
