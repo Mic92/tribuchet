@@ -169,7 +169,7 @@ async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
     let replay = svc.state.queue.lock().await[0].replay.clone();
     let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
     assert_eq!(
-        replay.decide(decline, true, true).await,
+        replay.decide(decline, true, true, |_, _| {}).await,
         (2, 1),
         "declined, waiting"
     );
@@ -205,6 +205,24 @@ async fn each_client_is_logged_with_its_number_as_it_comes_and_leaves() {
     assert_eq!(testlog::count("client left"), 1, "the client that joined");
     let left = testlog::line("client left");
     assert_eq!(client_in(&left), two, "{left}");
+}
+
+/// A client declined for want of a capable worker is deferred in the
+/// core: lawful for one whose Nix builds the request, a divergence the
+/// shadow logs, with the Defer it was fed, for one whose Nix does not.
+#[tokio::test]
+async fn a_decline_for_want_of_a_worker_is_a_defer_in_the_core() {
+    testlog::capture();
+    let svc = hub(&[]);
+    let req = |can_local| BuildRequest {
+        can_local: Some(can_local),
+        ..base_request()
+    };
+    let _declined = svc.admit(req(true), Vec::new()).await.unwrap();
+    assert_eq!(testlog::count("shadow divergence"), 0, "its Nix builds it");
+    let _declined = svc.admit(req(false), Vec::new()).await.unwrap();
+    let line = testlog::line("shadow divergence");
+    assert!(line.contains("no capable worker: Defer {"), "{line}");
 }
 
 /// With a worker that applies limits, the submission is queued for such

@@ -158,6 +158,17 @@ async fn a_run_cancelled_clientless_is_aborted_in_the_core() {
     assert_eq!(state.shadow.live(&key()), Some(false));
 }
 
+/// The hub's verdict on a build is in the warning a divergence there logs:
+/// here it refuses no one, while the core refuses the client waiting.
+#[tokio::test]
+async fn a_verdict_is_in_the_warning_of_its_build() {
+    testlog::capture();
+    let (state, job, _client) = hub(vec![]);
+    state.shadow.cannot(&job, "hub cannot", 0);
+    let line = testlog::line("shadow divergence");
+    assert!(line.contains("hub cannot: Cannot {"), "{line}");
+}
+
 /// A run the worker resumed and then no longer lists ended with no known
 /// cause after it started: the core runs its key alone.
 #[tokio::test(start_paused = true)]

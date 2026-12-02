@@ -4,6 +4,7 @@
 use super::*;
 
 use crate::hub::relay::daemon::fake::{Daemon, hub_with};
+use crate::hub::testlog;
 use crate::proto::AttachEvent;
 
 /// What a client was told so far.
@@ -85,7 +86,7 @@ async fn a_client_after_the_decision_starts_a_build_of_its_own() {
     };
     let _other = svc.admit(req(false), Vec::new()).await.unwrap();
     let job = state.queue.lock().await.pop_front().expect("queued");
-    job.replay.decide(Vec::new(), true, false).await;
+    job.replay.decide(Vec::new(), true, false, |_, _| {}).await;
     let late = svc.admit(req(true), Vec::new());
     tokio::pin!(late);
     let early = tokio::time::timeout(Duration::from_secs(1), &mut late).await;
@@ -175,4 +176,47 @@ async fn the_hubs_error_fails_only_the_clients_whose_nix_would_not_build_it() {
     let other = told(&mut other);
     assert!(failed(other.last()), "the other client: {other:?}");
     assert!(state.queue.lock().await.is_empty(), "kept");
+}
+
+/// A build given up answers its clients in the core as in the hub: each
+/// whose Nix builds it is deferred; the others wait on past a loss cap,
+/// and the hub's own verdict refuses them. One with network defers no one.
+#[tokio::test]
+async fn a_given_up_build_answers_its_clients_in_the_core_as_in_the_hub() {
+    let h = "00000000000000000000000000000000";
+    let cases = [
+        (false, false, None),
+        (false, true, Some(false)),
+        (true, false, None),
+    ];
+    for (fixed_output, lost, kept) in cases {
+        testlog::capture();
+        let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+        let _worker = register(&state, "w1", &[]);
+        let svc = submit::AttachSvc {
+            state: state.clone(),
+        };
+        let req = |can_local| BuildRequest {
+            system: "x86_64-linux".into(),
+            builder: format!("/nix/store/{h}-bash/bin/bash"),
+            outputs: [("out".to_owned(), format!("/nix/store/{h}-out"))].into(),
+            tmp_dir_in_sandbox: "/build".into(),
+            store_dir: "/nix/store".into(),
+            can_local: Some(can_local),
+            fixed_output,
+            ..Default::default()
+        };
+        let _local = svc.admit(req(!fixed_output), Vec::new()).await.unwrap();
+        let _other = svc.admit(req(false), Vec::new()).await.unwrap();
+        let mut job = state.queue.lock().await.pop_front().expect("queued");
+        job.transport_losses = MAX_TRANSPORT_LOSSES + 1;
+        let key = job.key.clone();
+        give_up(&state, job, "why".into(), lost).await;
+        let divergences = testlog::count("shadow divergence");
+        assert_eq!(
+            (divergences, state.shadow.live(&key)),
+            (0, kept),
+            "fixed output {fixed_output}, lost {lost}"
+        );
+    }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::{CLIENTS, Client, Mirror, Shadow, Sys, answers, id, key, serves};
-use crate::hub::semantics::{Answer, Event, Outcome, Phase};
+use crate::hub::semantics::{self as sem, Answer, Event, Outcome, Phase};
 use crate::hub::state::Job;
 use crate::proto::{Register, RunId};
 
@@ -29,6 +29,28 @@ impl Shadow {
             );
         });
         c
+    }
+
+    /// No worker serves `key`, and the hub defers the client, whether or
+    /// not its Nix can build the key: the core's Defer (D2).
+    pub(in crate::hub) fn declined(&self, k: &str, sys: Sys, can_local: bool) {
+        self.with(|m| {
+            let (Some(key), sys) = (key(k), m.system(sys.0, sys.1)) else {
+                return;
+            };
+            let client = CLIENTS.fetch_add(1, Relaxed) + 1;
+            let evs = vec![
+                Event::Submit {
+                    key,
+                    client,
+                    sys,
+                    can_local,
+                },
+                Event::Defer { key, client },
+                Event::Leave { key, client },
+            ];
+            m.feed("no capable worker", &[(key, Answer::Defer)], evs);
+        });
     }
 
     /// A worker registers with every run it holds; a run it lost is absent.
@@ -180,6 +202,28 @@ impl Shadow {
             if let Some(&run) = m.runs.get(&r) {
                 m.feed(point, &[], vec![Event::Abort { run }]);
             }
+        });
+    }
+
+    /// The hub cannot carry `job` (its verdict at `point`): it refuses the
+    /// clients still waiting, those whose Nix builds the key deferred first,
+    /// and cancels its run (L12); `waiting` others are refused.
+    pub(in crate::hub) fn cannot(&self, job: &Job, point: &str, waiting: usize) {
+        let today = answers(job, Answer::Refuse, waiting);
+        self.with(|m| {
+            let Some(key) = key(&job.key) else { return };
+            m.feed(point, &today, vec![Event::Cannot { key }]);
+        });
+    }
+
+    /// The hub sends the `clients` of `job` back to their own Nix (exit 222)
+    /// at `point`: a loss cap, or its own verdict.
+    pub(in crate::hub) fn deferred(&self, point: &str, job: &Job, clients: &[sem::Client]) {
+        self.with(|m| {
+            let Some(key) = key(&job.key) else { return };
+            let defer = |&client| Event::Defer { key, client };
+            let today = vec![(key, Answer::Defer); clients.len()];
+            m.feed(point, &today, clients.iter().map(defer).collect());
         });
     }
 }

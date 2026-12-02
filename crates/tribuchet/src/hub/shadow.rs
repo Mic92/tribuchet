@@ -206,7 +206,9 @@ impl Mirror {
             Event::Submit { key, .. }
             | Event::Leave { key, .. }
             | Event::Place { key, .. }
-            | Event::Adopt { key, .. } => keys.push(key),
+            | Event::Adopt { key, .. }
+            | Event::Defer { key, .. }
+            | Event::Cannot { key } => keys.push(key),
             _ => {}
         }
         (keys, runs)
