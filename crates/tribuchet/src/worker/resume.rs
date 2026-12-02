@@ -5,6 +5,8 @@
 mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]
+mod frozen_tests;
+#[cfg(test)]
 pub(super) mod held_tests;
 #[cfg(test)]
 mod run_report_tests;
@@ -365,9 +367,17 @@ pub(super) struct ResumeState {
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
-    /// When the build runs out its time; none where the worker set no
-    /// limit.
+    /// When its builder started, Unix seconds, by which the arbiter's
+    /// oldest build leads; absent from a state persisted before it, 0.
+    #[serde(default)]
+    pub(super) started_unix: u64,
+    /// When the build runs out its time; none where neither the worker
+    /// nor its client set a limit.
     pub(super) deadline_unix: Option<u64>,
+    /// The client's max-silent-time (BuildAssignment's); absent from a
+    /// state persisted before it, 0.
+    #[serde(default)]
+    pub(super) max_silent_secs: u64,
     /// Socket of the agent that owns the build, for re-adoption.
     pub(super) agent_socket: PathBuf,
 }
@@ -529,6 +539,7 @@ mod tests {
             cpu_usec: 2_000_000,
             peak_memory_bytes: 1 << 30,
             oom_killed: true,
+            frozen_ms: 500,
         };
         let st = BuildState::Finished {
             dedupe_key: "k".into(),
@@ -557,7 +568,9 @@ mod tests {
             run: Some(RunId { epoch: 3, seq: 4 }),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
+            started_unix: 5,
             deadline_unix: Some(7),
+            max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
         };
         st.persist(dir.path()).unwrap();
@@ -569,5 +582,17 @@ mod tests {
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, Some(7));
         assert!(json.contains(r#""deadline_unix":7,"#), "{json}");
+        assert_eq!(back.max_silent_secs, 60);
+        assert_eq!(back.started_unix, 5);
+        // A state persisted before the field existed is one without it.
+        let old = json.replace(r#""max_silent_secs":60,"#, "");
+        assert_ne!(old, json);
+        let older = old.replace(r#""started_unix":5,"#, "");
+        assert_ne!(older, old);
+        let BuildState::Running(back) = serde_json::from_str(&older).unwrap() else {
+            panic!("expected Running");
+        };
+        assert_eq!(back.max_silent_secs, 0);
+        assert_eq!(back.started_unix, 0);
     }
 }

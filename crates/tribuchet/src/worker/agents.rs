@@ -272,6 +272,9 @@ pub(super) struct AgentBuild {
     conn: UnixStream,
     pub(super) pid: i32,
     pub(super) scratch_dir: PathBuf,
+    /// The build's cgroup.freeze, write-only, where it has a cgroup: the
+    /// arbiter's to freeze and thaw it with while the lease lasts.
+    pub(super) freeze: Option<fs::File>,
 }
 
 impl AgentBuild {
@@ -289,7 +292,7 @@ impl AgentBuild {
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
-        let (reply, _fds) = framing::recv_reply(&conn)?;
+        let (reply, fds) = framing::recv_reply(&conn)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
@@ -297,6 +300,7 @@ impl AgentBuild {
             conn,
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
+            freeze: fds.into_iter().next().map(fs::File::from),
         })
     }
 
@@ -323,7 +327,7 @@ impl AgentBuild {
             }),
             &[],
         )?;
-        let (reply, _fds) = framing::recv_reply(&conn)?;
+        let (reply, fds) = framing::recv_reply(&conn)?;
         bound(&conn, None)?;
         let reply::Reply::Adopt(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
@@ -332,6 +336,7 @@ impl AgentBuild {
             conn,
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
+            freeze: fds.into_iter().next().map(fs::File::from),
         };
         Ok((build, reply.exit_code))
     }

@@ -14,11 +14,16 @@ use super::losses::Loss;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used};
 use super::record::Record;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
+use super::submit::resumes;
 use crate::config::NixConfig;
 use crate::fsutil::write_atomic;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[cfg(test)]
+#[path = "state/caps_tests.rs"]
+mod caps_tests;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/listed.rs"]
@@ -27,7 +32,7 @@ mod listed;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -47,7 +52,8 @@ pub(super) struct Job {
     /// The client's zstd-packed build tmp dir, buffered so redispatch can
     /// resend it without another round-trip to the client.
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
-    /// requiredSystemFeatures; only workers advertising them get the job.
+    /// requiredSystemFeatures, and CLIENT_LIMITS for a client's limit;
+    /// only workers advertising them get the job.
     pub(super) features: Vec<String>,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
@@ -83,6 +89,9 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
@@ -177,10 +186,11 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
             rooms: Rooms::default(),
             used: Used::default(),
@@ -279,12 +289,15 @@ impl HubState {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
                 let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
-                let elsewhere = |key: &str| {
+                let all = self.worker_caps.lock().unwrap();
+                // A key is left to a holder that may be handed the job.
+                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
+                let elsewhere = |j: &Job| {
                     held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
+                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
                 };
                 let pos = queue.iter().position(|j| {
-                    caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key) && scan.keeps(j)
+                    caps.serves(&j.req.system, &j.features) && !elsewhere(j) && scan.keeps(j)
                 })?;
                 queue.remove(pos)?
             };
@@ -298,13 +311,15 @@ impl HubState {
         }
     }
 
-    /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
-    pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
+    /// Take a queued job `worker` can resume and `caps` may be handed,
+    /// regardless of its capacity. Each held key is honoured once.
+    pub(super) async fn take_job_by_key(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
         let mut held = self.held.lock().unwrap();
         let keys = held.get_mut(&worker)?;
-        let pos = queue.iter().position(|j| keys.contains(&j.key))?;
+        let pos = queue
+            .iter()
+            .position(|j| keys.contains(&j.key) && resumes(caps, j))?;
         let job = queue.remove(pos)?;
         keys.remove(&job.key);
         Some(job)
@@ -436,16 +451,10 @@ mod tests {
         let state = HubState::for_test(Duration::ZERO);
         let replay = Arc::new(Replay::default());
         let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
-        state
-            .held
-            .lock()
-            .unwrap()
-            .insert(7, ["k1".to_string()].into());
+        let job = queued("x86_64-linux", replay);
+        state.queue.lock().await.push_back(job);
+        let keys = ["k1".to_string()].into();
+        state.held.lock().unwrap().insert(7, keys);
         let c = caps("x86_64-linux", &[]);
         assert!(state.take_job(&c, 8).await.is_none());
         assert!(state.take_job(&c, 7).await.is_some());
@@ -455,11 +464,8 @@ mod tests {
     async fn queued_job_fails_when_last_capable_worker_leaves() {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let replay = Arc::new(Replay::default());
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay.clone()));
+        let job = queued("x86_64-linux", replay.clone());
+        state.queue.lock().await.push_back(job);
         state.fail_unservable().await;
         assert!(state.queue.lock().await.is_empty());
         let mut rx = replay.subscribe().await;
@@ -574,26 +580,5 @@ mod tests {
         // No worker -> leave max-jobs to the base nix.conf default so a
         // local fallback build is not run at the offload capacity.
         assert!(!out.contains("max-jobs"), "{out}");
-    }
-
-    #[test]
-    fn worker_caps_feature_matching() {
-        let caps = WorkerCaps {
-            name: "w1".into(),
-            connected_at: Instant::now(),
-            systems: [
-                ("x86_64-linux".to_owned(), ["kvm".to_owned()].into()),
-                ("aarch64-linux".to_owned(), [].into()),
-            ]
-            .into(),
-            max_jobs: 1,
-        };
-        assert!(caps.serves("x86_64-linux", &[]));
-        assert!(caps.serves("x86_64-linux", &["kvm".into()]));
-        assert!(!caps.serves("x86_64-linux", &["kvm".into(), "uid-range".into()]));
-        assert!(caps.serves("aarch64-linux", &[]));
-        // emulated system must not inherit the host's kvm
-        assert!(!caps.serves("aarch64-linux", &["kvm".into()]));
-        assert!(!caps.serves("i686-linux", &[]));
     }
 }

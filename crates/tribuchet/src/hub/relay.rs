@@ -1,9 +1,13 @@
 //! Per-job protocol with a worker: input staging, output relay and verification.
 
+pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
+pub(super) use daemon::{ANSWER as DAEMON_ANSWER, Evidence as DaemonEvidence};
 use outputs::{deliver_outputs, parse_extras, verify_set};
 use staging::Staging;
 pub(super) use staging::WorkerSession;
@@ -71,6 +75,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
             run: Some(state.runs.next()),
         }),
     )
@@ -156,6 +162,7 @@ pub(super) async fn run_job(
                         cpu_usec = u.cpu_usec,
                         peak_memory_bytes = u.peak_memory_bytes,
                         oom_killed = u.oom_killed,
+                        frozen_ms = u.frozen_ms,
                         "build usage"
                     );
                     let of = &Of::new(job);

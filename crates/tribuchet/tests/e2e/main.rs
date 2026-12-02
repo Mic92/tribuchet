@@ -21,7 +21,12 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod canlocal;
+mod daemon;
+mod frozen;
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -215,6 +220,7 @@ fn build_kvm_emulated() {
         "nix-build /etc/tt/kvm-emulated.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exit code 222"), "{err}");
+    canlocal::declined("tt-kvm.*aarch64-linux", "aarch64-linux", false);
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
@@ -360,6 +366,18 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
 
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
@@ -529,6 +547,7 @@ fn lifecycle() {
         &format!("grep -q 'fallback-payload built-locally' {}", out.trim()),
     );
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
+    canlocal::declined("tt-fallback-build", "x86_64-linux", true);
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
     succeed(Node::Worker, "systemctl start tribuchet-worker");

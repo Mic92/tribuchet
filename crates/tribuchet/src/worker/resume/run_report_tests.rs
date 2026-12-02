@@ -116,7 +116,9 @@ fn a_run_its_agent_no_longer_has_is_reported_lost() {
             run: run_id,
             pid: 1,
             spec: sandbox::SandboxSpec::default(),
+            started_unix: 0,
             deadline_unix: None,
+            max_silent_secs: 0,
             agent_socket: agent.clone(),
         };
         st.persist(&dir).unwrap();

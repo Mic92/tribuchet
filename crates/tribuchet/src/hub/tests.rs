@@ -59,7 +59,7 @@ struct Session {
     state: Arc<HubState>,
     to_hub: mpsc::Sender<WorkerMessage>,
     from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
-    _clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
+    clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
     /// The worker's ends of its Session, held: the hub ends a worker
     /// whose Session ends.
     _bulk: Bulk,
@@ -110,7 +110,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         state,
         to_hub,
         from_hub,
-        _clients: clients,
+        clients,
         _bulk: (from_bulk, to_bulk),
     }
 }
@@ -215,6 +215,11 @@ async fn an_assignment_never_sent_is_not_counted() {
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let unsent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(unsent.len(), 0, "the first build was sent");
+    // The hub waits for its daemon while the build has a client. Its
+    // client leaves; once gone CANCEL_GRACE (10 s, checked every 2 s),
+    // the build is given up unsent.
+    drop(s.clients.remove(0));
+    tokio::time::sleep(Duration::from_secs(14)).await;
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(
@@ -295,7 +300,10 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     let first = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(first, [format!("{:032x}", 0)], "the second build was sent");
     // Declared again before the first arrived: one of the two is on its
-    // way, the other never will be.
+    // way, the other never will be (its client leaves, and once gone
+    // CANCEL_GRACE, 10 s checked every 2 s, it is given up unsent).
+    drop(s.clients.remove(1));
+    tokio::time::sleep(Duration::from_secs(14)).await;
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
