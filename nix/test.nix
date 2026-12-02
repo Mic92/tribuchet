@@ -385,6 +385,11 @@ in
             "test $(systemctl list-units --state=active --no-legend 'tribuchet-agent@*.service' | wc -l) = 0",
             timeout=30,
         )
+        # agent 1's state dir: its own, traverse-only for the worker and the uid block
+        worker.wait_until_succeeds(
+            "test \"$(stat -c '%a %U %G' /var/lib/tribuchet/a1)\" = '711 tribuchet-agent-1 tribuchet-agent-1'",
+            timeout=30,
+        )
 
     with subtest("worker sshd reachable for the harness backdoor"):
         hub.wait_for_unit("sshd.service")
