@@ -9,6 +9,9 @@ prost.workspace = true
 thiserror.workspace = true
 rustix = { workspace = true, features = ["net"] }
 
+[dev-dependencies]
+libc.workspace = true
+
 [build-dependencies]
 prost-build.workspace = true
 
