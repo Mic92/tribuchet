@@ -185,6 +185,9 @@ in
         environment.etc."tt/ca.nix".text = ''
           import ${./tests/ca.nix} { bash = "${pkgs.bash}"; }
         '';
+        environment.etc."tt/sources.nix".text = ''
+          import ${./tests/sources.nix} { bash = "${pkgs.bash}"; }
+        '';
         environment.etc."tt/impure.nix".text = ''
           import ${./tests/impure.nix} { bash = "${pkgs.bash}"; }
         '';

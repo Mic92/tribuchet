@@ -33,6 +33,7 @@ mod placement;
 mod record;
 mod relay;
 mod serve;
+mod sources;
 mod state;
 mod submit;
 #[cfg(test)]
@@ -446,7 +447,7 @@ async fn supervise_job(
     sess: Arc<WorkerSession>,
     admission: Arc<Mutex<Admission>>,
 ) {
-    let _running = state.metrics.running(&job.req.system);
+    let running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
@@ -457,11 +458,18 @@ async fn supervise_job(
     }
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
-    let Err(err) = res else {
-        state.finish(&job).await;
-        return;
+    let err = match res {
+        Ok(usage) => {
+            state.finish(&job).await;
+            drop(running);
+            // Settled first: the lookup waits on the daemon with no bound.
+            if let Some(u) = usage {
+                sources::learn(&state, &job.req, &u).await;
+            }
+            return;
+        }
+        Err(err) => chain(&err),
     };
-    let err = chain(&err);
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.

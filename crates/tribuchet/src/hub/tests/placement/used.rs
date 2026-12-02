@@ -6,6 +6,7 @@ mod memory;
 mod record;
 
 use crate::hub::placement::Used;
+use crate::hub::state::Inflight;
 use crate::proto::{BuildUsage, ChunkFrame, Manifest};
 
 const STORE: &str = "/nix/store/00000000000000000000000000000000";
@@ -183,7 +184,8 @@ async fn a_build_left_in_a_look_weighs_what_its_name_used() {
     assert!(woken(&x), "a build left in this look weighed as any");
 }
 
-/// Queues build `n` under `name` with a client attached.
+/// Queues build `n` under `name` with a client attached, listed as a
+/// submission is: an identical one joins it.
 async fn queue_named(
     state: &HubState,
     n: usize,
@@ -191,6 +193,7 @@ async fn queue_named(
 ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
     let mut j = job(n, Arc::new(Replay::default()));
     j.req = named(name);
+    j.listing = Mutex::new(Inflight::list(&state.inflight, &j.key, vec![], &j.replay));
     let client = j.replay.subscribe().await;
     state.queue.lock().await.push_back(j);
     client
@@ -212,16 +215,16 @@ async fn next<T>(
 
 /// m, a real session of 8 cores with two free slots, takes a build
 /// named `heavy-1.0`; its worker reports that it used 8 cores for a
-/// second and ended with `exit_code`. m then takes `heavy-1.1`. s, as
-/// large and with a free slot, routes two builds of names never seen.
-/// What s takes of a third build, which both could take.
-async fn s_takes_after_a_run_ended_with(exit_code: i32) -> Option<Job> {
-    s_takes_in(&hub(), exit_code).await
-}
-
-/// The same in the hub `state`.
-async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
-    let state = state.clone();
+/// second and ended with `exit_code`, and the hub acknowledges it.
+/// With the build's client.
+async fn m_ran(
+    state: &Arc<HubState>,
+    exit_code: i32,
+) -> (
+    mpsc::Sender<WorkerMessage>,
+    mpsc::Receiver<Result<HubMessage, Status>>,
+    mpsc::Receiver<Result<AttachEvent, Status>>,
+) {
     let register = Register {
         caps: vec![SystemCaps {
             system: "x86_64-linux".into(),
@@ -238,7 +241,7 @@ async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
         _ => None,
     };
     let acked = |m: hub_message::Msg| matches!(m, hub_message::Msg::ResultAck(_)).then_some(());
-    let _first = queue_named(&state, 0, "heavy-1.0").await;
+    let first = queue_named(state, 0, "heavy-1.0").await;
     to_hub.send(two_free_slots()).await.unwrap();
     let build_id = next(&mut from_hub, assigned).await;
     let result = BuildResult {
@@ -265,6 +268,24 @@ async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
         to_hub.send(WorkerMessage { msg: Some(msg) }).await.unwrap();
     }
     next(&mut from_hub, acked).await;
+    (to_hub, from_hub, first)
+}
+
+/// m then takes `heavy-1.1`. s, as large and with a free slot, routes
+/// two builds of names never seen. What s takes of a third build,
+/// which both could take.
+async fn s_takes_after_a_run_ended_with(exit_code: i32) -> Option<Job> {
+    s_takes_in(&hub(), exit_code).await
+}
+
+/// The same in the hub `state`.
+async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
+    let state = state.clone();
+    let (to_hub, mut from_hub, _first) = m_ran(&state, exit_code).await;
+    let assigned = |m: hub_message::Msg| match m {
+        hub_message::Msg::Assignment(a) => Some(a.build_id),
+        _ => None,
+    };
     // Both slots are free again, and the first assignment was counted.
     let _second = queue_named(&state, 1, "heavy-1.1").await;
     let mut again = two_free_slots();
@@ -294,4 +315,29 @@ async fn a_session_weighs_the_cores_builds_of_its_builds_names_used() {
 async fn a_failed_run_teaches_nothing() {
     let left = s_takes_after_a_run_ended_with(1).await;
     assert!(left.is_none(), "a failed run was learned from");
+}
+
+/// A worker keeps a result unacknowledged for only so long, and a
+/// daemon may take long to answer: the hub acknowledges a run, and
+/// ends its build, before it asks its daemon what the run read. An
+/// identical submission then is a build of its own.
+#[tokio::test(start_paused = true)]
+async fn a_run_is_acknowledged_before_the_daemon_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("silent.sock");
+    // Takes connections and never answers.
+    let _silent = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut state = HubState::for_test(Duration::from_secs(30));
+    let pool = harmonia_store_remote::PoolConfig::default();
+    state.daemon_pool = harmonia_store_remote::ConnectionPool::new(&socket, pool);
+    let state = Arc::new(state);
+    let (_to_hub, _from_hub, mut client) = m_ran(&state, 0).await;
+    loop {
+        let event = timeout(QUIET, client.recv()).await;
+        if event.expect("the build goes on").is_none() {
+            break;
+        }
+    }
+    let joined = state.inflight.lock().unwrap().by_key.contains_key("k0");
+    assert!(!joined, "an identical submission joins the run");
 }

@@ -4,7 +4,10 @@
 //! and the memory builds of their names used, weigh least on its
 //! cores or on its memory, whichever they fill more.
 
+mod follows;
+mod order;
 mod used;
+pub(super) use order::enqueue;
 pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;
