@@ -174,6 +174,9 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[error("no binfmt magic known for system {0}")]
     UnknownBinfmt(String),
+    #[cfg(target_os = "linux")]
+    #[error("refusing a build with network: this worker cannot give it a network of its own")]
+    NoOwnNetwork,
 }
 
 #[cfg(target_os = "linux")]
@@ -194,6 +197,11 @@ pub fn prepare(
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
     let network = network(a, &build_dir);
+    // Network only in a network of its own: without /dev/net/tun this
+    // worker has none to give, and would run it in the host's.
+    if network && !opts.net_isolation {
+        return Err(Error::NoOwnNetwork);
+    }
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
@@ -371,6 +379,32 @@ mod tests {
         let file = dir.path().join("top/build/.attrs.json");
         fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
         assert_eq!(network(&attrs)?, (true, true));
+        Ok(())
+    }
+
+    /// A build with network is refused, named, where the worker cannot
+    /// give it a network of its own (no /dev/net/tun): not run in the
+    /// host's network. A build without network is not.
+    #[test]
+    fn a_build_with_network_is_refused_where_it_cannot_be_isolated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fod = BuildAssignment {
+            outputs: [("out".to_owned(), SRI.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts::default();
+        let refused = prepare(&fod, dir.path(), &[], &opts)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some("refusing a build with network: this worker cannot give it a network of its own")
+        );
+        let plain = prepare(&min_assignment(), dir.path(), &[], &opts)
+            .map(|spec| (spec.network, spec.net_isolation))
+            .map_err(|e| e.to_string());
+        assert_eq!(plain, Ok((false, false)), "a build without network");
         Ok(())
     }
 

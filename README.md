@@ -238,11 +238,12 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. Only such a worker advertises
-`tribuchet-network`, which the hub requires for them, so a Linux worker
-without it and every macOS worker are sent none: with no worker that
-advertises it, the hub declines a fixed-output build to the client's
-Nix, as it declines any build no worker serves.
+[presto-pasta] user-mode NAT; a Linux worker without it refuses them
+rather than run them in the host's network. Only a worker with it
+advertises `tribuchet-network`, which the hub requires for them, so a
+Linux worker without it and every macOS worker are sent none: with no
+worker that advertises it, the hub declines a fixed-output build to the
+client's Nix, as it declines any build no worker serves.
 The worker's loopback services, its
 abstract sockets and the addresses of its own interfaces are never
 reachable from there. A destination that is not public, or that is on
