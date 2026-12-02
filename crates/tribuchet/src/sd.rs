@@ -215,11 +215,27 @@ pub fn spawn_watchdog() {
     else {
         return;
     };
+    feed(timeout, || {
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+    });
+}
+
+/// Call `ping` from a timer task on the current runtime every quarter of
+/// the watchdog's `timeout`, from 10 ms to 1 s: a stalled runtime is
+/// killed only after about `timeout`, and pinged while its timer runs
+/// (crate::rt's eager driver hand-off keeps that timer attended while a
+/// task blocks one worker).
+fn feed(timeout: Duration, ping: impl Fn() + Send + 'static) {
+    // A quarter: three late ticks still beat a kill.
+    let period = (timeout / 4).clamp(Duration::from_millis(10), Duration::from_secs(1));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(timeout / 2);
+        let mut tick = tokio::time::interval(period);
         loop {
             tick.tick().await;
-            let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
+            ping();
         }
     });
 }
+
+#[cfg(test)]
+mod tests;
