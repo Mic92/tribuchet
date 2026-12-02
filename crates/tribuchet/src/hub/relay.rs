@@ -5,8 +5,8 @@ mod outputs;
 mod serve;
 mod staging;
 use outputs::{deliver_outputs, parse_extras, verify_set};
+use staging::Staging;
 pub(super) use staging::WorkerSession;
-use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,12 +41,12 @@ pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-    mut in_rx: mpsc::Receiver<worker_message::Msg>,
+    mut in_rx: Inbox,
     sess: Arc<WorkerSession>,
     dispatched: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
-    let mut staging = Staging::new(state, job, &sess);
+    let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
     *dispatched = true;
     send(
@@ -69,8 +69,6 @@ pub(super) async fn run_job(
     )
     .await?;
 
-    stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
-
     let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;
     // An interval, not a per-iteration sleep: a build that logs
@@ -80,7 +78,7 @@ pub(super) async fn run_job(
 
     loop {
         let m = tokio::select! {
-            r = staging.progress(out_tx), if staging.busy() => {
+            r = staging.progress(&sess.bulk.0), if staging.busy() => {
                 r?;
                 continue;
             }
@@ -112,10 +110,11 @@ pub(super) async fn run_job(
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
             }
+            worker_message::Msg::Started(_) => staging.summarize(),
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
+            worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -162,18 +161,26 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 
-/// The channel carries only this build's messages (route_loop filters);
-/// it closes when the worker disconnects or goes silent.
-pub(super) async fn recv(
-    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
-) -> Result<worker_message::Msg> {
-    in_rx
-        .recv()
-        .await
-        .ok_or_else(|| err_msg("worker disconnected or went silent"))
+/// One build's messages from its worker (Router::route): its output
+/// chunks apart, so that none of its control waits behind them.
+pub(in crate::hub) struct Inbox {
+    pub(in crate::hub) ctl: mpsc::UnboundedReceiver<worker_message::Msg>,
+    pub(in crate::hub) bulk: mpsc::Receiver<worker_message::Msg>,
+}
+
+/// The build's next message, control first; an error once the worker
+/// disconnects or goes silent.
+pub(super) async fn recv(in_rx: &mut Inbox) -> Result<worker_message::Msg> {
+    tokio::select! {
+        biased;
+        Some(m) = in_rx.ctl.recv() => Ok(m),
+        Some(m) = in_rx.bulk.recv() => Ok(m),
+        else => Err(err_msg("worker disconnected or went silent")),
+    }
 }
 
 async fn finish_relay(
