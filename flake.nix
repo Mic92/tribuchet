@@ -170,6 +170,11 @@
             }
           );
 
+          nixos-module-handoff = import ./nix/tests/handoff-module.nix {
+            inherit pkgs nixpkgs;
+            nixosModule = self.nixosModules.default;
+          };
+
           # Evaluation-only check of the darwin module (the launchd plist
           # and activation script); building a darwin system needs a mac.
           darwin-module =
