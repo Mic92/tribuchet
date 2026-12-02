@@ -4,6 +4,8 @@ mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
 use outputs::{deliver_outputs, parse_extras, verify_set};
 pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
@@ -15,6 +17,7 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::metrics::Metrics;
+use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
@@ -43,6 +46,7 @@ pub(super) async fn run_job(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    mut quiet: bool,
     dispatched: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
@@ -65,6 +69,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -108,9 +114,11 @@ pub(super) async fn run_job(
         };
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
+            // restart). Its result arrives like any other. It ran under
+            // a load this dispatch did not see.
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                quiet = false;
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
@@ -127,12 +135,18 @@ pub(super) async fn run_job(
                         cpu_usec = u.cpu_usec,
                         peak_memory_bytes = u.peak_memory_bytes,
                         oom_killed = u.oom_killed,
+                        frozen_ms = u.frozen_ms,
                         "build usage"
                     );
+                    let of = &Of::new(job);
+                    state.record.result(&state.used, req, res.exit_code, u, of);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
+                state
+                    .used
+                    .ran_on(req, res.usage.as_ref(), &sess.name, quiet);
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;

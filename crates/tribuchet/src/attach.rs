@@ -17,7 +17,8 @@ use std::time::Duration;
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
 use tonic::Code;
-use tonic::transport::{Endpoint, Uri};
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
 use crate::build_json::{BuildJson, flag, required_system_features};
@@ -25,8 +26,8 @@ use crate::chunkio;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
-    BuildMessage, BuildRequest, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar, TmpDirChunk,
-    attach_event, attach_hub_client::AttachHubClient, build_message,
+    BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar,
+    TmpDirChunk, attach_event, attach_hub_client::AttachHubClient, build_message,
 };
 use crate::rt;
 use crate::tmpdir;
@@ -76,6 +77,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         fixed_output,
         required_features,
         local_networking,
+        timeout_secs: build.timeout,
+        max_silent_secs: build.max_silent_time,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.
@@ -89,7 +92,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_owned);
 
-    // The hub holds no durable state: when it restarts mid-build we
+    // The hub holds no durable state of a build (its build record is
+    // of results): when it restarts mid-build we
     // reconnect and resubmit the identical request. Its dedupe key
     // matches the build still running on the worker, which resumes
     // instead of building twice.
@@ -98,7 +102,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         match attempt_build(
             &req,
             &tmp_dir_pack,
-            &socket,
+            connect(&socket).await,
             &expected_outputs,
             &top_tmp_dir,
         )
@@ -165,11 +169,11 @@ fn submission(req: &BuildRequest, tmp_dir_pack: &[u8]) -> Vec<BuildMessage> {
 async fn attempt_build(
     req: &BuildRequest,
     tmp_dir_pack: &[u8],
-    socket: &Path,
+    hub: Result<Channel>,
     expected_outputs: &[String],
     top_tmp_dir: &Path,
 ) -> Result<Outcome> {
-    let channel = match connect(socket).await {
+    let channel = match hub {
         Ok(c) => c,
         Err(e) => return Ok(Outcome::Retry(e)),
     };
@@ -186,6 +190,10 @@ async fn attempt_build(
         .build(tokio_stream::iter(submission(req, tmp_dir_pack)))
         .await
     {
+        Ok(s) if limits_dropped(req, s.metadata()) => {
+            tracing::info!("hub does not take the build's limits; declining so Nix counts them");
+            return Ok(Outcome::Done(DECLINE_EXIT_CODE));
+        }
         Ok(s) => s.into_inner(),
         Err(e) if retryable(&e) => {
             return Ok(Outcome::Retry(err_ctx("submitting build")(e)));
@@ -273,13 +281,24 @@ fn retryable(status: &tonic::Status) -> bool {
     )
 }
 
+/// Whether `req` carries a limit that the hub answering with `response`
+/// would drop: a hub that passes limits on says so (CLIENT_LIMITS), one
+/// predating them ignores the request's fields, and Nix has left them to us.
+fn limits_dropped(req: &BuildRequest, response: &MetadataMap) -> bool {
+    (req.timeout_secs > 0 || req.max_silent_secs > 0) && !response.contains_key(CLIENT_LIMITS)
+}
+
 /// Print Nix's \x02 ready marker exactly once, however many
-/// reconnect attempts the build takes.
+/// reconnect attempts the build takes. The word after it tells a Nix
+/// with nix/patches/external-builders-timeouts.patch to leave the build's
+/// timeouts to us; any other Nix reads the marker alone.
 fn ready_marker() -> Result<()> {
     static ONCE: Once = Once::new();
     let mut res = Ok(());
     ONCE.call_once(|| {
-        res = io::stderr().write_all(b"\x02\n").map_err(Into::into);
+        res = io::stderr()
+            .write_all(b"\x02timeouts\n")
+            .map_err(Into::into);
     });
     res
 }
@@ -357,6 +376,10 @@ async fn cleanup_unpackers(unpackers: &mut HashMap<String, Unpacker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::AttachEvent;
+    use crate::proto::attach_hub_server::{AttachHub, AttachHubServer};
+    use tonic::transport::Server;
+    use tonic::{Request, Response, Status, Streaming};
 
     /// zstd-compressed NAR of a single regular file, as the hub streams it.
     fn zstd_nar_of_file(dir: &Path, body: &[u8]) -> Vec<u8> {
@@ -410,5 +433,61 @@ mod tests {
 
         assert!(unpackers.is_empty());
         assert_eq!(fs::read(&out).unwrap(), b"fresh");
+    }
+
+    /// A hub predating the limits: its response does not say that it passes
+    /// them on. It ends every build at once, with success.
+    struct OldHub;
+
+    #[tonic::async_trait]
+    impl AttachHub for OldHub {
+        type BuildStream = tokio_stream::Once<Result<AttachEvent, Status>>;
+
+        async fn build(
+            &self,
+            _: Request<Streaming<BuildMessage>>,
+        ) -> Result<Response<Self::BuildStream>, Status> {
+            let event = Some(attach_event::Event::ExitCode(0));
+            Ok(Response::new(tokio_stream::once(Ok(AttachEvent { event }))))
+        }
+    }
+
+    /// attach declines a build with a limit that such a hub would drop, so
+    /// that Nix counts it in its own build; a build without one is that
+    /// hub's as before.
+    #[tokio::test]
+    async fn a_limit_is_not_left_to_a_hub_predating_limits() {
+        let (ours, hubs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(
+            Server::builder()
+                .add_service(AttachHubServer::new(OldHub))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(hubs))),
+        );
+        let mut ours = Some(TokioIo::new(ours));
+        let dial = service_fn(move |_: Uri| {
+            let io = ours.take().ok_or_else(|| io::Error::other("dialled twice"));
+            async move { io }
+        });
+        let channel = Endpoint::from_static("http://hub.invalid")
+            .connect_with_connector(dial)
+            .await
+            .unwrap();
+        for (timeout_secs, max_silent_secs, code) in [
+            (600, 0, DECLINE_EXIT_CODE),
+            (0, 60, DECLINE_EXIT_CODE),
+            (0, 0, 0),
+        ] {
+            let req = BuildRequest {
+                timeout_secs,
+                max_silent_secs,
+                ..Default::default()
+            };
+            let attempt = attempt_build(&req, b"", Ok(channel.clone()), &[], Path::new("."));
+            let done = tokio::time::timeout(Duration::from_mins(1), attempt).await;
+            let Ok(Ok(Outcome::Done(got))) = done else {
+                panic!("no answer from the hub");
+            };
+            assert_eq!(got, code, "limits {timeout_secs}, {max_silent_secs}");
+        }
     }
 }
