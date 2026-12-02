@@ -111,6 +111,9 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&st.dedupe_key) {
             e.adopting = agent.1.is_err();
         }
+        if agent.1.is_err() {
+            ctx.wait_for_agent(&st.dedupe_key, true);
+        }
         let slot = ctx.adopted_slot();
         let task_ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {

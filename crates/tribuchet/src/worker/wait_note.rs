@@ -64,9 +64,15 @@ fn waiting_note(e: &ResumableBuild) -> WorkerMessage {
     } else {
         e.worker_name.clone()
     };
-    let data = format!(
-        "tribuchet: no build agent on worker {name} is free or reachable; waiting for one\n"
-    );
+    let data = if e.adopting {
+        format!(
+            "tribuchet: the build agent running this build on worker {name} does not answer; waiting for it\n"
+        )
+    } else {
+        format!(
+            "tribuchet: no build agent on worker {name} is free or reachable; waiting for one\n"
+        )
+    };
     msg(worker_message::Msg::Log(LogChunk {
         build_id: e.build_id.clone(),
         data: data.into_bytes(),

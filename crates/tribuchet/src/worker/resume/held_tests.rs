@@ -169,6 +169,8 @@ fn a_build_is_held_until_its_agent_answers() {
     assert_eq!((fin.exit_code, fin.error.as_str()), (7, ""));
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
     assert_eq!(ctx.free_slots(), 1);
+    let waiting = ctx.resumable.lock().unwrap()["k"].waiting_for_agent;
+    assert!(!waiting, "the build still waits for an agent");
 }
 
 /// A build whose agent answers Adopt that it has no such build is
@@ -452,6 +454,7 @@ fn a_held_build_assigned_again_after_a_cancel_runs_on() {
         ..BuildAssignment::default()
     };
     let (tx, _rx) = tokio_mpsc::channel(16);
+    let _in_rt = runtime().enter();
     assert!(
         ctx.adopt_assignment(&a, &tx),
         "the assignment took no build"
@@ -472,4 +475,41 @@ fn a_held_build_assigned_again_after_a_cancel_runs_on() {
     framing::send_reply(&again, reply::Reply::Exit(exit), &[]).unwrap();
     let fin = result(&ctx);
     assert_eq!((fin.exit_code, fin.error.as_str()), (7, ""));
+}
+
+/// A runtime for a call that tells a session of a wait (a task), leaked:
+/// dropping it would wait for blocking threads a wrong form never ends.
+fn runtime() -> &'static Runtime {
+    Box::leak(Box::new(Runtime::new().unwrap()))
+}
+
+/// The session a held build is assigned to is told that the build's
+/// agent does not answer, under the worker's name as the hub knows it.
+#[test]
+fn a_held_build_tells_its_session_its_agent_does_not_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, _socket, _calls) = worker(tmp.path(), unix_now() + 3600);
+    start(&ctx);
+    let a = BuildAssignment {
+        build_id: "b2".into(),
+        dedupe_key: "k".into(),
+        worker_name: "w-hub".into(),
+        ..BuildAssignment::default()
+    };
+    let (tx, mut rx) = tokio_mpsc::channel(16);
+    let _in_rt = runtime().enter();
+    assert!(ctx.adopt_assignment(&a, &tx), "no build taken");
+
+    let since = Instant::now();
+    let note = loop {
+        if let Some(worker_message::Msg::Log(l)) = rx.try_recv().ok().and_then(|m| m.msg) {
+            break String::from_utf8_lossy(&l.data).into_owned();
+        }
+        assert!(since.elapsed() < BOUND, "no note 30 s after the assignment");
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        note,
+        "tribuchet: the build agent running this build on worker w-hub does not answer; waiting for it\n"
+    );
 }
