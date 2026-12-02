@@ -311,11 +311,12 @@ async fn handle_assignment(
     // re-dispatched a build we are running or have finished: adopt
     // the new build_id and deliver the result when there is one,
     // instead of building again.
-    if ctx.adopt_assignment(&a, out_tx) {
+    if let Some(finished) = ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
         out_tx
             .send(msg(worker_message::Msg::Resumed(Resumed {
                 build_id: a.build_id.clone(),
+                finished,
             })))
             .await?;
         let ctx = ctx.clone();

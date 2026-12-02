@@ -157,14 +157,15 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's new build_id and session; true if one existed.
+    /// assignment's new build_id and session; if one existed, whether
+    /// its run has finished.
     /// A tailer streams the log to the new session from the persisted
     /// offset and keeps following it.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
@@ -183,9 +184,9 @@ impl WorkerCtx {
                     e.dir.clone(),
                     out_tx.clone(),
                 ));
-                true
+                Some(e.finished.is_some())
             }
-            None => false,
+            None => None,
         }
     }
 }
