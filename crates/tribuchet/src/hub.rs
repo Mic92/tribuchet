@@ -34,6 +34,8 @@ mod serve;
 mod state;
 mod submit;
 pub use serve::run;
+#[cfg(test)]
+mod build_timeout_tests;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
@@ -85,6 +87,7 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        self.state.build_timeouts.lock().unwrap().remove(&self.id);
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
@@ -282,6 +285,12 @@ async fn worker_loop(
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
+    let limit = register.build_timeout_secs.map(Duration::from_secs);
+    state
+        .build_timeouts
+        .lock()
+        .unwrap()
+        .insert(worker_id, limit);
     state
         .held
         .lock()
