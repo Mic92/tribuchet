@@ -28,7 +28,11 @@ use crate::proto::{
     worker_message,
 };
 
+#[cfg(test)]
+mod abandon_tests;
 mod chunkcache;
+#[cfg(test)]
+mod clientless_tests;
 mod metrics;
 mod placement;
 mod record;
@@ -389,6 +393,10 @@ async fn worker_loop(
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    // Read by the clientless decider: a session with a free slot takes
+    // a build it serves, which then waits for no other's slot.
+    let free = &state.clientless.free;
+    free.lock().unwrap().insert(worker_id, admission.clone());
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -462,18 +470,22 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
+            (worker_id, resumed),
             admission.clone(),
         ));
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
     router.close_all();
+    state.clientless.free.lock().unwrap().remove(&worker_id);
     drop(caps_guard);
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
 /// Run one dispatched job and settle it: finish, requeue or fail.
+/// `session`: the worker session's id, and whether it took the job back
+/// by key.
 async fn supervise_job(
     state: Arc<HubState>,
     job: Job,
@@ -481,11 +493,15 @@ async fn supervise_job(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    session: (u64, bool),
     admission: Arc<Mutex<Admission>>,
 ) {
     let _running = state.metrics.running(&job.req.system);
+    let listed = state.list_dispatch(&job, session.0, session.1);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    // Before a requeue lists the build again elsewhere.
+    drop(listed);
     router.unregister(&job.id);
     if !dispatched {
         // The worker will never count an assignment that was not sent.

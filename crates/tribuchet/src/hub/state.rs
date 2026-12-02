@@ -23,11 +23,16 @@ use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/clientless.rs"]
+pub(super) mod clientless;
+#[path = "state/demand.rs"]
+mod demand;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
 
+use demand::may_take;
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
 
@@ -114,6 +119,7 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    pub(super) clientless: clientless::Clientless,
 }
 
 #[derive(Clone)]
@@ -203,6 +209,7 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            clientless: clientless::Clientless::default(),
         }
     }
 
@@ -289,15 +296,8 @@ impl HubState {
                 let (own, now) = (held.get(&worker), Instant::now());
                 let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &limits, now);
                 let all = self.worker_caps.lock().unwrap();
-                // A key is left to a holder that may be handed the job.
-                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
-                let elsewhere = |j: &Job| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
-                };
-                let pos = queue.iter().position(|j| {
-                    caps.serves(&j.req.system, &j.features) && !elsewhere(j) && scan.keeps(j)
-                })?;
+                let pos = (queue.iter())
+                    .position(|j| may_take(caps, &held, &all, worker, j) && scan.keeps(j))?;
                 let job = queue.remove(pos)?;
                 // Its key's hold begins here, under the queue's lock, until
                 // the session routes it (Router::register).

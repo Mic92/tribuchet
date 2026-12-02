@@ -483,16 +483,28 @@ fn lifecycle() {
     // The new instance logs its configuration: the max-jobs bump survived.
     assert_journal(Node::Worker, "tribuchet-worker", "max_jobs: 3");
 
-    // --- killing the client cancels the build on the worker ---------------
+    // --- killing the client cancels the build once another build waits ----
     succeed(
         Node::Hub,
         "systemd-run --unit=cancelbuild bash -lc 'nix-build /etc/tt/cancel.nix --no-out-link'",
     );
     // bracket trick: do not match the pgrep wrapper's own cmdline
     wait_until_succeeds(Node::Worker, "pgrep -f 'cancel-marker-runnin[g]'", 60);
+    // max-jobs 3 is capped at the worker's two agents: two slots. The
+    // worker asks for its free slot plus one look-ahead build, and the
+    // hub, counting no build in flight, may send one more (see
+    // fill.nix); the fourth fill build then waits in the hub's queue, so
+    // the hub gives up the build nobody follows.
+    succeed(
+        Node::Hub,
+        "systemd-run --unit=fillbuild bash -lc \
+         'nix-build /etc/tt/fill.nix --no-out-link --max-jobs 4 && touch /tmp/fill.ok'",
+    );
+    wait_until_succeeds(Node::Worker, "pgrep -f 'fill-marker-runnin[g]'", 60);
     succeed(Node::Hub, "systemctl kill --signal=SIGKILL cancelbuild");
     wait_until_succeeds(Node::Worker, "! pgrep -f 'cancel-marker-runnin[g]'", 60);
     assert_journal(Node::Hub, "tribuchet-hub", "cancelling build");
+    wait_until_succeeds(Node::Hub, "test -f /tmp/fill.ok", 120);
 
     // --- the cancelled derivation builds fine when asked again ------------
     let out = succeed_t(Node::Hub, "nix-build /etc/tt/cancel.nix --no-out-link", 120);

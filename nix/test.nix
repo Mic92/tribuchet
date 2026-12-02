@@ -170,6 +170,9 @@ in
         environment.etc."tt/cancel.nix".text = ''
           import ${./tests/cancel.nix} { bash = "${pkgs.bash}"; }
         '';
+        environment.etc."tt/fill.nix".text = ''
+          import ${./tests/fill.nix} { bash = "${pkgs.bash}"; }
+        '';
         environment.etc."tt/stop.nix".text = ''
           import ${./tests/stop.nix} { bash = "${pkgs.bash}"; }
         '';

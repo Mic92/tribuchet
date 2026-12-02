@@ -251,6 +251,14 @@ session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
 wait on disk until a worker starts again (or expire undelivered).
 
+A build with no attach client is kept while no waiting build wants its
+slot, however long. Under demand, one whose clients have
+all been gone 14 s is given up, the one with the least work sunk (its
+run time) first, and no more than the waiting builds can use, counted
+hub-wide (`hub/state/clientless.rs`). None that a worker holds from
+before a hub restart and no dispatch claims is given up: it runs to
+completion.
+
 ## CPU arbitration
 
 The worker's CPU arbiter (`worker/arbiter.rs`) has no setting: it is
@@ -336,10 +344,8 @@ measured as it stands.
 * Results are kept until the hub acknowledges them, but log replay
   offsets advance when a chunk is handed to the session, so a few log
   lines in flight when a session dies are skipped on resume.
-* Cancellation is lazy: a dispatched build whose attach clients are
-  all gone is killed only after a grace period, and an abandoned
-  queued job is dropped when a worker would have picked it up, not
-  immediately.
+* An abandoned queued job is dropped when a worker would have picked
+  it up, not immediately.
 * A build's timeout and max-silent-time count the time it runs: the
   time its cgroup was frozen (`frozen_usec` in `cgroup.stat.local`,
   Linux 6.18 or later; zero where there is no such count) is left
@@ -364,7 +370,7 @@ measured as it stands.
   Nix is not patched to leave them to the external builder: such a
   client counts both by the wall clock, and a frozen build writes no
   log, so its max-silent-time can end the attach during a freeze, and
-  the build is then killed after the grace period.
+  the build then has no client (above).
 * The frozen builds' memory rule is a margin, not a bound: a frozen
   build keeps what it has, and a leader that grows faster than one
   200 ms sample can still fill a capped slice.
