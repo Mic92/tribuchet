@@ -165,8 +165,14 @@ impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
             .get(system)
-            .is_some_and(|have| features.iter().all(|f| have.contains(f)))
+            .is_some_and(|have| !unserved(features) && features.iter().all(|f| have.contains(f)))
     }
+}
+
+/// Whether `features` require recursive-nix, which no worker supports
+/// though an older one may advertise it: no worker serves such a build.
+fn unserved(features: &[String]) -> bool {
+    features.iter().any(|f| f == "recursive-nix")
 }
 
 impl HubState {
@@ -382,6 +388,8 @@ impl HubState {
 mod tests {
     use super::*;
 
+    mod unserved;
+
     impl HubState {
         pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
             let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
@@ -571,26 +579,5 @@ mod tests {
         // No worker -> leave max-jobs to the base nix.conf default so a
         // local fallback build is not run at the offload capacity.
         assert!(!out.contains("max-jobs"), "{out}");
-    }
-
-    #[test]
-    fn worker_caps_feature_matching() {
-        let caps = WorkerCaps {
-            name: "w1".into(),
-            connected_at: Instant::now(),
-            systems: [
-                ("x86_64-linux".to_owned(), ["kvm".to_owned()].into()),
-                ("aarch64-linux".to_owned(), [].into()),
-            ]
-            .into(),
-            max_jobs: 1,
-        };
-        assert!(caps.serves("x86_64-linux", &[]));
-        assert!(caps.serves("x86_64-linux", &["kvm".into()]));
-        assert!(!caps.serves("x86_64-linux", &["kvm".into(), "uid-range".into()]));
-        assert!(caps.serves("aarch64-linux", &[]));
-        // emulated system must not inherit the host's kvm
-        assert!(!caps.serves("aarch64-linux", &["kvm".into()]));
-        assert!(!caps.serves("i686-linux", &[]));
     }
 }

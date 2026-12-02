@@ -236,9 +236,8 @@ pub struct WorkerConfig {
     /// evaluated when a build opens an outbound connection.
     #[serde(default)]
     pub fod_network: NetPolicy,
-    /// Advertise the `recursive-nix` system feature so the hub routes
-    /// derivations using it here. Requires the patched Nix on the
-    /// client side (see `nix/patches/`).
+    /// Advertise the `recursive-nix` system feature. The hub routes no
+    /// build by it.
     #[serde(default)]
     pub recursive_nix: bool,
     /// Confine builds with a Seatbelt profile (macOS only).
