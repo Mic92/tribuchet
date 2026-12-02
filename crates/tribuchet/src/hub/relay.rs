@@ -9,7 +9,7 @@ pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tonic::Status;
@@ -21,10 +21,6 @@ use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
 };
-
-/// How long a dispatched build may run with no attach client listening
-/// before the hub cancels it on the worker.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
@@ -71,10 +67,11 @@ pub(super) async fn run_job(
 
     stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
 
-    let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;
+    // Cancelled when the clientless decider gives the build up.
+    let given_up = state.given_up(&job.id);
     // An interval, not a per-iteration sleep: a build that logs
-    // continuously must not starve the abandonment check.
+    // continuously must not starve the check for a later dispatch.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
     abandon_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -84,23 +81,26 @@ pub(super) async fn run_job(
                 r?;
                 continue;
             }
-            _ = abandon_check.tick(), if !cancel_sent => {
-                if job.replay.has_subscribers().await {
-                    abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    job.unlist();
-                    send(
-                        out_tx,
-                        hub_message::Msg::Cancel(CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        }),
-                    )
-                    .await?;
-                    cancel_sent = true;
+            () = given_up.cancelled(), if !cancel_sent => {
+                tracing::info!(id = job.id, "no attach client left; cancelling build");
+                job.unlist();
+                send(
+                    out_tx,
+                    hub_message::Msg::Cancel(CancelBuild {
+                        build_id: job.id.clone(),
+                        dedupe_key: job.key.clone(),
+                    }),
+                )
+                .await?;
+                cancel_sent = true;
+                continue;
+            }
+            _ = abandon_check.tick(), if cancel_sent => {
+                // Its worker delivers to the dispatch that took its key
+                // over: nothing more comes for this one.
+                if state.superseded(&job.id) {
+                    tracing::info!(id = job.id, "taken over by a later dispatch of its key");
+                    return Ok(());
                 }
                 continue;
             }
@@ -130,8 +130,10 @@ pub(super) async fn run_job(
                         "build usage"
                     );
                 }
-                if res.exit_code != 0 {
-                    return publish_worker_failure(state, out_tx, job, &res).await;
+                // Given up before its outcome came, it is no longer ours.
+                let ours = state.outcome_in(&job.id);
+                if !ours || res.exit_code != 0 {
+                    return publish_worker_failure(state, out_tx, job, &res, ours).await;
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
@@ -189,13 +191,24 @@ async fn finish_relay(
 
 /// Report a worker-side build failure to attached clients: forward
 /// the error text and exit code, count the failure, and ack so the
-/// worker can drop the build.
+/// worker can drop the build. A result of a build given up before it
+/// came (not `ours`) gets no verdict, as no client is owed one: a failure
+/// (its cancel) is acknowledged so that its worker drops it and a client
+/// asking again runs the build anew; a success its worker keeps for such
+/// a client.
 async fn publish_worker_failure(
     state: &HubState,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     job: &Job,
     res: &BuildResult,
+    ours: bool,
 ) -> Result<()> {
+    if !ours {
+        if res.exit_code != 0 {
+            ack_result(out_tx, job).await;
+        }
+        return Ok(());
+    }
     // Unix exposes only the low 8 bits to the parent; a nonzero
     // multiple of 256 would look like success.
     if !(1..=255).contains(&res.exit_code) {
