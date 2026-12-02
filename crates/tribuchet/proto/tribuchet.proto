@@ -310,6 +310,10 @@ message BuildRequest {
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
+  // A producer's (builder-rpc-v0): 16 random bytes per attach process,
+  // kept across its reconnects. Part of the build: another client's goal
+  // never joins this one's run.
+  bytes attach_id = 16;
 }
 
 message AttachEvent {

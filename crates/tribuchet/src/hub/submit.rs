@@ -11,6 +11,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
+use super::producer;
 use super::state::{HubState, Inflight, Job, Replay, Servability};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
@@ -177,6 +178,9 @@ impl attach_hub_server::AttachHub for AttachSvc {
             return Err(Status::invalid_argument("build request without outputs"));
         }
         validate_request(&req)?;
+        if producer::is_request(&req) && req.attach_id.is_empty() {
+            return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
+        }
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
 
@@ -185,7 +189,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
             return Ok(declined);
         }
 
-        let paths: Vec<String> = req.outputs.values().cloned().collect();
+        let paths = producer::claims(&req);
         let rx = loop {
             // Registered before the checks so a release in between
             // is not missed.
@@ -268,6 +272,7 @@ mod tests {
             fixed_output: false,
             required_features: vec![],
             local_networking: false,
+            attach_id: Vec::new(),
         }
     }
 

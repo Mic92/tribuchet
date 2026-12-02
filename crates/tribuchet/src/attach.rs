@@ -26,7 +26,7 @@ use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
     BuildMessage, BuildRequest, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar, TmpDirChunk,
-    attach_event, attach_hub_client::AttachHubClient, build_message,
+    attach_event, attach_hub_client::AttachHubClient, build_message, producer,
 };
 use crate::rt;
 use crate::tmpdir;
@@ -62,6 +62,12 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let attrs = build.attrs();
     let fixed_output = build.network_allowed(attrs.as_ref());
     let required_features = required_system_features(&build.env, attrs.as_ref());
+    if producer(&required_features) {
+        // Attach relays no producer's socket to a worker's run, so Nix
+        // builds it itself, as when no worker serves its system.
+        tracing::info!("a dynamic-derivation producer; declining so Nix builds it");
+        return Ok(DECLINE_EXIT_CODE);
+    }
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
     tracing::info!(fixed_output, system = %build.system, "submitting build");
     let req = BuildRequest {
@@ -76,6 +82,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         fixed_output,
         required_features,
         local_networking,
+        attach_id: Vec::new(),
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.
@@ -532,5 +539,25 @@ mod tests {
         assert_eq!(code, DECLINE_EXIT_CODE);
         let left = [earlier, whole, part].map(|p| fs::symlink_metadata(&p).map(|_| p).ok());
         assert_eq!(left, [None, None, None], "trees left");
+    }
+
+    /// A dynamic-derivation producer is declined (222) before attach
+    /// connects to a hub, and Nix builds it itself.
+    #[tokio::test]
+    async fn a_producer_is_declined_before_any_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = serde_json::json!({
+            "version": 1, "builder": "", "args": [], "inputPaths": [],
+            "env": {
+                "requiredSystemFeatures": "builder-rpc-v0",
+                "NIX_REMOTE": "unix:///build/.nix-socket",
+            },
+            "topTmpDir": dir.path(), "tmpDirInSandbox": "/build", "storeDir": "/nix/store",
+            "system": "x86_64-linux", "outputs": {"out": "/nix/store/x-out"},
+        });
+        let build = serde_json::from_value(build).unwrap();
+        let no_hub = dir.path().join("no-hub.sock");
+        let code = run_async(build, no_hub, dir.path().join("build.json")).await;
+        assert_eq!(code.map_err(|e| e.to_string()), Ok(DECLINE_EXIT_CODE));
     }
 }

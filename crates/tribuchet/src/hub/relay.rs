@@ -8,6 +8,19 @@ use outputs::{deliver_outputs, parse_extras, verify_set};
 use staging::Staging;
 pub(super) use staging::WorkerSession;
 
+#[cfg(test)]
+pub(super) fn verify_set_for_test(
+    reported: Vec<String>,
+    requested: &BTreeMap<String, String>,
+) -> Result<()> {
+    let manifests = reported.into_iter().map(|store_path| Manifest {
+        store_path,
+        ..Default::default()
+    });
+    verify_set(manifests.collect(), requested).map(drop)
+}
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,9 +30,12 @@ use tonic::Status;
 
 use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
+use super::producer;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
+#[cfg(test)]
+use crate::proto::Manifest;
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -166,7 +182,7 @@ pub(super) async fn run_job(
                 }
                 // The run succeeded: a loss from here on is its delivery's.
                 dispatch.reached = Run::Finished;
-                let outputs = verify_set(res.outputs, &job.req.outputs)?;
+                let outputs = verify_set(res.outputs, &producer::outputs(job))?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;

@@ -39,6 +39,7 @@ mod loss_tests;
 mod losses;
 mod metrics;
 mod placement;
+mod producer;
 mod record;
 mod relay;
 mod runs;
