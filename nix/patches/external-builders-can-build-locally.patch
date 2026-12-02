@@ -25,23 +25,23 @@ external builder never runs at all; the new test pins that down too.
 
 Assisted-by: Claude Code (Claude Opus 5.5)
 ---
- .../build/derivation-building-goal.cc         | 46 ++++++-----
+ .../build/derivation-building-goal.cc         | 38 ++++++----
  .../nix/store/build/derivation-builder.hh     |  6 +-
  .../store/build/derivation-building-goal.hh   | 10 +++
  .../unix/build/external-derivation-builder.cc | 15 +++-
  tests/functional/external-builders-decline.sh | 82 +++++++++++++++++++
  tests/functional/meson.build                  |  1 +
- 6 files changed, 136 insertions(+), 24 deletions(-)
+ 6 files changed, 132 insertions(+), 20 deletions(-)
  create mode 100644 tests/functional/external-builders-decline.sh
 
 diff --git a/src/libstore/build/derivation-building-goal.cc b/src/libstore/build/derivation-building-goal.cc
-index 8aab043..709e828 100644
+index acef0c5..55063c6 100644
 --- a/src/libstore/build/derivation-building-goal.cc
 +++ b/src/libstore/build/derivation-building-goal.cc
-@@ -861,6 +861,16 @@ Goal::Co DerivationBuildingGoal::buildWithHook(
+@@ -864,6 +864,16 @@ Goal::Co<DerivationBuildingGoal::Result> DerivationBuildingGoal::buildWithHook(
  #endif
  }
- 
+
 +bool DerivationBuildingGoal::canBuildLocally(const DerivationOptions<StorePath> & drvOptions)
 +{
 +    bool platformOk = drv->platform == settings.thisSystem.get() || settings.extraPlatforms.get().count(drv->platform)
@@ -52,35 +52,35 @@ index 8aab043..709e828 100644
 +    return worker.settings.maxBuildJobs.get() != 0 && platformOk && featuresOk;
 +}
 +
- Goal::Co DerivationBuildingGoal::buildLocally(
+ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buildLocally(
      LocalBuildCapability localBuildCap,
-     StorePathSet inputPaths,
-@@ -870,6 +880,10 @@ Goal::Co DerivationBuildingGoal::buildLocally(
+     const StorePathSet & inputPaths,
+@@ -873,6 +883,10 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
  {
      co_await yield();
- 
+
 +    /* Computed once, so an external builder is told exactly what Nix
 +       will do if it declines. */
 +    const bool canBuildHere = canBuildLocally(drvOptions);
 +
- #ifdef _WIN32 // TODO enable `DerivationBuilder` on Windows
-     throw UnimplementedError("building derivations is not yet implemented on Windows");
- #else
-@@ -995,7 +1009,8 @@ Goal::Co DerivationBuildingGoal::buildLocally(
-                                 localBuildCap.localStore,
-                                 std::make_shared<DerivationBuildingGoalCallbacks>(*this, openLogFile, closeLogFile),
-                                 std::move(params),
--                                *localBuildCap.externalBuilder)
-+                                *localBuildCap.externalBuilder,
-+                                canBuildHere)
+     std::unique_ptr<BuildLog> buildLog;
+     std::unique_ptr<LogFile> logFile;
+
+@@ -1023,7 +1037,8 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
+                               makeBuildingStoreFromLocalStore(localBuildCap.localStore),
+                               std::make_shared<DerivationBuildingGoalCallbacks>(*this, openLogFile, closeLogFile),
+                               std::move(params),
+-                              *localBuildCap.externalBuilder)
++                              *localBuildCap.externalBuilder,
++                              canBuildHere)
+ #endif
                            : makeDerivationBuilder(
-                                 localBuildCap.localStore,
-                                 std::make_shared<DerivationBuildingGoalCallbacks>(*this, openLogFile, closeLogFile),
-@@ -1060,25 +1075,16 @@ Goal::Co DerivationBuildingGoal::buildLocally(
- 
+                                 makeBuildingStoreFromLocalStore(localBuildCap.localStore),
+@@ -1099,21 +1114,12 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
+
          /* External builder declined; build locally if this host can. */
-         if (localBuildCap.externalBuilder && WIFEXITED(e.builderStatus)
--            && WEXITSTATUS(e.builderStatus) == externalBuilderDeclinedExitCode) {
+         if (localBuildCap.externalBuilder && WIFEXITED(status)
+-            && WEXITSTATUS(status) == externalBuilderDeclinedExitCode) {
 -            bool platformOk = drv->platform == settings.thisSystem.get()
 -                              || settings.extraPlatforms.get().count(drv->platform) || drv->isBuiltin();
 -            auto required = drvOptions.getRequiredSystemFeatures(*drv);
@@ -92,31 +92,23 @@ index 8aab043..709e828 100644
 -                    "external builder declined '%s'; falling back to a local build",
 -                    worker.store.printStorePath(drvPath));
 -                localBuildCap.externalBuilder = nullptr;
--                co_return buildLocally(
--                    std::move(localBuildCap),
--                    std::move(inputPaths),
--                    std::move(initialOutputs),
--                    std::move(drvOptions),
--                    std::move(outputLocks));
+-                co_return co_await buildLocally(
+-                    std::move(localBuildCap), inputPaths, initialOutputs, drvOptions, std::move(outputLocks));
 -            }
-+            && WEXITSTATUS(e.builderStatus) == externalBuilderDeclinedExitCode && canBuildHere) {
++            && WEXITSTATUS(status) == externalBuilderDeclinedExitCode && canBuildHere) {
 +            debug(
 +                "external builder declined '%s'; falling back to a local build", worker.store.printStorePath(drvPath));
 +            localBuildCap.externalBuilder = nullptr;
-+            co_return buildLocally(
-+                std::move(localBuildCap),
-+                std::move(inputPaths),
-+                std::move(initialOutputs),
-+                std::move(drvOptions),
-+                std::move(outputLocks));
++            co_return co_await buildLocally(
++                std::move(localBuildCap), inputPaths, initialOutputs, drvOptions, std::move(outputLocks));
          }
- 
+
          outputLocks.unlock();
 diff --git a/src/libstore/include/nix/store/build/derivation-builder.hh b/src/libstore/include/nix/store/build/derivation-builder.hh
-index fef384d..b9803b6 100644
+index e49c38e..e8748cd 100644
 --- a/src/libstore/include/nix/store/build/derivation-builder.hh
 +++ b/src/libstore/include/nix/store/build/derivation-builder.hh
-@@ -246,12 +246,16 @@ DerivationBuilderUnique makeDerivationBuilder(
+@@ -391,12 +391,16 @@ DerivationBuilderUnique makeDerivationBuilder(
  /**
   * @param handler Must be chosen such that it supports the given
   * derivation.
@@ -125,7 +117,7 @@ index fef384d..b9803b6 100644
 + * the external builder declines it; written to build.json.
   */
  DerivationBuilderUnique makeExternalDerivationBuilder(
-     LocalStore & store,
+     std::shared_ptr<BuildingStore> store,
      std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
      DerivationBuilderParams params,
 -    const ExternalBuilder & handler);
@@ -135,11 +127,11 @@ index fef384d..b9803b6 100644
  
  } // namespace nix
 diff --git a/src/libstore/include/nix/store/build/derivation-building-goal.hh b/src/libstore/include/nix/store/build/derivation-building-goal.hh
-index 6a17f73..1fa056e 100644
+index 0706e65..7f1750e 100644
 --- a/src/libstore/include/nix/store/build/derivation-building-goal.hh
 +++ b/src/libstore/include/nix/store/build/derivation-building-goal.hh
-@@ -93,6 +93,16 @@ private:
-         DerivationOptions<StorePath> drvOptions,
+@@ -89,6 +89,16 @@ private:
+         const DerivationOptions<StorePath> & drvOptions,
          PathLocks outputLocks);
  
 +    /**
@@ -156,29 +148,29 @@ index 6a17f73..1fa056e 100644
       * Is the build hook willing to perform the build?
       */
 diff --git a/src/libstore/unix/build/external-derivation-builder.cc b/src/libstore/unix/build/external-derivation-builder.cc
-index 7241c83..86e665b 100644
+index a39b064..8277296 100644
 --- a/src/libstore/unix/build/external-derivation-builder.cc
 +++ b/src/libstore/unix/build/external-derivation-builder.cc
-@@ -9,13 +9,17 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+@@ -10,13 +10,17 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
  {
      ExternalBuilder externalBuilder;
- 
+
 +    bool canBuildLocally;
 +
      ExternalDerivationBuilder(
-         LocalStore & store,
+         std::shared_ptr<BuildingStore> store,
          std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
          DerivationBuilderParams params,
 -        ExternalBuilder externalBuilder)
 +        ExternalBuilder externalBuilder,
 +        bool canBuildLocally)
-         : DerivationBuilderImpl(store, miscMethods, std::move(params))
+         : UnixDerivationBuilderImpl(store, miscMethods, std::move(params))
          , externalBuilder(std::move(externalBuilder))
 +        , canBuildLocally(canBuildLocally)
      {
          experimentalFeatureSettings.require(Xp::ExternalBuilders);
      }
-@@ -69,6 +73,9 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+@@ -70,6 +74,9 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
          json.emplace("system", drv.platform);
          json.emplace("timeout", settings.getWorkerSettings().buildTimeout.get());
          json.emplace("maxSilentTime", settings.getWorkerSettings().maxSilentTime.get());
@@ -188,8 +180,8 @@ index 7241c83..86e665b 100644
          {
              auto l = nlohmann::json::array();
              for (auto & i : inputPaths)
-@@ -126,9 +133,11 @@ DerivationBuilderUnique makeExternalDerivationBuilder(
-     LocalStore & store,
+@@ -127,9 +134,11 @@ DerivationBuilderUnique makeExternalDerivationBuilder(
+     std::shared_ptr<BuildingStore> store,
      std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
      DerivationBuilderParams params,
 -    const ExternalBuilder & handler)
