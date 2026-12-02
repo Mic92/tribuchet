@@ -47,6 +47,7 @@ impl HubAdmin for AdminSvc {
             .unwrap()
             .retain(|(c, _)| c.name != name);
         state.regen_nix_config();
+        state.shadow.decommissioned(&name);
         tracing::warn!(worker = name, "decommissioned");
         state.fail_unservable().await;
         Ok(Response::new(DecommissionReply {}))

@@ -30,6 +30,16 @@ impl Shadow {
         live
     }
 
+    /// Whether the core counts `worker` among the known workers.
+    pub(in crate::hub) fn knows(&self, worker: &str) -> bool {
+        let mut known = false;
+        self.with(|m| {
+            let w = m.names.get(worker);
+            known = w.is_some_and(|w| m.hub.workers.contains_key(w));
+        });
+        known
+    }
+
     /// Whether its lock is held.
     pub(in crate::hub) fn busy(&self) -> bool {
         self.0.try_lock().is_err()
