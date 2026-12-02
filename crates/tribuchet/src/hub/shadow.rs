@@ -21,7 +21,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
 use super::semantics::{self as sem, Answer, Command, Event, Hub, Outcome, Phase};
-use super::state::Job;
+use super::state::{Job, unserved};
 use crate::proto::{AttachEvent, HeldRun, RunId, SystemCaps};
 
 mod hooks;
@@ -155,7 +155,7 @@ fn answers(job: &Job, a: Answer, n: usize) -> Vec<(sem::Key, Answer)> {
 /// Whether a worker of `caps` serves `system` with `features` (WorkerCaps::serves).
 fn serves(caps: &[SystemCaps], system: &str, features: &[String]) -> bool {
     let has = |c: &SystemCaps| features.iter().all(|f| c.features.contains(f));
-    caps.iter().any(|c| c.system == system && has(c))
+    !unserved(features) && caps.iter().any(|c| c.system == system && has(c))
 }
 
 impl Mirror {

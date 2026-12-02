@@ -1,11 +1,12 @@
 //! The shadow beside the hub: what becomes of it when its core fails.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use super::{Shadow, Sys};
 use crate::hub::testlog;
-use crate::proto::{HeldRun, Register, RunId};
+use crate::proto::{HeldRun, Register, RunId, SystemCaps};
 
 /// A panic in the core turns the shadow off for good: the core runs no
 /// more, and the hub's calls into it still answer.
@@ -26,6 +27,31 @@ fn a_panic_in_the_core_turns_the_shadow_off() {
 /// A dedupe key the core maps to `i`.
 fn key_of(i: u64) -> String {
     format!("{i:08x}{}", "0".repeat(56))
+}
+
+/// A worker advertising recursive-nix serves no build requiring it, in the
+/// core as in the hub (WorkerCaps::serves), whether it registered before
+/// the build was asked for or after.
+#[test]
+fn a_worker_advertising_recursive_nix_serves_no_build_requiring_it() {
+    let shadow = Arc::new(Shadow::default());
+    let features = vec!["recursive-nix".to_owned()];
+    let caps = vec![SystemCaps {
+        system: "x86_64-linux".into(),
+        features: features.clone(),
+    }];
+    let register = |worker_name: &str| Register {
+        worker_name: worker_name.into(),
+        caps: caps.clone(),
+        ..Register::default()
+    };
+    shadow.register(&register("before"));
+    let sys: Sys = ("x86_64-linux", &features);
+    let _client = shadow.submit(&key_of(0), sys, false);
+    shadow.register(&register("after"));
+    let mut served = vec![];
+    shadow.with(|m| served = m.hub.workers.values().map(BTreeSet::len).collect());
+    assert_eq!(served, [0, 0], "a worker serves a recursive-nix build");
 }
 
 /// An assignment no worker answered is held while its build waits and

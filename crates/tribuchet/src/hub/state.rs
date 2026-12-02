@@ -176,7 +176,7 @@ impl WorkerCaps {
 
 /// Whether `features` require recursive-nix, which no worker supports
 /// though an older one may advertise it: no worker serves such a build.
-fn unserved(features: &[String]) -> bool {
+pub(super) fn unserved(features: &[String]) -> bool {
     features.iter().any(|f| f == "recursive-nix")
 }
 
