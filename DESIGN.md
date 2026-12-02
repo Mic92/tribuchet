@@ -108,9 +108,11 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   by a helper process that drops to an unprivileged uid) instead of
   the host namespace: host abstract sockets and loopback services are
   unreachable. The worker's `[fod-network]` setting adds an ordered
-  allow/deny rule list (destination CIDR or the `private` keyword,
-  protocol, ports/port ranges; first match wins) evaluated for every
-  outbound connection of such builds.
+  allow/deny rule list (a destination, required: an address, a CIDR,
+  `private` or `any`; protocol, ports/port ranges; first match wins)
+  evaluated for every outbound connection of such builds. Without a matching rule only a
+  public destination off the worker's own networks is reachable; the
+  worker's own addresses never are.
 * macOS: no mount namespace, but inputs already live at their real
   /nix/store paths thanks to the daemon import. The worker leases each
   build to a per-uid agent (`tribuchet agent`, a socket-activated
@@ -128,10 +130,22 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   agent, but not with the worker or other builds. Since the agent, not
   the worker, owns the builder process, running builds survive worker
   restarts and are re-adopted.
-* Fixed-output derivations are detected via the `outputHash` env var —
-  or, under `__structuredAttrs`, inside the `__json` env blob — and get
-  network access (no NEWNET on Linux, network allowance in the macOS
-  profile).
+* A build has network iff it is fixed-output, told from the path Nix
+  chose for its one output, `out`, never from the environment it sets
+  for itself (`build_json.rs`): fixed-output where that path is the
+  store path of the content hash the derivation declares. An `__impure`
+  one gets none. Such a build gets network access (on Linux user-mode
+  NAT into its own namespace, never the host's network; a network
+  allowance in the macOS profile); a Linux worker tells it
+  again from the assignment, not by the hub's word. A worker gives it
+  a network of its own only on Linux with `/dev/net/tun`; a Linux
+  worker without it refuses such a build rather than run it in the
+  host's network. Only a worker with it advertises the
+  `tribuchet-network` feature, which the hub requires of a worker for
+  such a build; no macOS worker does, so the hub answers a darwin one
+  as step 2 says for a system no worker serves. Workers older than the
+  hub never advertise it, so workers are upgraded before or with the
+  hub.
 
 Accepted tradeoffs: no recursive-nix, sandbox parity is ours to maintain,
 trusted worker pool assumed (output authenticity rests on the
@@ -225,6 +239,11 @@ wait on disk until a worker starts again (or expire undelivered).
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
+* A build's network is told from its output path, which build.json
+  does not say the type of: a fixed-output build Nix runs at another
+  path (`--check`, `--rebuild` or `--repair` of a valid output) or
+  under git hashing is not told fixed-output, and gets none; attach
+  says so in its log, where Nix reports the fetch or hash mismatch.
 
 ## Deployment
 
