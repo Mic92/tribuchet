@@ -21,7 +21,11 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod canlocal;
+mod frozen;
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -215,6 +219,7 @@ fn build_kvm_emulated() {
         "nix-build /etc/tt/kvm-emulated.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exit code 222"), "{err}");
+    canlocal::declined("tt-kvm.*aarch64-linux", "aarch64-linux", false);
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
@@ -268,6 +273,17 @@ fn build_fod() {
         "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9999'",
         30,
     );
+    // A service on every address of the worker: the worker reaches it by
+    // each of its own addresses, the sandbox must not.
+    succeed(
+        Node::Worker,
+        "systemd-run --unit=ownsrv python3 -m http.server 9998 --bind ::",
+    );
+    wait_until_succeeds(
+        Node::Worker,
+        "for a in $(hostname -I); do (exec 3<>/dev/tcp/$a/9998) || exit 1; done",
+        30,
+    );
 
     // A second hub listener on a port the worker's fod-network policy
     // denies; reachable from the worker's host netns, not the sandbox.
@@ -283,6 +299,13 @@ fn build_fod() {
 
     // 1) fetch via the hub's IP, isolated from the worker's loopback socket
     build_grep("/etc/tt/fod.nix", "hello-fod");
+    // 1a) --check runs it at another path, not told fixed-output: without
+    // network its output mismatches its hash, and its log says why.
+    let err = fail(Node::Hub, "nix-build /etc/tt/fod.nix --check 2>&1");
+    assert!(
+        err.contains("not at a path it derives from the outputHash"),
+        "{err}"
+    );
 
     // 1b) fod-network policy: denied port unreachable, allowed port works
     build_grep("/etc/tt/fod-policy.nix", "hello-fod");
@@ -360,6 +383,18 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
 
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
@@ -521,6 +556,7 @@ fn lifecycle() {
         &format!("grep -q 'fallback-payload built-locally' {}", out.trim()),
     );
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
+    canlocal::declined("tt-fallback-build", "x86_64-linux", true);
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
     succeed(Node::Worker, "systemctl start tribuchet-worker");

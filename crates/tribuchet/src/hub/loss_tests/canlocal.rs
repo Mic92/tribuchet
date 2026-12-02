@@ -1,0 +1,142 @@
+//! Which clients of a given-up build are declined, wait, or fail, by
+//! whether their own Nix builds it (canLocal).
+
+use super::*;
+
+use crate::proto::AttachEvent;
+
+/// What a client was told so far.
+fn told(client: &mut mpsc::Receiver<Result<AttachEvent, Status>>) -> Vec<attach_event::Event> {
+    let mut told = Vec::new();
+    while let Ok(Ok(e)) = client.try_recv() {
+        told.extend(e.event);
+    }
+    told
+}
+
+/// Past a loss cap only a client whose own Nix builds it (canLocal) is
+/// declined; one whose Nix would not is not failed by a lost run: it
+/// waits on, the build requeued for it.
+#[tokio::test]
+async fn a_loss_cap_declines_only_the_clients_whose_nix_builds_it() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut local = replay.subscribe_as(true).await;
+    let mut other = replay.subscribe_as(false).await;
+    let mut job = job(replay);
+    job.transport_losses = MAX_TRANSPORT_LOSSES;
+    lose(&state, job, None).await;
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    assert_eq!(told(&mut local).last(), Some(&declined), "the local client");
+    assert_eq!(
+        told(&mut other),
+        [],
+        "the client whose Nix would not build it"
+    );
+    assert_eq!(
+        state.queue.lock().await.len(),
+        1,
+        "not kept for that client"
+    );
+    let m = &state.metrics;
+    let counts = [&m.declined, &m.failed].map(|c| c.load(Ordering::Relaxed));
+    assert_eq!(counts, [1, 0], "declined, failed");
+}
+
+/// The build kept past a loss cap for a client whose Nix would not build
+/// it runs again with its loss counts: its next loss fails it for that
+/// client, so the client's wait ends with the build's own course.
+#[tokio::test]
+async fn a_further_loss_past_the_cap_fails_the_waiting_client() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut other = replay.subscribe_as(false).await;
+    let mut job = job(replay);
+    job.transport_losses = MAX_TRANSPORT_LOSSES;
+    lose(&state, job, None).await;
+    assert_eq!(told(&mut other), [], "told at the cap");
+    let kept = state.queue.lock().await.pop_front();
+    lose(&state, kept.expect("not kept at the cap"), None).await;
+    let other = told(&mut other);
+    assert!(failed(other.last()), "not failed: {other:?}");
+    assert!(state.queue.lock().await.is_empty(), "kept again");
+}
+
+/// A loss past a cap before the assignment went out (preparing it failed:
+/// an input the hub cannot look up) is a loss too: a client whose Nix
+/// would not build it is not failed at once; it waits on, requeued.
+#[tokio::test]
+async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut other = replay.subscribe_as(false).await;
+    let mut job = job(replay);
+    job.attempts = MAX_JOB_ATTEMPTS;
+    let (input, recipe) = ("not-a-store-path".to_owned(), Arc::default());
+    state.chunks.store_recipe(input.clone(), vec![], recipe);
+    job.req.input_paths = vec![input];
+    let router = Router::default();
+    let in_rx = router.register(&job.id);
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new());
+    let worker = (0, "w1".to_owned());
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker);
+    // Bounds the daemon pool's own connect timeout (1 min).
+    let ended = tokio::time::timeout(Duration::from_mins(3), supervised).await;
+    assert!(ended.is_ok(), "the lookup did not end");
+    assert_eq!(told(&mut other), [], "failed at once");
+    assert_eq!(state.queue.lock().await.len(), 1, "not kept");
+}
+
+/// A hub-side error on a build kept past a loss cap fails the client
+/// waiting on it: it is no loss, so it does not keep the build again,
+/// and a recurring one does not requeue it for ever.
+#[tokio::test]
+async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut other = replay.subscribe_as(false).await;
+    let mut job = job(replay);
+    job.transport_losses = MAX_TRANSPORT_LOSSES + 1;
+    let out = "/nix/store/00000000000000000000000000000000-o".to_owned();
+    job.req.outputs = [("out".to_owned(), out)].into();
+    let router = Router::default();
+    let in_rx = router.register(&job.id);
+    let unasked = Manifest {
+        store_path: "/nix/store/11111111111111111111111111111111-x".into(),
+        ..Default::default()
+    };
+    let result = worker_message::Msg::Result(BuildResult {
+        build_id: "j1".into(),
+        outputs: vec![unasked],
+        ..Default::default()
+    });
+    router.builds.lock().unwrap()["j1"]
+        .try_send(result)
+        .unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new());
+    let worker = (0, "w1".to_owned());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
+    let told = told(&mut other);
+    assert!(failed(told.last()), "not failed: {told:?}");
+    assert!(state.queue.lock().await.is_empty(), "requeued");
+}
+
+/// A hub-side error on a live session declines each client whose own
+/// Nix builds the build and fails the others with the error: the hub
+/// cannot carry it, and their Nix would not build it.
+#[tokio::test]
+async fn the_hubs_error_fails_only_the_clients_whose_nix_would_not_build_it() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let replay = Arc::new(Replay::default());
+    let mut local = replay.subscribe_as(true).await;
+    let mut other = replay.subscribe_as(false).await;
+    let job = job(replay);
+    give_up(&state, job, "the hub's error".into(), false).await;
+    let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    assert_eq!(told(&mut local).last(), Some(&declined), "the local client");
+    let other = told(&mut other);
+    assert!(failed(other.last()), "the other client: {other:?}");
+    assert!(state.queue.lock().await.is_empty(), "kept");
+}

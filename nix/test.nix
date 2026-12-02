@@ -48,6 +48,7 @@ in
   nodes = {
     hub =
       {
+        config,
         pkgs,
         nodes,
         ...
@@ -139,6 +140,8 @@ in
             bash = "${pkgs.bash}";
             coreutils = "${pkgs.coreutils}";
             hubIp = "${nodes.hub.networking.primaryIPAddress}";
+            workerIp = "${nodes.worker.networking.primaryIPAddress}";
+            workerIp6 = "${nodes.worker.networking.primaryIPv6Address}";
           }
         '';
         environment.etc."tt/fod-dns.nix".text = ''
@@ -216,6 +219,23 @@ in
         # started by the test script once certificates exist
         systemd.sockets.tribuchet-hub.wantedBy = lib.mkForce [ ];
         systemd.services.tribuchet-hub.wantedBy = lib.mkForce [ ];
+        # The module's attach, but keeping a copy of each build.json, so
+        # that the e2e tests read Nix's own canBuildLocally.
+        nix.settings.external-builders = lib.mkForce (
+          builtins.toJSON [
+            {
+              systems = config.services.tribuchet-hub.externalBuilders.systems;
+              program = pkgs.writeShellScript "tt-attach" ''
+                set -e
+                cp "$1" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
+                exec ${lib.getExe' tribuchet "tribuchet"} attach "$1" \
+                  --socket ${config.services.tribuchet-hub.socketPath}
+              '';
+              args = [ ];
+            }
+          ]
+        );
+        systemd.tmpfiles.rules = [ "d /var/lib/tt-buildjson 1777 root root -" ];
       };
 
     worker =
@@ -273,7 +293,13 @@ in
               {
                 action = "deny";
                 proto = "tcp";
+                dst = "any";
                 ports = [ "8766" ];
+              }
+              # the hub's address is private: only a rule opens it
+              {
+                action = "allow";
+                dst = "private";
               }
             ];
             emulate.aarch64-linux = "${pkgs.pkgsStatic.qemu-user}/bin/qemu-aarch64";
