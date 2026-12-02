@@ -13,8 +13,8 @@ use tonic::{Request, Response, Status, Streaming};
 use super::metrics::Metrics;
 use super::state::{HubState, Inflight, Job, Replay, Servability};
 use crate::proto::{
-    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
-    build_message,
+    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, NETWORK, attach_event,
+    attach_hub_server, build_message,
 };
 use crate::store::{STORE_DIR, valid_store_path};
 
@@ -180,7 +180,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
 
-        let features = req.required_features.clone();
+        let features = job_features(&req);
         if let Some(declined) = self.await_capable_worker(&req.system, &features).await {
             return Ok(declined);
         }
@@ -245,9 +245,21 @@ impl attach_hub_server::AttachHub for AttachSvc {
     }
 }
 
+/// The features a worker must advertise to be handed `req`: the
+/// derivation's own, and NETWORK for a build with network, which goes
+/// only to a worker that gives it a network of its own.
+fn job_features(req: &BuildRequest) -> Vec<String> {
+    let mut features = req.required_features.clone();
+    if req.fixed_output {
+        features.push(NETWORK.to_owned());
+    }
+    features
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::state::WorkerCaps;
     use std::collections::BTreeMap;
 
     /// 32-char base32 hash part for synthetic store paths.
@@ -339,5 +351,39 @@ mod tests {
         b.args = vec!["-c".into()];
         b.env = [("K".to_string(), "V".to_string())].into();
         assert_ne!(dedupe_key(&a, b""), dedupe_key(&b, b""));
+    }
+
+    /// A build with network goes only to a worker that gives it a network
+    /// of its own, as it advertises: one that does not, though it serves
+    /// the build's system, is not handed it. A build without network goes
+    /// to either.
+    #[test]
+    fn a_build_with_network_goes_only_to_a_worker_that_gives_it_one() {
+        let worker = |features: &[&str]| WorkerCaps {
+            name: "w".into(),
+            connected_at: Instant::now(),
+            systems: [(
+                "x86_64-linux".to_owned(),
+                features.iter().map(|f| (*f).to_owned()).collect(),
+            )]
+            .into(),
+            max_jobs: 1,
+        };
+        let fod = BuildRequest {
+            fixed_output: true,
+            ..base_request()
+        };
+        let served = |w: &WorkerCaps, req: &BuildRequest| w.serves(&req.system, &job_features(req));
+        let (without, with) = (worker(&[]), worker(&[NETWORK]));
+        assert!(
+            !served(&without, &fod),
+            "handed to a worker without network"
+        );
+        assert!(served(&with, &fod), "not handed to one with");
+        let plain = base_request();
+        assert!(
+            served(&without, &plain) && served(&with, &plain),
+            "a build without network"
+        );
     }
 }

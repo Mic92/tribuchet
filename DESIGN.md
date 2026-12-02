@@ -136,7 +136,13 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   store path of the content hash the derivation declares. An `__impure`
   one gets none. Such a build gets network access (no NEWNET on Linux,
   network allowance in the macOS profile); a Linux worker tells it
-  again from the assignment, not by the hub's word.
+  again from the assignment, not by the hub's word. A worker gives it
+  a network of its own only on Linux with `/dev/net/tun`, and only
+  such a worker advertises the `tribuchet-network` feature, which the
+  hub requires of a worker for such a build; no macOS worker does, so
+  the hub answers a darwin one as step 2 says for a system no worker
+  serves. Workers older than the hub never advertise it, so workers
+  are upgraded before or with the hub.
 
 Accepted tradeoffs: no recursive-nix, sandbox parity is ours to maintain,
 trusted worker pool assumed (output authenticity rests on the

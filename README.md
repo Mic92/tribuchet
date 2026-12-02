@@ -160,7 +160,11 @@ Import `tribuchet.nixosModules.default` (flake input
 
 The hub unit is socket-activated. The worker unit reloads instead of
 restarting on package or settings changes, so running builds survive
-deploys.
+deploys. Upgrade workers before or with the hub: a hub sends a
+fixed-output build only to a worker advertising `tribuchet-network`,
+which older workers never do, even with `/dev/net/tun`, so until an
+upgraded worker with `/dev/net/tun` registers every fixed-output build
+is declined to the client's Nix.
 
 ### macOS (nix-darwin)
 
@@ -234,7 +238,12 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services, its
+[presto-pasta] user-mode NAT. Only such a worker advertises
+`tribuchet-network`, which the hub requires for them, so a Linux worker
+without it and every macOS worker are sent none: with no worker that
+advertises it, the hub declines a fixed-output build to the client's
+Nix, as it declines any build no worker serves.
+The worker's loopback services, its
 abstract sockets and the addresses of its own interfaces are never
 reachable from there. A destination that is not public, or that is on
 a network one of the worker's interfaces is on, is reachable only where
