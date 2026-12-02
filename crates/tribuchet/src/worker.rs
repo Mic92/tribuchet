@@ -51,6 +51,9 @@ use crate::netpolicy::NetPolicy;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
+/// The error of a run that ended because the hub cancelled the build.
+const CANCELLED: &str = "build cancelled";
+
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
@@ -122,7 +125,7 @@ impl WorkerCtx {
             .unwrap_or_default();
         let log_size = log.map_or(0, |m| m.len());
         if self.cancelled.lock().unwrap().remove(dedupe_key) {
-            return Some("build cancelled".into());
+            return Some(CANCELLED.into());
         }
         if let Some(reason) = timed_out {
             return Some(reason);
@@ -142,8 +145,13 @@ impl WorkerCtx {
         None
     }
 
+    /// Keys of the builds it holds, a run the hub cancelled left out: no
+    /// assignment adopts it once its kill is on its way.
     fn resumable_keys(&self) -> Vec<String> {
-        self.resumable.lock().unwrap().keys().cloned().collect()
+        let map = self.resumable.lock().unwrap();
+        let cancelled = |e: &ResumableBuild| e.killed_for_cancel() || e.cancelled;
+        let held = map.iter().filter(|(_, e)| !cancelled(e));
+        held.map(|(key, _)| key.clone()).collect()
     }
 
     /// Re-point an already-held build (same dedupe key) at the
@@ -158,8 +166,27 @@ impl WorkerCtx {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
+                // A run killed for a Cancel is no result: it goes, its key
+                // first as an ack ends one, and the build runs anew.
+                if e.killed_for_cancel() {
+                    let dir = e.dir.clone();
+                    map.remove(&a.dedupe_key);
+                    drop(map);
+                    remove_build_dir(&dir);
+                    return false;
+                }
+                // A Cancel its loop has not taken is void: the run goes on
+                // for this assignment. One it took is a kill on its way: the
+                // key runs anew, and record_finished removes the run's dir.
+                let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
+                if e.cancelled && !voided {
+                    map.remove(&a.dedupe_key);
+                    return false;
+                }
+                e.cancelled = false;
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
+                e.awaited = true;
                 if let Some(t) = e.log_tail.take() {
                     // An earlier resume's tailer feeds a dead session.
                     // Only flag it (no join): it may be waiting on the
@@ -424,6 +451,39 @@ fn spawn_handover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WorkerCtx {
+        /// A context leasing builds to `agents`, every optional
+        /// feature off.
+        pub(in crate::worker) fn for_test(
+            state_dir: &Path,
+            max_jobs: usize,
+            agents: Vec<PathBuf>,
+        ) -> Arc<Self> {
+            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20).unwrap();
+            Arc::new(Self {
+                state_dir: state_dir.to_path_buf(),
+                sandbox_bin_sh: None,
+                secret_paths: vec![],
+                sandbox: false,
+                slots: Arc::new(Semaphore::new(max_jobs)),
+                slot_freed: Notify::new(),
+                resumable: Mutex::new(HashMap::new()),
+                emulators: HashMap::new(),
+                fod_isolation: false,
+                fod_network: NetPolicy::default(),
+                max_silent_time: Duration::ZERO,
+                max_log_size: 0,
+                build_memory_max_bytes: None,
+                recursive_nix: false,
+                agents: agents::AgentPool::new(agents),
+                cancelled: Mutex::new(HashSet::new()),
+                claims: build::Claims::default(),
+                import_jobs: 1,
+                chunks: Arc::new(Mutex::new(chunks)),
+            })
+        }
+    }
 
     #[test]
     fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
