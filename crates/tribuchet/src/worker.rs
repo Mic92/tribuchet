@@ -165,8 +165,8 @@ impl WorkerCtx {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
-                // A run killed for a Cancel is no result: it goes, its key
-                // first as an ack ends one, and the build runs anew.
+                // A run killed for a Cancel is no result: it goes, and the
+                // build starts anew.
                 if e.killed_for_cancel() {
                     let dir = e.dir.clone();
                     map.remove(&a.dedupe_key);
