@@ -40,6 +40,10 @@ message WorkerMessage {
     // The build is staged and its run starts: sent before its builder
     // is spawned. A Resumed stands for it on a resume.
     Started started = 9;
+    // Answer to the hub's Need for output chunks where the worker has
+    // no finished result under that build id, or has one and cannot
+    // read it. The run under that build id is lost.
+    ResultGone result_gone = 10;
   }
 }
 
@@ -58,6 +62,10 @@ message HeldRun {
   string dedupe_key = 2;
   bool started = 3;
   optional int32 exit_code = 4;
+}
+
+message ResultGone {
+  string build_id = 1;
 }
 
 message Resumed {

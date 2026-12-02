@@ -41,6 +41,8 @@ mod metrics;
 mod placement;
 mod record;
 mod relay;
+#[cfg(test)]
+mod result_gone;
 mod runs;
 mod semantics;
 mod serve;
@@ -260,6 +262,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
         worker_message::Msg::Started(s) => Some(&s.build_id),
+        worker_message::Msg::ResultGone(g) => Some(&g.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -536,9 +539,11 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
-    // A worker that no longer lists a build it resumed lost it as much
-    // as one whose session died, though the session lives on.
-    let gone = matches!(err, Error::Unlisted);
+    // No finished result under the build's id: its run had an outcome,
+    // which the farm lost, as a dead session would. A worker that no
+    // longer lists a build it resumed lost it as much as one whose
+    // session died, though the session lives on.
+    let gone = matches!(err, Error::ResultGone | Error::Unlisted);
     let err = chain(&err);
     let session_dead = gone || router.is_closed() || out_tx.is_closed();
     if session_dead && dispatch.sent {

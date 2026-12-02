@@ -60,6 +60,10 @@ pub enum Error {
     Userns(#[from] userns::Error),
     #[error("hub connection lost")]
     Send(#[from] tokio::sync::mpsc::error::SendError<WorkerMessage>),
+    /// The worker answered ResultGone: it has no finished result to
+    /// serve under the build's id. The run is lost, not judged.
+    #[error("the worker has no finished result under the build's id")]
+    ResultGone,
     #[error(transparent)]
     Framing(#[from] sandbox_proto::framing::Error),
     #[error(transparent)]

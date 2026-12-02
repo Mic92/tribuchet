@@ -58,7 +58,7 @@ impl Drop for Running {
 }
 
 /// Names returned by `relay::msg_name`.
-const MSG_KINDS: [&str; 9] = [
+const MSG_KINDS: [&str; 10] = [
     "Register",
     "Heartbeat",
     "Log",
@@ -68,6 +68,7 @@ const MSG_KINDS: [&str; 9] = [
     "RequestJob",
     "Resumed",
     "Started",
+    "ResultGone",
 ];
 
 impl Metrics {
@@ -401,8 +402,9 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::hub::relay::msg_name;
     use crate::hub::state::{Job, Replay, WorkerCaps};
-    use crate::proto::BuildRequest;
+    use crate::proto::{BuildRequest, ResultGone, worker_message};
 
     #[test]
     fn worker_messages_are_counted_by_variant() {
@@ -423,6 +425,15 @@ mod tests {
             (get("Result"), get("Log"), get("Need")),
             ((2, 30), (1, 5), (0, 0))
         );
+    }
+
+    #[test]
+    fn a_result_gone_is_counted_as_its_own_kind() {
+        let m = Metrics::default();
+        let gone = worker_message::Msg::ResultGone(ResultGone::default());
+        m.count_msg(msg_name(&gone), 3);
+        let i = MSG_KINDS.iter().position(|n| *n == "ResultGone");
+        assert_eq!(i.map(|i| m.msgs[i].load(Ordering::Relaxed)), Some(1));
     }
 
     #[test]
