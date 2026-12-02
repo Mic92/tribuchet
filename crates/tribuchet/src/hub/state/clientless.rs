@@ -11,12 +11,14 @@
 
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant as Now;
 
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
 use super::{Arc, Duration, HashMap, HashSet, HubState, Job, Replay, StdMutex, WorkerCaps};
 use crate::hub::Admission;
+use crate::hub::placement::Scan;
 
 /// How often the decider checks the dispatched builds for clients.
 const CHECK: Duration = Duration::from_secs(2);
@@ -178,20 +180,24 @@ impl HubState {
     }
 
     /// For each queued build waiting for a slot, the worker sessions
-    /// that serve it: those with a client, that no session with a free
-    /// slot serves (one would take them), nor a worker's key holds. The
+    /// that would take it but for one (Scan::would_take: not held for its
+    /// key, and its memory admitted): those with a client, that no
+    /// session with a free slot would take, nor a worker's key holds. The
     /// queue is not held while it asks for clients: a stalled one holds
     /// its replay's lock for SUB_STALL, and take_job needs the queue.
     async fn waiting_queued(&self) -> Vec<Vec<u64>> {
         let candidates: Vec<(Arc<Replay>, Vec<u64>)> = {
             let queue = self.queue.lock().await;
             let held = self.held.lock().unwrap();
+            let limits = self.build_timeouts.lock().unwrap();
+            let scan = Scan::all(&self.rooms, &self.used, &limits, Now::now());
             let workers = self.worker_caps.lock().unwrap();
             let free = self.clientless.free.lock().unwrap();
             let serving = |j: &Job| -> Vec<u64> {
-                let serves = workers
-                    .iter()
-                    .filter(|(_, c)| c.serves(&j.req.system, &j.features));
+                let takes = |id: u64, c: &WorkerCaps| {
+                    c.serves(&j.req.system, &j.features) && scan.would_take(j, id)
+                };
+                let serves = workers.iter().filter(|(id, c)| takes(**id, c));
                 serves.map(|(id, _)| *id).collect()
             };
             let has_free = |id: &u64| free.get(id).is_some_and(|f| f.lock().unwrap().free > 0);

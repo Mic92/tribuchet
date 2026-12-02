@@ -102,6 +102,7 @@ pub(super) async fn hand_over(rooms: &Rooms, room: &Room, publish: impl Future<O
 /// builds weigh in milli-cores and in bytes, with the builds this
 /// scan left it.
 struct Seat {
+    id: u64,
     room: Arc<Room>,
     asks: bool,
     idle: u32,
@@ -195,17 +196,41 @@ impl<'a> Scan<'a> {
         limits: &HashMap<u64, Option<Duration>>,
         now: Instant,
     ) -> Self {
+        Self {
+            own,
+            ..Self::read(rooms, used, Some(asker), limits, now)
+        }
+    }
+
+    /// Every session, as the clientless rule reads them (state/clientless.rs).
+    pub(super) fn all(
+        rooms: &Rooms,
+        used: &'a Used,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
+    ) -> Self {
+        Self::read(rooms, used, None, limits, now)
+    }
+
+    fn read(
+        rooms: &Rooms,
+        used: &'a Used,
+        asker: Option<u64>,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
+    ) -> Self {
         let rooms = rooms.lock().unwrap();
         let idle_of = |r: &Room| r.admission.lock().unwrap().idle();
         let mut seats = Vec::new();
-        if rooms.get(&asker).is_some_and(|a| idle_of(a).is_some()) {
+        if asker.is_none_or(|a| rooms.get(&a).is_some_and(|a| idle_of(a).is_some())) {
             for (id, room) in &*rooms {
                 if !room.handing.load(Ordering::SeqCst) {
                     let builds = room.router.builds.lock().unwrap();
                     let bytes = builds.values().map(|b| b.bytes);
                     seats.push(Seat {
+                        id: *id,
                         room: room.clone(),
-                        asks: *id == asker,
+                        asks: Some(*id) == asker,
                         idle: idle_of(room).unwrap_or(0),
                         builds: builds.values().map(|b| b.weight).sum(),
                         bytes: bytes.fold(0, u64::saturating_add),
@@ -225,7 +250,7 @@ impl<'a> Scan<'a> {
         }
         let kept = HashMap::new();
         Self {
-            own,
+            own: None,
             used,
             seats,
             held,
@@ -245,18 +270,14 @@ impl<'a> Scan<'a> {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
         }
-        // A key with no measured success goes one build at a time.
-        let key = Used::key(&job.req).filter(|_| !self.used.ran(&job.req));
-        if key.is_some_and(|k| self.held.contains(&k)) {
+        if self.held_for_key(job) {
             return false;
         }
         let more = self.used.expect(&job.req);
         let bytes = self.used.peak(&job.req);
         let secs = self.used.expected(&job.req).secs;
         let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
-        // The largest of the seats serving it that admit by memory.
-        let serving = self.seats.iter().filter(|s| s.limited && serves(s));
-        let largest = serving.filter_map(|s| s.room.memory).max();
+        let largest = self.largest(job);
         let at = self.seats.iter().position(|s| s.asks);
         let kept = at.and_then(|i| self.kept.get(&i));
         if kept.is_some_and(|k| !k.backfills(bytes, secs, self.now)) {
@@ -308,5 +329,28 @@ impl<'a> Scan<'a> {
             }
         }
         false
+    }
+
+    /// A key with no measured success goes one build at a time: whether
+    /// `job`'s is taken or routed by a session with a limit.
+    fn held_for_key(&self, job: &Job) -> bool {
+        let key = Used::key(&job.req).filter(|_| !self.used.ran(&job.req));
+        key.is_some_and(|k| self.held.contains(&k))
+    }
+
+    /// The most memory of the seats serving `job` that admit by memory.
+    fn largest(&self, job: &Job) -> Option<u64> {
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        let serving = self.seats.iter().filter(|s| s.limited && serves(s));
+        serving.filter_map(|s| s.room.memory).max()
+    }
+
+    /// Whether session `id` would take `job` were a slot free there: it
+    /// is not held for its key, and the session admits it by memory
+    /// (Seat::admits); one this scan did not read admits any.
+    pub(super) fn would_take(&self, job: &Job, id: u64) -> bool {
+        let (bytes, largest) = (self.used.peak(&job.req), self.largest(job));
+        let seat = self.seats.iter().find(|s| s.id == id);
+        !self.held_for_key(job) && seat.is_none_or(|s| s.admits(bytes, largest))
     }
 }

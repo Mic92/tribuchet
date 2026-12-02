@@ -8,6 +8,9 @@ use Queued::{Clientless, Held, Waiting};
 
 use super::super::SUB_CHANNEL_SLACK;
 
+#[path = "tests/memory.rs"]
+mod memory;
+
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     let req = BuildRequest {
         system: "x86_64-linux".into(),
