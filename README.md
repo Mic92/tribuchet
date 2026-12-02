@@ -192,7 +192,10 @@ $ podman run -d --name tribuchet-worker \
 
 The one extra syscall rule the sandbox needs is also available on its
 own in [`nix/seccomp-additions.json`](nix/seccomp-additions.json), to
-append to a base profile of your choice.
+append to a base profile of your choice. The base profile must also
+let a build load a seccomp filter of its own, as podman's default does
+(the `seccomp` call, or `prctl` where that call is refused): each build
+loads Nix's system-call filter for itself.
 
 For docker replace `unmask=ALL` with `systempaths=unconfined`. On
 Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
