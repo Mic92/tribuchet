@@ -37,9 +37,10 @@ fn caps(name: &str, system: &str, features: &[&str], max_jobs: u32) -> WorkerCap
     }
 }
 
-/// One machine per known worker, ordered by name: its features for each
-/// system, and the most job slots any of its sessions has, scaled by the
-/// percent and not capped, at least 1; 0 for a worker that left.
+/// One machine per known worker, ordered by name: its features less
+/// unserved ones for each system, and the most job slots any of its
+/// sessions has, scaled by the percent and not capped, at least 1; 0 for a
+/// worker that left.
 #[test]
 fn known_workers_are_machines_with_scaled_job_slots() {
     let dir = tempfile::tempdir().unwrap();
@@ -47,7 +48,8 @@ fn known_workers_are_machines_with_scaled_job_slots() {
     let left = CapsGuard::new(state.clone(), caps("c", "aarch64-linux", &[], 2));
     drop(left);
     let a = |max_jobs| {
-        let mut w = caps("a", "x86_64-linux", &["kvm", "big-parallel"], max_jobs);
+        let advertised = ["kvm", "big-parallel", "recursive-nix"];
+        let mut w = caps("a", "x86_64-linux", &advertised, max_jobs);
         w.systems.insert("i686-linux".to_owned(), HashSet::new());
         CapsGuard::new(state.clone(), w)
     };

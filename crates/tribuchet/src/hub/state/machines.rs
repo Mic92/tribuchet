@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::slice;
 
 use serde_json::json;
 
 use super::super::known::Systems;
-use super::{HubState, WorkerCaps, write_atomic};
+use super::{HubState, WorkerCaps, unserved, write_atomic};
 use crate::config::NixConfig;
 
 #[cfg(test)]
@@ -17,10 +18,10 @@ use crate::config::NixConfig;
 mod tests;
 
 /// One machine per known worker, ordered by name: the features it honors
-/// for each system, and its job slots: 0 exactly while it is not
-/// connected; once connected, the most any of its sessions has, scaled by
-/// `percent`, and at least 1, since a reader takes `"jobs": 0` as a
-/// machine that takes no build.
+/// for each system, less unserved ones, and its job slots: 0 exactly while
+/// it is not connected; once connected, the most any of its sessions has,
+/// scaled by `percent`, and at least 1, since a reader takes `"jobs": 0` as
+/// a machine that takes no build.
 pub(super) fn render(
     known: &BTreeMap<String, Systems>,
     caps: &HashMap<u64, WorkerCaps>,
@@ -34,6 +35,12 @@ pub(super) fn render(
     }
     let machines: Vec<_> = (known.iter())
         .map(|(name, systems)| {
+            let systems: BTreeMap<&str, Vec<&str>> = (systems.iter())
+                .map(|(system, have)| {
+                    let offered = have.iter().filter(|f| !unserved(slice::from_ref(f)));
+                    (system.as_str(), offered.map(String::as_str).collect())
+                })
+                .collect();
             let jobs = jobs.get(name.as_str()).copied().unwrap_or(0);
             json!({"jobs": jobs.min(u64::from(u32::MAX)), "systems": systems})
         })
