@@ -214,6 +214,11 @@ message BuildAssignment {
   uint64 timeout_secs = 14;
   uint64 max_silent_secs = 15;
   RunId run = 17;
+  // A producer's (builder-rpc-v0) run: 16 random bytes per dispatch, which
+  // the hub also sends that build's attach (RelayReady) and nobody else.
+  // The worker hands the run's listener only to a holder of it. Never
+  // logged. Empty for every other build.
+  bytes handoff_token = 18;
 }
 
 message TmpDirArchive {
@@ -293,7 +298,26 @@ message BuildMessage {
   oneof msg {
     BuildRequest request = 1;
     TmpDirChunk tmp_dir = 2;
+    // A producer's attach, before it writes the first byte of the run to
+    // its client's socket; the hub acknowledges it (relay_started_ack).
+    RelayStarted relay_started = 3;
   }
+}
+
+// Names the run whose bytes are about to reach the client: a token the
+// hub gave that run (RelayReady). The hub records and acknowledges only
+// one of the run current now, so a stale splice never marks another run.
+message RelayStarted {
+  bytes handoff_token = 1;
+}
+
+// Where a producer's attach fetches the run's listener: the worker's
+// handoff socket, with this token. `fresh`: the run was staged afresh
+// (not resumed), so a listener attach holds is of a run now gone, unless
+// the token is one of its own.
+message RelayReady {
+  bytes handoff_token = 1;
+  bool fresh = 2;
 }
 
 message TmpDirChunk {
@@ -349,6 +373,9 @@ message AttachEvent {
     // Name of the worker the build was dispatched to, for the client
     // to report where the build runs.
     string dispatched = 7;
+    RelayReady relay_ready = 8;
+    // The hub recorded the attach's RelayStarted: its handoff_token.
+    bytes relay_started_ack = 9;
   }
 }
 

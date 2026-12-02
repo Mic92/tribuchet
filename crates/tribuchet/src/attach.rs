@@ -283,7 +283,8 @@ async fn attempt_build(
                 cleanup_unpackers(&mut unpackers).await;
                 return Err(err_msg(format!("remote build failed: {e}")));
             }
-            None => {}
+            Some(attach_event::Event::RelayReady(_) | attach_event::Event::RelayStartedAck(_))
+            | None => {}
         }
     }
 }

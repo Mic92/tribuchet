@@ -13,14 +13,18 @@ use tonic::Streaming;
 use tonic::transport::{Channel, Endpoint, Server, Uri};
 use tower::service_fn;
 
+use super::super::relay::WorkerSession;
 use super::super::relay::verify_set_for_test as verify;
 use super::super::state::{HubState, WorkerCaps};
 use super::super::submit::AttachSvc;
-use super::super::{CapsGuard, Room, Router};
+use super::super::{CapsGuard, Room, Router, route_loop, supervise_job};
 use super::*;
+use crate::chunkio;
+use crate::proto::attach_event::Event;
 use crate::proto::attach_hub_client::AttachHubClient;
 use crate::proto::{
-    AttachEvent, BUILDER_RPC, BuildMessage, TmpDirChunk, attach_hub_server, build_message,
+    AttachEvent, BUILDER_RPC, BuildMessage, RelayStarted, Resumed, Started, TmpDirChunk,
+    WorkerMessage, attach_hub_server, build_message, hub_message, worker_message,
 };
 
 /// 32-char base32 hash part for synthetic store paths.
@@ -176,4 +180,186 @@ async fn a_producer_without_an_attach_id_is_refused() {
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
     assert_eq!(refused.message(), NO_ATTACH_ID);
     assert!(state.queue.lock().await.is_empty(), "queued");
+}
+
+/// Dispatch `job` on a session of worker `w`, whose worker says `said`
+/// before the session ends: what the hub sent that worker.
+async fn dispatch(
+    state: &Arc<HubState>,
+    job: Job,
+    w: CapsGuard,
+    said: Vec<worker_message::Msg>,
+) -> Vec<hub_message::Msg> {
+    let router = Router::default();
+    let in_rx = router.register(&job.id, 0);
+    let (worker_tx, worker_rx) = mpsc::channel(8);
+    for msg in said {
+        worker_tx
+            .try_send(WorkerMessage { msg: Some(msg) })
+            .unwrap();
+    }
+    drop(worker_tx);
+    route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
+    let worker = (w.id, w.caps.name.clone());
+    drop(w);
+    let adm = Arc::default();
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    let mut sent = Vec::new();
+    while let Ok(Ok(m)) = out_rx.try_recv() {
+        sent.extend(m.msg);
+    }
+    sent
+}
+
+/// The handoff token of the assignment among `sent`.
+fn assigned_token(sent: &[hub_message::Msg]) -> Vec<u8> {
+    let token = sent.iter().find_map(|m| match m {
+        hub_message::Msg::Assignment(a) => Some(a.handoff_token.clone()),
+        _ => None,
+    });
+    token.expect("no assignment")
+}
+
+/// Send the attach's RelayStarted naming `token` on its stream `tx`.
+async fn send_relay_started(tx: &mpsc::Sender<BuildMessage>, token: &[u8]) {
+    let started = RelayStarted {
+        handoff_token: token.to_vec(),
+    };
+    let m = build_message::Msg::RelayStarted(started);
+    tx.send(BuildMessage { msg: Some(m) }).await.unwrap();
+}
+
+/// The first `n` events `events` brings that `pick` keeps, or fewer if
+/// the stream ends or 10 s pass first.
+async fn picked<T>(
+    events: &mut Streaming<AttachEvent>,
+    n: usize,
+    pick: impl Fn(Event) -> Option<T>,
+) -> Vec<T> {
+    let mut got = Vec::new();
+    let read = async {
+        while let Ok(Some(ev)) = events.message().await {
+            got.extend(ev.event.and_then(&pick));
+            if got.len() == n {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), read).await;
+    got
+}
+
+fn ack(ev: Event) -> Option<Vec<u8>> {
+    match ev {
+        Event::RelayStartedAck(t) => Some(t),
+        _ => None,
+    }
+}
+
+fn ready(ev: Event) -> Option<RelayReady> {
+    match ev {
+        Event::RelayReady(r) => Some(r),
+        _ => None,
+    }
+}
+
+/// Every other build's assignment carries no handoff token, and its
+/// start tells its clients none.
+#[tokio::test(start_paused = true)]
+async fn only_a_producers_run_has_a_token() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let w = worker(&state);
+    let (_tx, mut events) = submit_open(&state, producer_request()).await;
+    let mut job = state.take_job(&serving_caps(), w.id).await.unwrap();
+    job.req.required_features.clear();
+    let started = worker_message::Msg::Started(Started {
+        build_id: job.id.clone(),
+        run: None,
+    });
+    let sent = dispatch(&state, job, w, vec![started]).await;
+    assert!(assigned_token(&sent).is_empty(), "a token");
+    assert!(picked(&mut events, 1, ready).await.is_empty(), "RelayReady");
+}
+
+/// Each dispatch of a producer carries a fresh 16-byte handoff token,
+/// which the hub tells its attach (RelayReady) once the worker started
+/// the run (fresh) or resumed it (not fresh).
+#[tokio::test(start_paused = true)]
+async fn relay_ready_is_fresh_for_a_started_run_and_not_for_a_resumed_one() {
+    for resumed in [false, true] {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let w = worker(&state);
+        let (_tx, mut events) = submit_open(&state, producer_request()).await;
+        let job = state.take_job(&serving_caps(), w.id).await.unwrap();
+        let said = if resumed {
+            worker_message::Msg::Resumed(Resumed {
+                build_id: job.id.clone(),
+                finished: false,
+                run: None,
+            })
+        } else {
+            worker_message::Msg::Started(Started {
+                build_id: job.id.clone(),
+                run: None,
+            })
+        };
+        let token = assigned_token(&dispatch(&state, job, w, vec![said]).await);
+        assert_eq!(token.len(), 16, "resumed {resumed}: the token");
+        let want = RelayReady {
+            handoff_token: token,
+            fresh: !resumed,
+        };
+        let told = picked(&mut events, 1, ready).await;
+        assert_eq!(told, [want], "resumed {resumed}: RelayReady");
+    }
+}
+
+/// RelayStarted counts only with a token of the run current now. One
+/// before any was told, or of a run a fresh start replaced (a stale
+/// splice's), is not acknowledged; one of the current run, its fresh
+/// start's or a resume's, is, and its acknowledgement names it.
+#[tokio::test(start_paused = true)]
+async fn relay_started_counts_only_for_the_run_current_now() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let w = worker(&state);
+    let (tx, mut events) = submit_open(&state, producer_request()).await;
+    let job = state.take_job(&serving_caps(), w.id).await.unwrap();
+    send_relay_started(&tx, &[1; 16]).await;
+    relay_ready(&job, &[2; 16], true).await;
+    relay_ready(&job, &[3; 16], true).await;
+    send_relay_started(&tx, &[2; 16]).await;
+    relay_ready(&job, &[4; 16], false).await;
+    send_relay_started(&tx, &[3; 16]).await;
+    send_relay_started(&tx, &[4; 16]).await;
+    let acks = picked(&mut events, 2, ack).await;
+    assert_eq!(acks, [[3; 16], [4; 16]], "the RelayStarted acknowledged");
+}
+
+/// A run lost before its RelayStarted was acknowledged (its session died,
+/// the build requeued) is current no more: its splice's RelayStarted is
+/// not acknowledged, before or after a fresh take, and the fresh run's
+/// is.
+#[tokio::test(start_paused = true)]
+async fn a_lost_runs_relay_started_is_not_acknowledged_after_a_fresh_take() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let (w1, w2) = (worker(&state), worker(&state));
+    let (tx, mut events) = submit_open(&state, producer_request()).await;
+    let job = state.take_job(&serving_caps(), w1.id).await.unwrap();
+    let replay = job.replay.clone();
+    let started = worker_message::Msg::Started(Started {
+        build_id: job.id.clone(),
+        run: None,
+    });
+    let lost = assigned_token(&dispatch(&state, job, w1, vec![started]).await);
+    assert!(!replay.relay_started_by(&lost), "the lost run is current");
+    send_relay_started(&tx, &lost).await;
+    let fresh = state.take_job(&serving_caps(), w2.id).await;
+    let fresh = fresh.expect("not requeued");
+    relay_ready(&fresh, &[9; 16], true).await;
+    send_relay_started(&tx, &lost).await;
+    send_relay_started(&tx, &[9; 16]).await;
+    let acks = picked(&mut events, 1, ack).await;
+    assert_eq!(acks, [[9; 16]], "the RelayStarted acknowledged");
 }

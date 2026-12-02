@@ -75,6 +75,7 @@ pub(super) async fn run_job(
     let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
     dispatch.sent = true;
+    let token = producer::token(job);
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -94,6 +95,7 @@ pub(super) async fn run_job(
             timeout_secs: req.timeout_secs,
             max_silent_secs: req.max_silent_secs,
             run: Some(state.runs.next()),
+            handoff_token: token.clone(),
         }),
     )
     .await?;
@@ -155,10 +157,12 @@ pub(super) async fn run_job(
                 (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                producer::relay_ready(job, &token, false).await;
             }
             worker_message::Msg::Started(_) => {
                 dispatch.reached = dispatch.reached.max(Run::Started);
                 staging.summarize();
+                producer::relay_ready(job, &token, true).await;
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;

@@ -1,6 +1,7 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
 use std::mem;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -21,6 +22,16 @@ pub(in crate::hub) struct Replay {
     /// The waits (`Wait` bits) the clients were told of since the build
     /// was last dispatched.
     told_waiting: AtomicU8,
+    /// A producer's run as its attach relays it (hub/producer.rs).
+    pub(in crate::hub) relay: StdMutex<RelayRun>,
+}
+
+/// A producer's run as its attach relays it.
+#[derive(Default)]
+pub(in crate::hub) struct RelayRun {
+    /// The handoff tokens of the run current now, from its fresh start
+    /// through each resume; none once it was lost.
+    pub(in crate::hub) tokens: Vec<Vec<u8>>,
 }
 
 /// What a build can wait for, told to its clients once per dispatch.
@@ -59,6 +70,8 @@ fn event_size(ev: &attach_event::Event) -> usize {
         | attach_event::Event::AddedPath(p)
         | attach_event::Event::Dispatched(p) => p.len(),
         attach_event::Event::Error(e) => e.len(),
+        attach_event::Event::RelayReady(r) => r.handoff_token.len(),
+        attach_event::Event::RelayStartedAck(t) => t.len(),
         attach_event::Event::ExitCode(_) => 0,
     }
     .saturating_add(64)

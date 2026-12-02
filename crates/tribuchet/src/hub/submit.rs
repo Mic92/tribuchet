@@ -218,18 +218,31 @@ impl attach_hub_server::AttachHub for AttachSvc {
         &self,
         request: Request<Streaming<BuildMessage>>,
     ) -> Result<Response<Self::BuildStream>, Status> {
-        let (req, tmp_dir_pack) = read_submission(&mut request.into_inner()).await?;
-        self.admit(req, tmp_dir_pack).await
+        let mut inbound = request.into_inner();
+        let (req, tmp_dir_pack) = read_submission(&mut inbound).await?;
+        self.admit_from(req, tmp_dir_pack, Some(inbound)).await
     }
 }
 
 impl AttachSvc {
-    /// Admit a submission read off its stream: decline it, join the build
-    /// in flight with its key, or queue it.
+    /// `admit_from` a submission with nothing sent after it.
+    #[cfg(test)]
     pub(super) async fn admit(
         &self,
         req: BuildRequest,
         tmp_dir_pack: Vec<u8>,
+    ) -> Result<Response<BuildStream>, Status> {
+        self.admit_from(req, tmp_dir_pack, None).await
+    }
+
+    /// Admit a submission read off its stream: decline it, join the build
+    /// in flight with its key, or queue it. What a producer's attach sends
+    /// after it (`inbound`) goes to `producer::relay_reader`.
+    async fn admit_from(
+        &self,
+        req: BuildRequest,
+        tmp_dir_pack: Vec<u8>,
+        inbound: Option<Streaming<BuildMessage>>,
     ) -> Result<Response<BuildStream>, Status> {
         if req.outputs.is_empty() {
             return Err(Status::invalid_argument("build request without outputs"));
@@ -240,6 +253,8 @@ impl AttachSvc {
         }
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
+        let relayed = inbound.filter(|_| producer::is_request(&req));
+        let key_for_reader = key.clone();
         // Unsaid (a Nix or attach predating canLocal): the rule before it,
         // any build without network.
         let can_local = req.can_local.unwrap_or(!req.fixed_output);
@@ -270,7 +285,7 @@ impl AttachSvc {
             if let Some(replay) = existing {
                 tracing::info!(key, "deduplicating build submission");
                 if let Some(rx) = replay.join(can_local).await {
-                    break rx;
+                    break (rx, replay);
                 }
                 // Its answer was decided before this client came: once it
                 // is unlisted, this client starts a build of its own.
@@ -291,6 +306,7 @@ impl AttachSvc {
                 continue;
             };
             let rx = replay.subscribe_as(can_local).await;
+            let joined = replay.clone();
             let job = Job {
                 id: new_id(),
                 key,
@@ -308,8 +324,12 @@ impl AttachSvc {
             Metrics::inc(&self.state.metrics.submitted);
             self.state.queue.lock().await.push_back(job);
             self.state.notify.notify_waiters();
-            break rx;
+            break (rx, joined);
         };
+        let (rx, replay) = rx;
+        if let Some(inbound) = relayed {
+            tokio::spawn(producer::relay_reader(inbound, replay, key_for_reader));
+        }
         // Close the check-then-queue race: the last capable worker may
         // have disconnected (and swept the queue) between the capability
         // check above and the push.
