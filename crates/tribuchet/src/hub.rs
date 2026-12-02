@@ -44,7 +44,7 @@ mod build_timeout_tests;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Room, Used, hand_over, wake_all};
+use placement::{Room, Used, hand_over, quiet, wake_all};
 use record::{Dispatched, Of};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -134,32 +134,45 @@ struct Routed {
     weight: u64,
     bytes: u64,
     ends: Option<Instant>,
+    /// It was not resumed, and the session's other builds then
+    /// weighed little on the worker: its run teaches the worker's speed.
+    quiet: bool,
     key: Option<String>,
 }
 
 impl Router {
     /// Route a build taken to use `weight` and `bytes`, expected to run
     /// `secs` from now, known by `key`: the session's take of it ends.
+    /// `cores`: the worker's, unless it held the build before.
     fn register(
         &self,
         build_id: &str,
         (weight, bytes): (u64, u64),
         secs: Option<f64>,
+        cores: Option<u32>,
         key: Option<String>,
     ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let ends = secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
         let mut builds = self.builds.lock().unwrap();
+        let load: u64 = builds.values().map(|b| b.weight).sum();
+        let quiet = quiet(load, cores);
         let routed = Routed {
             tx,
             weight,
             bytes,
             ends,
+            quiet,
             key,
         };
         builds.insert(build_id.to_string(), routed);
         self.taking.lock().unwrap().take();
         rx
+    }
+
+    fn runs_quiet(&self, build_id: &str) -> bool {
+        let builds = self.builds.lock().unwrap();
+        builds.get(build_id).is_some_and(|b| b.quiet)
     }
 
     fn unregister(&self, build_id: &str) {
@@ -396,7 +409,7 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(register.worker_name.clone()));
 
     'outer: loop {
         let (job, resumed) = loop {
@@ -453,7 +466,9 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), expected.secs, k);
+        let (size, cores) = ((expected.milli, expected.bytes), register.cores);
+        let cores = cores.filter(|_| !resumed);
+        let in_rx = router.register(&job.id, size, expected.secs, cores, k);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
@@ -485,7 +500,8 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    let quiet = router.runs_quiet(&job.id);
+    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatched).await;
     router.unregister(&job.id);
     if !dispatched {
         // The worker will never count an assignment that was not sent.

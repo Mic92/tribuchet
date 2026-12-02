@@ -42,8 +42,8 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
     let msg = worker_message::Msg::Result(result);
     in_tx.send(msg).await.unwrap();
     drop(in_tx);
-    let sess = Arc::new(WorkerSession::new());
-    let ran = run_job(&state, &job, &out_tx, in_rx, sess, &mut false).await;
+    let sess = Arc::new(WorkerSession::new(String::new()));
+    let ran = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
     ran.unwrap();
     let line = testlog::line("build usage");
     assert!(line.contains(" frozen_ms=500"), "the usage line: {line}");

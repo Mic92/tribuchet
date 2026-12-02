@@ -43,7 +43,7 @@ fn ending(
     };
     let router = Router::default();
     for (n, (b, end)) in builds.iter().enumerate() {
-        drop(router.register(&n.to_string(), (1000, b * GIB), None, None));
+        drop(router.register(&n.to_string(), (1000, b * GIB), None, None, None));
         let mut table = router.builds.lock().unwrap();
         table.get_mut(&n.to_string()).unwrap().ends = *end;
     }
@@ -226,7 +226,7 @@ async fn a_worker_without_a_limit_is_never_the_largest() {
 fn a_routed_build_ends_its_expected_seconds_after_dispatch() {
     let router = Router::default();
     let before = Instant::now();
-    drop(router.register("0", (1000, GIB), Some(600.0), None));
+    drop(router.register("0", (1000, GIB), Some(600.0), None, None));
     let after = Instant::now();
     let ends = router.builds.lock().unwrap()["0"].ends;
     let secs = Duration::from_secs(600);

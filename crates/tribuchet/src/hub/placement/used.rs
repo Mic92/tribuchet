@@ -9,7 +9,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::iter;
 use std::sync::Mutex;
+use std::time::Duration;
 
+use super::speed::Speed;
 use crate::proto::{BuildRequest, BuildUsage};
 
 /// Runs kept per name and per prefix.
@@ -165,10 +167,10 @@ struct Tables {
     classes: HashMap<String, Runs>,
 }
 
-/// The runs learned by name, prefix and class. An entry is never
-/// dropped.
+/// The runs learned by name, prefix and class, and the speeds learned
+/// from them by worker (#249's table). An entry is never dropped.
 #[derive(Default)]
-pub(in crate::hub) struct Used(Mutex<Tables>);
+pub(in crate::hub) struct Used(Mutex<Tables>, Mutex<Speed>);
 
 /// The derivation's name, read from an output path: Nix names it
 /// `name` for the output `out` and `name-output` for any other. Never
@@ -259,6 +261,45 @@ impl Used {
         for pre in iter::once(stem.as_str()).chain(prefixes(&stem)) {
             (t.prefixes.entry(format!("{system}/{pre}")).or_default()).learn(run, WINDOW, true);
         }
+    }
+
+    /// A run that succeeded on the worker named `on`, where the worker
+    /// told what it used: its running seconds kept, and one whose
+    /// dispatch was quiet is compared with the name's runs on other
+    /// workers. #249 names this `ran`, the name of whether a key's run
+    /// succeeded here; it learns speed only, `result` the rest.
+    pub(in crate::hub) fn ran_on(
+        &self,
+        req: &BuildRequest,
+        usage: Option<&BuildUsage>,
+        on: &str,
+        quiet: bool,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let (Some(key), true) = (Self::key(req), usage.wall_ms > 0) else {
+            return;
+        };
+        let secs = Duration::from_millis(usage.wall_ms).as_secs_f64();
+        let mut speed = self.1.lock().unwrap();
+        let worker = speed.worker(on);
+        speed.ran(&key, worker, secs, WINDOW);
+        if quiet {
+            speed.learn(&key, worker, secs);
+        }
+    }
+
+    /// The seconds a build runs on a worker of factor 1, where builds
+    /// of its name ran.
+    pub(in crate::hub) fn secs(&self, req: &BuildRequest) -> Option<f64> {
+        self.1.lock().unwrap().unit(&Self::key(req)?)
+    }
+
+    /// The speed factor of the worker named `worker`, where its runs
+    /// were compared with another's.
+    pub(in crate::hub) fn speed(&self, worker: &str) -> Option<f64> {
+        self.1.lock().unwrap().measured(worker)
     }
 
     /// What a build is taken to use: by its name's runs, else its

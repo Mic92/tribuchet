@@ -1,12 +1,16 @@
 //! Which session a queued build is left to: one with a build slot
 //! free takes it before a worker with every slot busy stages it ahead,
-//! and of those with a free slot the one whose builds, by the cores
-//! and the memory builds of their names used, weigh least on its
-//! cores or on its memory, whichever they fill more. A session whose
-//! worker declared a running-time limit takes only builds it has the
-//! memory for (DESIGN.md, Scale & state).
+//! and of those with a free slot the one where it would finish first
+//! by its name's runs and the workers' speeds; where those are not
+//! known, the one whose builds, by the cores and the memory builds of
+//! their names used, weigh least on its cores or on its memory,
+//! whichever they fill more. A short build goes to the slowest workers
+//! it fits on. A session whose worker declared a running-time limit
+//! takes only builds it has the memory for (DESIGN.md, Scale & state).
 
+mod speed;
 mod used;
+pub(super) use speed::quiet;
 pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;
@@ -25,6 +29,16 @@ use super::{Admission, Job, Router, WorkerCaps};
 /// How long a build waits for memory before a worker is kept for it
 /// (Scan::keeps). Integration's value, not measured here.
 pub(super) const AGE: Duration = Duration::from_mins(50);
+/// The seconds at factor 1 under which a build is short: it is left
+/// to the slowest workers it fits on, which keeps the faster ones'
+/// slots for longer builds. In one deployment the slower kind of
+/// worker took, under 10 s, 0.67 to 1.01 times one faster worker's
+/// time and 1.08 to 1.44 times another's.
+const SHORT: f64 = 10.0;
+/// Workers whose factor is at most this many times the slowest are
+/// one tier. In that deployment the factors of one kind of machine
+/// differed by about 1 %, those of its two kinds by 20 % or more.
+const TIER: f64 = 1.1;
 
 /// What a scan by another session reads of one worker session.
 pub(super) struct Room {
@@ -107,6 +121,8 @@ struct Seat {
     idle: u32,
     builds: u64,
     bytes: u64,
+    /// Its worker's speed factor, where it was compared with another.
+    speed: Option<f64>,
     /// Its worker declared a running-time limit: it admits by memory.
     limited: bool,
     /// It holds a build, routed or left it by this scan.
@@ -166,12 +182,21 @@ impl Kept {
     }
 }
 
+/// How long a build of `unit` seconds at factor 1 takes on a worker
+/// of factor `speed` with `load` milli-cores on its cores: its
+/// seconds there, times one plus how full that makes the worker.
+fn finish(unit: f64, speed: f64, (load, cores): (u64, u32)) -> f64 {
+    let load = f64::from(u32::try_from(load).unwrap_or(u32::MAX));
+    unit / speed * (1.0 + load / (1000.0 * f64::from(cores)))
+}
+
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
-/// to one whose builds weigh less per core, where all with an idle
-/// slot registered their cores, or less on its memory if that is the
-/// more, where all registered that too. One whose worker does not
-/// tell its idle slots keeps what it finds.
+/// to one where it would finish sooner or whose builds weigh less per
+/// core (`keeps`), where all with an idle slot registered their cores,
+/// or less on its memory if that is the more, where all registered
+/// that too. One whose worker does not tell its idle slots keeps what
+/// it finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -209,6 +234,7 @@ impl<'a> Scan<'a> {
                         idle: idle_of(room).unwrap_or(0),
                         builds: builds.values().map(|b| b.weight).sum(),
                         bytes: bytes.fold(0, u64::saturating_add),
+                        speed: used.speed(&room.caps.name),
                         limited: limits.get(id).is_some_and(Option::is_some),
                         holds: !builds.is_empty(),
                         ends: builds.values().map(|b| (b.ends, b.bytes)).collect(),
@@ -276,8 +302,37 @@ impl<'a> Scan<'a> {
             let larger = |m| cmp::max_by(on_cores, m, |a, b| fuller(*a, *b));
             on_memory.map_or(on_cores, larger)
         };
+        // The build's seconds, where every free session's worker has a
+        // factor: the order is then by where it would finish first.
+        let timed = |s: &Seat| !free(s) || s.speed.is_some();
+        let unit = self.used.secs(&job.req);
+        let unit = unit.filter(|_| weigh && self.seats.iter().all(timed));
+        let factor = |s: &Seat| s.speed.filter(|_| free(s));
+        let slowest = self.seats.iter().filter_map(factor);
+        let slowest = slowest.fold(f64::INFINITY, f64::min);
+        // A short build: not where the worker's builds with it exceed
+        // its cores, not on a worker faster than the slowest tier.
+        let avoid = |speed: f64, (load, cores): (u64, u32)| {
+            (load > 1000 * u64::from(cores), speed > slowest * TIER)
+        };
         let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
-            (Some(a_cores), Some(b_cores)) if weigh => fuller(full(a, a_cores), full(b, b_cores)),
+            (Some(a_cores), Some(b_cores)) if weigh => {
+                let (a_load, b_load) = ((a.builds + more, a_cores), (b.builds + more, b_cores));
+                let milli = |(load, cores): (u64, u32)| (load, 1000 * u64::from(cores));
+                match (unit, a.speed, b.speed) {
+                    (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
+                        let a_avoid = avoid(a_speed, a_load);
+                        let b_avoid = avoid(b_speed, b_load);
+                        a_avoid
+                            .cmp(&b_avoid)
+                            .then(fuller(milli(a_load), milli(b_load)))
+                    }
+                    (Some(unit), Some(a_speed), Some(b_speed)) => {
+                        finish(unit, a_speed, a_load).total_cmp(&finish(unit, b_speed, b_load))
+                    }
+                    _ => fuller(full(a, a_cores), full(b, b_cores)),
+                }
+            }
             _ => cmp::Ordering::Equal,
         };
         // Of equals the asker, then the first, which is the oldest.

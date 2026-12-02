@@ -10,10 +10,10 @@ mod record;
 use crate::hub::placement::Used;
 use crate::proto::{BuildUsage, ChunkFrame, Manifest};
 
-const STORE: &str = "/nix/store/00000000000000000000000000000000";
+pub(super) const STORE: &str = "/nix/store/00000000000000000000000000000000";
 
 /// A request for a build named `name`, with its one output.
-fn named(name: &str) -> BuildRequest {
+pub(super) fn named(name: &str) -> BuildRequest {
     BuildRequest {
         system: "x86_64-linux".into(),
         outputs: [("out".to_owned(), format!("{STORE}-{name}"))].into(),
@@ -186,7 +186,7 @@ async fn a_build_left_in_a_look_weighs_what_its_name_used() {
 }
 
 /// Queues build `n` under `name` with a client attached.
-async fn queue_named(
+pub(super) async fn queue_named(
     state: &HubState,
     n: usize,
     name: &str,
@@ -199,7 +199,7 @@ async fn queue_named(
 }
 
 /// The next message of the hub that `pick` takes. A quiet hub ends it.
-async fn next<T>(
+pub(super) async fn next<T>(
     from_hub: &mut mpsc::Receiver<Result<HubMessage, Status>>,
     pick: impl Fn(hub_message::Msg) -> Option<T>,
 ) -> T {

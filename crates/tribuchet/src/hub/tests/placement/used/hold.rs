@@ -10,7 +10,7 @@ fn routing(state: &Arc<HubState>, limited: bool, req: &BuildRequest) -> (CapsGua
         max_jobs: 2,
     };
     let router = Router::default();
-    drop(router.register("0", (1000, 1 << 30), None, Used::key(req)));
+    drop(router.register("0", (1000, 1 << 30), None, None, Used::key(req)));
     let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
     let room = Room::new(admission, caps.clone(), &router, None, None);
     let seat = CapsGuard::new(state.clone(), caps, room);
@@ -100,7 +100,7 @@ async fn routing_the_taken_build_ends_its_take() {
     let _first = queue_named(&state, 0, "fresh-1.0").await;
     let _second = queue_named(&state, 1, "fresh-1.1").await;
     let first = take(&state, &x).await.expect("taken");
-    drop(router.register(&first.id, (1000, 0), None, Used::key(&first.req)));
+    drop(router.register(&first.id, (1000, 0), None, None, Used::key(&first.req)));
     router.unregister(&first.id);
     assert!(take(&state, &y).await.is_some(), "held after its run ended");
 }
