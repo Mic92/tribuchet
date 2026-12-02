@@ -1,5 +1,5 @@
-use std::io::ErrorKind;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::sync::mpsc;
 
 use super::*;
 use crate::tmpdir::pack_zstd_dir;
@@ -115,17 +115,18 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
     );
 
     // With `work` held, Kill, Finish and Cleanup each wait for it: none
-    // replies within AGENT_ANSWER.
+    // replies within AGENT_ANSWER. The reply is read with no socket
+    // timeout: a stop or freeze of this process ends a timed read early.
     let work = agent.work.lock().unwrap();
     let waits = |c: call::Call| -> Result<bool> {
         let conn = sockpath::connect(&socket)?;
-        conn.set_read_timeout(Some(AGENT_ANSWER))?;
         framing::send_call(&conn, c, &[])?;
-        Ok(matches!(
-            framing::recv_reply(&conn),
-            Err(framing::Error::Io { source, .. })
-                if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-        ))
+        let (replied, reply) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = framing::recv_reply(&conn);
+            let _ = replied.send(());
+        });
+        Ok(reply.recv_timeout(AGENT_ANSWER) == Err(mpsc::RecvTimeoutError::Timeout))
     };
     let id = || ID.to_string();
     let kill = waits(call::Call::Kill(KillRequest { build_id: id() }))?;
