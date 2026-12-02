@@ -182,6 +182,7 @@ pub(super) fn count(job: &mut Job, transport: bool) -> Result<(), String> {
         (&mut job.attempts, MAX_JOB_ATTEMPTS, "without a resume")
     };
     *n += 1;
+    tracing::warn!(id = job.id, losses = *n, "build lost {how}");
     if *n <= cap {
         return Ok(());
     }
