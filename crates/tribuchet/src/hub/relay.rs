@@ -204,6 +204,7 @@ pub(super) async fn run_job(
                 }
                 if res.handoff_expired {
                     dispatch.expired = true;
+                    state.shadow.abort("handoff expired", res.run.as_ref());
                     ack_result(out_tx, job).await;
                     return Err(Error::HandoffExpired);
                 }

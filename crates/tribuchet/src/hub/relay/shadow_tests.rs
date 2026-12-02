@@ -184,3 +184,22 @@ async fn a_resumed_run_the_worker_no_longer_lists_isolates_its_key() {
     run(&state, &job, |_| vec![resumed], unlisted).await;
     assert_eq!(state.shadow.isolated(&key()), Some(true));
 }
+
+/// A producer's run whose listener reached no attach (its handoff
+/// expired) is the core's Abort: the build waits with no run.
+#[tokio::test]
+async fn a_run_whose_handoff_expired_is_aborted_in_the_core() {
+    let (state, job, _client) = hub(vec![]);
+    let _reads = job.replay.subscribe_as(false).await;
+    let said = |run: RunId| {
+        let result = BuildResult {
+            build_id: "j".into(),
+            run: Some(run),
+            handoff_expired: true,
+            ..BuildResult::default()
+        };
+        vec![started(&run), Msg::Result(result)]
+    };
+    run(&state, &job, said, async {}).await;
+    assert_eq!(state.shadow.live(&key()), Some(false));
+}
