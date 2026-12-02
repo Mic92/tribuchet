@@ -1,11 +1,13 @@
 //! Per-job protocol with a worker: input staging, output relay and verification.
 
+pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
 mod staging;
 #[cfg(test)]
 mod usage_tests;
+pub(super) use daemon::ANSWER as DAEMON_ANSWER;
 use outputs::{deliver_outputs, parse_extras, verify_set};
 pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};

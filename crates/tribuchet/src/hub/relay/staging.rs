@@ -13,17 +13,21 @@ use harmonia_store_remote::DaemonStore as _;
 use tokio::sync::{Semaphore, mpsc};
 use tonic::Status;
 
+use super::daemon::DaemonWait;
 use super::send;
 use super::serve::{compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
-use crate::errors::{Result, err_ctx, err_msg};
+use crate::errors::{Result, err_msg};
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
     ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
 };
+
+#[cfg(test)]
+mod daemon_tests;
 
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
@@ -97,7 +101,7 @@ impl<'a> Staging<'a> {
                 .cloned()
                 .collect()
         };
-        let infos = order_by_references(query_path_infos(&self.state.daemon_pool, &upfront).await?);
+        let infos = order_by_references(query_path_infos(self.state, self.job, &upfront).await?);
         let mut manifests: HashMap<String, Manifest> = HashMap::new();
         for info in infos {
             let Some(recipe) = self
@@ -220,7 +224,7 @@ impl<'a> Staging<'a> {
             }
         }
         let cache = &self.state.chunks;
-        for info in order_by_references(query_path_infos(&self.state.daemon_pool, &new).await?) {
+        for info in order_by_references(query_path_infos(self.state, self.job, &new).await?) {
             self.tasks.push(Box::pin(async move {
                 let recipe = compute_recipe(cache, &info.store_path, &info.msg.nar_sha256).await?;
                 Ok((info, recipe))
@@ -334,52 +338,67 @@ pub(super) fn order_by_references(infos: Vec<Info>) -> Vec<Info> {
         .collect()
 }
 
-async fn query_path_info_chunk(
-    pool: &harmonia_store_remote::ConnectionPool,
-    paths: &[String],
-) -> Result<Vec<Info>> {
+/// Path info for `paths` from the hub's daemon. A path it does not
+/// have fails; its failing or not answering is DaemonWait's to settle.
+async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) -> Result<Vec<Info>> {
     let store_dir = StoreDir::default();
-    let mut guard = pool
-        .acquire()
-        .await
-        .map_err(err_ctx("connecting to the local nix-daemon"))?;
-    let mut out = Vec::with_capacity(paths.len());
-    for p in paths {
-        let sp: StorePath = store_dir.parse(p)?;
-        let info = guard
-            .execute(|c| c.query_path_info(&sp))
-            .await
-            .map_err(err_ctx(format!("querying path info for {p}")))?
-            .ok_or_else(|| err_msg(format!("{p} is not a valid path in the local store")))?;
-        out.push(Info {
-            store_path: p.clone(),
-            msg: PathInfoMsg {
-                nar_sha256: info.nar_hash.digest_bytes().to_vec(),
-                nar_size: info.nar_size,
-                references: info
-                    .references
-                    .iter()
-                    .map(|r| store_dir.display(r).to_string())
-                    .collect(),
-                signatures: info.signatures.iter().map(ToString::to_string).collect(),
-                deriver: info
-                    .deriver
-                    .map(|d| store_dir.display(&d).to_string())
-                    .unwrap_or_default(),
-                ca: info.ca.map(|c| c.to_string()).unwrap_or_default(),
-            },
-        });
+    let mut wait = DaemonWait::new(job);
+    'attempt: loop {
+        let mut guard = wait.connect(&state.daemon_pool).await?;
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let sp: StorePath = store_dir.parse(p)?;
+            let (failure, why) = match wait.ask(guard.execute(|c| c.query_path_info(&sp))).await? {
+                Ok(Some(info)) => {
+                    out.push(path_info(p, &store_dir, info));
+                    continue;
+                }
+                Ok(None) => {
+                    return Err(err_msg(format!(
+                        "{p} is not a valid path in the local store"
+                    )));
+                }
+                Err(failed) => failed,
+            };
+            // Its slot is free during the backoff.
+            drop(guard);
+            let what = format!("querying path info for {p}: {why}");
+            wait.failed(failure, p, &what).await?;
+            continue 'attempt;
+        }
+        return Ok(out);
     }
-    Ok(out)
+}
+
+fn path_info(
+    p: &str,
+    store_dir: &StoreDir,
+    info: harmonia_store_remote::UnkeyedValidPathInfo,
+) -> Info {
+    Info {
+        store_path: p.to_owned(),
+        msg: PathInfoMsg {
+            nar_sha256: info.nar_hash.digest_bytes().to_vec(),
+            nar_size: info.nar_size,
+            references: info
+                .references
+                .iter()
+                .map(|r| store_dir.display(r).to_string())
+                .collect(),
+            signatures: info.signatures.iter().map(ToString::to_string).collect(),
+            deriver: info
+                .deriver
+                .map(|d| store_dir.display(&d).to_string())
+                .unwrap_or_default(),
+            ca: info.ca.map(|c| c.to_string()).unwrap_or_default(),
+        },
+    }
 }
 
 /// Path info over the daemon protocol, not db.sqlite:
 /// harmonia-store-db opens the db with immutable=1, so WAL-only rows
 /// (freshly registered inputs, the common case) would be invisible.
-async fn query_path_infos(
-    pool: &harmonia_store_remote::ConnectionPool,
-    paths: &[String],
-) -> Result<Vec<Info>> {
+async fn query_path_infos(state: &HubState, job: &Job, paths: &[String]) -> Result<Vec<Info>> {
     const PARALLELISM: usize = 8;
     if paths.is_empty() {
         return Ok(Vec::new());
@@ -387,7 +406,7 @@ async fn query_path_infos(
     let chunk_size = paths.len().div_ceil(PARALLELISM).max(1);
     let chunks = paths
         .chunks(chunk_size)
-        .map(|chunk| query_path_info_chunk(pool, chunk));
+        .map(|chunk| query_path_info_chunk(state, job, chunk));
     let results = futures_util::future::try_join_all(chunks).await?;
     Ok(results.into_iter().flatten().collect())
 }
@@ -414,7 +433,7 @@ pub(super) async fn stream_tmp_dir(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -462,7 +481,7 @@ mod tests {
         assert_eq!(seq(&ordered), vec![dep, lib]);
     }
 
-    fn test_job() -> Job {
+    pub(in crate::hub) fn test_job() -> Job {
         Job {
             id: "0123456789abcdef0123456789abcdef".into(),
             key: "k".into(),

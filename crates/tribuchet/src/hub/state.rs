@@ -17,6 +17,7 @@ use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used, enqueue};
 use super::record::Record;
+use super::relay::DAEMON_ANSWER;
 use super::submit::resumes;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -29,7 +30,7 @@ mod inflight;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -185,7 +186,7 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),

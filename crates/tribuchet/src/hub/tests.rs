@@ -3,7 +3,9 @@ use super::*;
 mod placement;
 
 use state::Replay;
+use tempfile::TempDir;
 
+use crate::hub::relay::daemon::fake::{Daemon, hub_with};
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, SystemCaps};
 
 fn job(n: usize, replay: Arc<Replay>) -> Job {
@@ -47,18 +49,15 @@ struct Session {
     to_hub: mpsc::Sender<WorkerMessage>,
     from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
     _clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
+    _daemon: TempDir,
 }
 
 /// The worker registers holding the builds `held`. The channels are as
-/// the Session handler makes them. No nix-daemon answers this hub.
+/// the Session handler makes them. The hub's nix-daemon says no path is
+/// valid: a hub with none waits for it (relay/daemon.rs).
 async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = HubState::for_test(Duration::from_secs(30));
-    state.daemon_pool = harmonia_store_remote::ConnectionPool::new(
-        dir.path().join("no-daemon.sock"),
-        harmonia_store_remote::PoolConfig::default(),
-    );
-    let state = Arc::new(state);
+    let state = Arc::new(hub_with(dir.path(), Daemon::Lacks, 2));
     let mut clients = Vec::new();
     for j in jobs {
         clients.push(j.replay.subscribe().await);
@@ -83,6 +82,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         to_hub,
         from_hub,
         _clients: clients,
+        _daemon: dir,
     }
 }
 
@@ -172,7 +172,7 @@ async fn a_declaration_grants_nothing_below_what_is_in_flight() {
 }
 
 /// An assignment the hub could not prepare is never sent (here its
-/// daemon does not answer for an input whose recipe is cached). The
+/// daemon says an input whose recipe is cached is not valid). The
 /// worker never counts it, so it is not taken off the worker's next
 /// declaration.
 #[tokio::test(start_paused = true)]
