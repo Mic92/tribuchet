@@ -22,7 +22,7 @@ use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
 use super::{PeerAuth, WorkerSvc};
-use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
+use crate::config::{Auth, HubConfig, default_chunk_cache_dir, default_record};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::worker_hub_server::WorkerHubServer;
@@ -128,6 +128,10 @@ fn configure_auth(
     })
 }
 
+/// How often the hub, folding its build record, asks systemd for more
+/// start time (sd::extending_start).
+const EXTEND_EVERY: Duration = Duration::from_secs(10);
+
 pub fn run(cfg: HubConfig) -> Result<()> {
     let rt = rt::runtime("trib-hub").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(run_async(cfg))
@@ -144,6 +148,15 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         cfg.nix_config.clone(),
         chunks,
     ));
+    // What the hub learned is the build record's fold, before it serves:
+    // a long one may outlast the start timeout, so extend it while it
+    // progresses.
+    let record = cfg.placement.record.clone().unwrap_or_else(default_record);
+    let opening = state.clone();
+    let open = tokio::task::spawn_blocking(move || opening.record.open(&record, &opening.used));
+    sd::extending_start(open, &state.record.progress, EXTEND_EVERY)
+        .await
+        .map_err(err_ctx("opening the build record"))?;
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 
@@ -232,12 +245,14 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
     };
     // No drain on SIGTERM: hub state is reconstructed by the
     // replacement instance from worker re-registration (resumable
-    // build keys) and attach resubmission (deterministic dedupe
-    // keys), so exiting immediately cancels nothing.
+    // build keys), attach resubmission (deterministic dedupe keys)
+    // and the build record, so exiting cancels nothing. The exit
+    // waits only for the record's last commit, and that for a bound.
     tokio::select! {
         res = servers => res.map(|_| ()),
         () = sd::stop_requested() => {
             tracing::info!("SIGTERM: exiting, builds resume against the replacement instance");
+            state.record.stop().await;
             Ok(())
         }
     }

@@ -247,6 +247,13 @@ async fn render(state: &HubState) -> String {
         }
     }
     render_histograms(&mut out, m);
+    metric(
+        &mut out,
+        "tribuchet_hub_record_dropped_rows_total",
+        "counter",
+        "Build results handed to the build record that are not in its file.",
+        state.record.dropped.load(Ordering::Relaxed),
+    );
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {
@@ -465,6 +472,7 @@ mod tests {
             listing: Mutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
+            deferred: None,
         };
         state.queue.lock().await.push_back(job("x86_64-linux"));
         state.queue.lock().await.push_back(job("x86_64-linux"));
@@ -481,6 +489,7 @@ mod tests {
                 },
             );
         }
+        state.record.dropped.store(3, Ordering::Relaxed);
         let out = render(&state).await;
         let has = |l: &str| out.lines().any(|x| x == l);
         assert!(
@@ -499,6 +508,7 @@ mod tests {
             has("tribuchet_system_slots{system=\"x86_64-linux\"} 12"),
             "{out}"
         );
+        assert!(has("tribuchet_hub_record_dropped_rows_total 3"), "{out}");
     }
 
     #[test]
