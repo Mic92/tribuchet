@@ -117,7 +117,7 @@ pub fn required_system_features(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -142,7 +142,7 @@ mod tests {
         assert!(required_system_features(&BTreeMap::new(), None).is_empty());
     }
 
-    fn doc(env: &serde_json::Value) -> BuildJson {
+    pub(crate) fn doc(env: &serde_json::Value) -> BuildJson {
         serde_json::from_value(serde_json::json!({
             "version": 1,
             "builder": "/bin/sh",

@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::future;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Once;
@@ -16,9 +18,9 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
-use tonic::Code;
 use tonic::metadata::MetadataMap;
 use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{Code, Streaming};
 use tower::service_fn;
 
 use crate::build_json::{BuildJson, flag, required_system_features};
@@ -26,16 +28,23 @@ use crate::chunkio;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
-    BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar,
-    TmpDirChunk, attach_event, attach_hub_client::AttachHubClient, build_message, producer,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE,
+    OutputNar, RelayStarted, TmpDirChunk, attach_event, attach_hub_client::AttachHubClient,
+    build_message, producer,
 };
 use crate::rt;
 use crate::tmpdir;
 
-pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
+pub fn run(build_json: &Path, socket: &Path, handoff: Option<&Path>) -> Result<()> {
     let build = BuildJson::load(build_json)?;
     let rt = rt::runtime("trib-attach").map_err(err_ctx("creating the tokio runtime"))?;
-    let code = rt.block_on(run_async(build, socket.to_owned(), build_json.to_owned()))?;
+    let handoff = handoff.map(Path::to_owned);
+    let code = rt.block_on(run_async(
+        build,
+        socket.to_owned(),
+        build_json.to_owned(),
+        handoff,
+    ))?;
     // Unix exposes only the low 8 bits of the exit status; never let a
     // nonzero code collapse to an observed 0.
     process::exit(if code != 0 && code.trailing_zeros() >= 8 {
@@ -51,7 +60,19 @@ pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
 const RECONNECT_ATTEMPTS: u32 = 30;
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) -> Result<i32> {
+/// What attach says of a producer whose client's Nix cannot build it
+/// itself: a lost run of it, once it reached the
+/// client, could only fail; so it never starts.
+pub(crate) const PRODUCER_REFUSED: &str = "tribuchet refuses a dynamic-derivation producer \
+    (builder-rpc-v0) that this Nix cannot build itself (build.json canBuildLocally: false): \
+    once its run reached this Nix, a lost run could only fail the build";
+
+async fn run_async(
+    build: BuildJson,
+    socket: PathBuf,
+    build_json_path: PathBuf,
+    handoff: Option<PathBuf>,
+) -> Result<i32> {
     if build
         .real_store_dir
         .as_deref()
@@ -63,16 +84,20 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let attrs = build.attrs();
     let fixed_output = build.network_allowed(attrs.as_ref());
     let required_features = required_system_features(&build.env, attrs.as_ref());
-    if producer(&required_features) {
-        // Attach relays no producer's socket to a worker's run, so Nix
-        // builds it itself, as when no worker serves its system.
-        tracing::info!("a dynamic-derivation producer; declining so Nix builds it");
+    let ControlFlow::Continue(mut relay) = relay::of(&build, handoff).map_err(err_msg)? else {
+        tracing::info!("no handoff socket on this host; declining a producer so Nix builds it");
         return Ok(DECLINE_EXIT_CODE);
-    }
+    };
+    // A producer's goal is this attach's: another never joins its run.
+    let attach_id = if producer(&required_features) {
+        relay::attach_id()
+    } else {
+        Vec::new()
+    };
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
     let can_local = build.can_local(fixed_output);
     tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
-    let req = BuildRequest {
+    let mut req = BuildRequest {
         system: build.system,
         builder: build.builder,
         args: build.args,
@@ -87,7 +112,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         timeout_secs: build.timeout,
         max_silent_secs: build.max_silent_time,
         can_local,
-        attach_id: Vec::new(),
+        attach_id,
         relay_started: false,
     };
     // Packed once and resent verbatim on every reconnect attempt.
@@ -97,7 +122,11 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         move || tmpdir::pack_zstd_dir(&dir)
     })
     .await??;
-    let expected_outputs: Vec<String> = req.outputs.values().cloned().collect();
+    // A producer's outputs are what it submits to Nix itself.
+    let expected_outputs: Vec<String> = match relay {
+        Some(_) => Vec::new(),
+        None => req.outputs.values().cloned().collect(),
+    };
     let top_tmp_dir = build_json_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_owned);
@@ -110,6 +139,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let mut attempts = 0u32;
     let mut written = HashSet::new();
     loop {
+        // Once the hub acknowledged it, every resubmission says so.
+        req.relay_started = relay.as_ref().is_some_and(|r| r.gate.acked());
         match attempt_build(
             &req,
             &tmp_dir_pack,
@@ -117,6 +148,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
             &expected_outputs,
             &top_tmp_dir,
             &mut written,
+            relay.as_mut(),
         )
         .await?
         {
@@ -185,6 +217,7 @@ async fn attempt_build(
     expected_outputs: &[String],
     top_tmp_dir: &Path,
     written: &mut HashSet<String>,
+    mut relay: Option<&mut relay::Relay>,
 ) -> Result<Outcome> {
     let channel = match hub {
         Ok(c) => c,
@@ -199,10 +232,15 @@ async fn attempt_build(
     // not build failures.
     ready_marker()?;
 
-    let mut stream = match client
-        .build(tokio_stream::iter(submission(req, tmp_dir_pack)))
-        .await
-    {
+    // Kept open by a producer's attach, which sends RelayStarted on it
+    // later; any other's ends after the submission, as it always did.
+    let (tx, rx) = mpsc::channel(4);
+    let tx = relay.is_some().then_some(tx);
+    let requests = tokio_stream::StreamExt::chain(
+        tokio_stream::iter(submission(req, tmp_dir_pack)),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    );
+    let mut stream = match client.build(requests).await {
         Ok(s) if limits_dropped(req, s.metadata()) => {
             tracing::info!("hub does not take the build's limits; declining so Nix counts them");
             return Ok(Outcome::Done(DECLINE_EXIT_CODE));
@@ -218,9 +256,11 @@ async fn attempt_build(
     // BTreeSet dedupes events replayed across reconnects and gives
     // result.json a stable order.
     let mut added_paths: BTreeSet<String> = BTreeSet::new();
+    // RelayStarted sent for the splice waiting at the gate (next_event).
+    let mut told = false;
 
     loop {
-        let ev = match stream.message().await {
+        let ev = match next_event(&mut stream, relay.as_deref(), tx.as_ref(), &mut told).await {
             Ok(Some(ev)) => ev,
             // Stream ended or broke without a result: the hub went
             // away; clean up partial output trees and resubmit.
@@ -239,6 +279,11 @@ async fn attempt_build(
                 return Err(err_ctx("build event stream")(e));
             }
         };
+        if let (Some(relay), Some(event)) = (relay.as_mut(), &ev.event) {
+            // After a RelayReady, a splice still waiting asks again.
+            told &= !matches!(event, attach_event::Event::RelayReady(_));
+            relay.event(event).await;
+        }
         match ev.event {
             Some(attach_event::Event::Log(data)) => {
                 io::stderr().write_all(&data)?;
@@ -304,6 +349,38 @@ fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
 mod decline_tests;
 #[cfg(test)]
 mod limit_tests;
+
+/// The hub's next event on `stream`. Before it, once (`told`), while a
+/// splice of the run `relay` holds waits at the gate: RelayStarted naming
+/// that run, so the hub never takes a splice of a run gone for one of
+/// this run.
+async fn next_event(
+    stream: &mut Streaming<AttachEvent>,
+    relay: Option<&relay::Relay>,
+    tx: Option<&mpsc::Sender<BuildMessage>>,
+    told: &mut bool,
+) -> Result<Option<AttachEvent>, tonic::Status> {
+    loop {
+        let asked = async {
+            match relay {
+                Some(r) if !*told => r.gate.asked().await,
+                _ => future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = stream.message() => return m,
+            () = asked => {
+                *told = true;
+                let token = relay.and_then(relay::Relay::token);
+                if let (Some(tx), Some(handoff_token)) = (tx, token) {
+                    let started = RelayStarted { handoff_token };
+                    let msg = Some(build_message::Msg::RelayStarted(started));
+                    let _ = tx.send(BuildMessage { msg }).await;
+                }
+            }
+        }
+    }
+}
 
 /// Deliberate hub rejections (no capable worker, bad request, output
 /// path conflict) are final; everything else is the transport dying
@@ -414,174 +491,7 @@ async fn cleanup_unpackers(unpackers: &mut HashMap<String, Unpacker>) {
     }
 }
 
+mod relay;
+
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-    use std::vec::IntoIter;
-
-    use tokio_stream::wrappers::UnixListenerStream;
-    use tonic::transport::Server;
-    use tonic::{Request, Response, Status, Streaming};
-
-    use super::*;
-    use crate::proto::AttachEvent;
-    use crate::proto::attach_hub_server::{AttachHub, AttachHubServer};
-
-    /// zstd-compressed NAR of a single regular file, as the hub streams it.
-    fn zstd_nar_of_file(dir: &Path, body: &[u8]) -> Vec<u8> {
-        let src = dir.join("src");
-        fs::write(&src, body).unwrap();
-        let nar = nar::pack::to_vec(&src).unwrap();
-        zstd::encode_all(&nar[..], 3).unwrap()
-    }
-
-    async fn deliver(
-        unpackers: &mut HashMap<String, Unpacker>,
-        out: &str,
-        chunk: Vec<u8>,
-    ) -> Result<()> {
-        let expected = vec![out.to_owned()];
-        handle_output_chunk(
-            unpackers,
-            &expected,
-            OutputNar {
-                store_path: out.to_owned(),
-                zstd_nar_chunk: chunk,
-                eof: false,
-            },
-        )
-        .await?;
-        handle_output_chunk(
-            unpackers,
-            &expected,
-            OutputNar {
-                store_path: out.to_owned(),
-                zstd_nar_chunk: Vec::new(),
-                eof: true,
-            },
-        )
-        .await
-    }
-
-    /// Regression: a leftover tree at the output path (earlier attempt in
-    /// this process) must be replaced, not fail with EEXIST.
-    #[tokio::test]
-    async fn replaces_existing_output_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        let out_str = out.to_string_lossy().into_owned();
-        fs::create_dir(&out).unwrap();
-        fs::write(out.join("stale"), b"junk").unwrap();
-
-        let chunk = zstd_nar_of_file(dir.path(), b"fresh");
-        let mut unpackers = HashMap::default();
-        deliver(&mut unpackers, &out_str, chunk).await.unwrap();
-
-        assert!(unpackers.is_empty());
-        assert_eq!(fs::read(&out).unwrap(), b"fresh");
-    }
-
-    /// A hub answering each build with the next of its scripts of events,
-    /// and all after the last with the last.
-    struct Scripted(Mutex<Vec<Vec<attach_event::Event>>>);
-
-    #[tonic::async_trait]
-    impl AttachHub for Scripted {
-        type BuildStream = tokio_stream::Iter<IntoIter<Result<AttachEvent, Status>>>;
-
-        async fn build(
-            &self,
-            request: Request<Streaming<BuildMessage>>,
-        ) -> Result<Response<Self::BuildStream>, Status> {
-            let mut submission = request.into_inner();
-            while let Ok(Some(_)) = submission.message().await {}
-            let event = |e| Ok(AttachEvent { event: Some(e) });
-            let mut scripts = self.0.lock().unwrap();
-            let script = if scripts.len() > 1 {
-                scripts.remove(0)
-            } else {
-                scripts[0].clone()
-            };
-            let events: Vec<_> = script.into_iter().map(event).collect();
-            Ok(Response::new(tokio_stream::iter(events)))
-        }
-    }
-
-    /// The socket of a hub in `dir` answering its builds with `scripts`.
-    fn hub(dir: &Path, scripts: Vec<Vec<attach_event::Event>>) -> PathBuf {
-        let socket = dir.join("hub.sock");
-        let incoming = UnixListenerStream::new(tokio::net::UnixListener::bind(&socket).unwrap());
-        let scripted = Scripted(Mutex::new(scripts));
-        tokio::spawn(
-            Server::builder()
-                .add_service(AttachHubServer::new(scripted))
-                .serve_with_incoming(incoming),
-        );
-        socket
-    }
-
-    /// A build declined after one output was delivered and another in
-    /// part (OutputRestart for both, then exit 222) leaves neither tree,
-    /// nor one written in part to a hub gone before: Nix builds it next,
-    /// in place on Darwin or without a sandbox. The hub goes away once,
-    /// and run_async connects again.
-    #[tokio::test]
-    async fn a_decline_leaves_no_output_tree_attach_wrote() {
-        let dir = tempfile::tempdir().unwrap();
-        let outs = ["earlier", "whole", "part"].map(|o| dir.path().join(o));
-        let [earlier, whole, part] = outs.map(|o| o.to_string_lossy().into_owned());
-        let chunk = zstd_nar_of_file(dir.path(), b"output");
-        let output = |path: &str, chunk: &[u8], eof| {
-            attach_event::Event::Output(OutputNar {
-                store_path: path.to_owned(),
-                zstd_nar_chunk: chunk.to_vec(),
-                eof,
-            })
-        };
-        let gone = vec![output(&earlier, &chunk, false)];
-        let declining = vec![
-            output(&whole, &chunk, false),
-            output(&whole, &[], true),
-            output(&part, &chunk, false),
-            attach_event::Event::OutputRestart(whole.clone()),
-            attach_event::Event::OutputRestart(part.clone()),
-            attach_event::Event::ExitCode(DECLINE_EXIT_CODE),
-        ];
-        let socket = hub(dir.path(), vec![gone, declining]);
-        let top = dir.path().join("top");
-        fs::create_dir_all(top.join("build")).unwrap();
-        let build = serde_json::json!({
-            "version": 1, "builder": "", "args": [], "env": {}, "inputPaths": [],
-            "topTmpDir": top, "tmpDirInSandbox": "/build", "storeDir": "/nix/store",
-            "system": "x86_64-linux",
-            "outputs": {"earlier": earlier, "whole": whole, "part": part},
-        });
-        let build = serde_json::from_value(build).unwrap();
-        let code = run_async(build, socket, top.join("build.json"))
-            .await
-            .unwrap();
-        assert_eq!(code, DECLINE_EXIT_CODE);
-        let left = [earlier, whole, part].map(|p| fs::symlink_metadata(&p).map(|_| p).ok());
-        assert_eq!(left, [None, None, None], "trees left");
-    }
-
-    /// A dynamic-derivation producer is declined (222) before attach
-    /// connects to a hub, and Nix builds it itself.
-    #[tokio::test]
-    async fn a_producer_is_declined_before_any_hub() {
-        let dir = tempfile::tempdir().unwrap();
-        let build = serde_json::json!({
-            "version": 1, "builder": "", "args": [], "inputPaths": [],
-            "env": {
-                "requiredSystemFeatures": "builder-rpc-v0",
-                "NIX_REMOTE": "unix:///build/.nix-socket",
-            },
-            "topTmpDir": dir.path(), "tmpDirInSandbox": "/build", "storeDir": "/nix/store",
-            "system": "x86_64-linux", "outputs": {"out": "/nix/store/x-out"},
-        });
-        let build = serde_json::from_value(build).unwrap();
-        let no_hub = dir.path().join("no-hub.sock");
-        let code = run_async(build, no_hub, dir.path().join("build.json")).await;
-        assert_eq!(code.map_err(|e| e.to_string()), Ok(DECLINE_EXIT_CODE));
-    }
-}
+mod tests;

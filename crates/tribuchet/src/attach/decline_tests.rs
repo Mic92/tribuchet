@@ -47,6 +47,7 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
         &expected,
         dir,
         &mut written,
+        None,
     )
     .await
 }
