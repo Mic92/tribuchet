@@ -20,18 +20,26 @@ use tokio::time::timeout;
 
 use super::placement::{Used, name_of};
 use crate::errors::{Result, err_msg};
-use crate::proto::{BuildRequest, BuildUsage};
+use crate::proto::{BuildProfile, BuildRequest, BuildUsage};
 
 #[cfg(test)]
 mod tests;
 
-/// The record's one table, as `user_version` 2 names it. `id` gives
-/// the rows their order: VACUUM keeps it, and may renumber a rowid.
+/// The record's result table, the one the fold reads, as `user_version`
+/// 2 names it; `profile` adds a table no fold reads, so 2 stays. `id`
+/// gives the rows their order: VACUUM keeps it, and may renumber a rowid.
 const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
     system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
     wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
     peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL)";
 const VERSION: i64 = 2;
+/// Build profiles (BuildProfile in tribuchet.proto), one row per result
+/// row whose usage had one, keyed by that row's `id`; each list a JSON
+/// array. A record of user_version 2 gains the table when this hub opens
+/// it; a hub without profiles leaves it be. Nothing in the hub reads it.
+const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (result INTEGER NOT NULL \
+    REFERENCES result(id), running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, \
+    runnable_milli TEXT NOT NULL, memory_bytes TEXT NOT NULL)";
 
 /// How long the hub's stop waits for the writer's last commit.
 const STOP: Duration = Duration::from_secs(5);
@@ -61,6 +69,19 @@ impl Row {
             u.oom_killed,
         )
     }
+}
+
+/// The values of the `profile` row of the result row `result`.
+fn profile_values(result: i64, p: &BuildProfile) -> (i64, String, String, String, String) {
+    fn json<T: ToString>(xs: &[T]) -> String {
+        format!(
+            "[{}]",
+            xs.iter().map(T::to_string).collect::<Vec<_>>().join(",")
+        )
+    }
+    let (running, cpu) = (json(&p.running_usec), json(&p.cpu_usec));
+    let (runnable, memory) = (json(&p.runnable_milli), json(&p.memory_bytes));
+    (result, running, cpu, runnable, memory)
 }
 
 /// Where rows go, and what tells that the writer ended.
@@ -166,6 +187,7 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
         let schema = format!("BEGIN; {TABLE}; PRAGMA user_version = {VERSION}; COMMIT;");
         conn.execute_batch(&schema)?;
     }
+    conn.execute(PROFILE, [])?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))
@@ -181,6 +203,12 @@ fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, dropped: &AtomicU64) {
             let sql = "INSERT INTO result VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?)";
             for row in &batch {
                 tx.prepare_cached(sql)?.execute(row.values())?;
+                if let Some(p) = &row.usage.profile {
+                    let sql = "INSERT INTO profile VALUES (?, ?, ?, ?, ?)";
+                    // The result row's `id`: an INTEGER PRIMARY KEY is its rowid.
+                    let id = tx.last_insert_rowid();
+                    tx.prepare_cached(sql)?.execute(profile_values(id, p))?;
+                }
             }
             tx.commit()
         });
@@ -250,7 +278,7 @@ impl Record {
             system: req.system.clone(),
             name: name.to_owned(),
             exit_code,
-            usage: *usage,
+            usage: usage.clone(),
         };
         if rows.send(row).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
