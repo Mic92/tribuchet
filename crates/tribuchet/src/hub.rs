@@ -37,11 +37,16 @@ mod lost_tests;
 mod metrics;
 mod relay;
 mod serve;
+#[cfg(test)]
+mod session_end_tests;
 mod state;
 mod submit;
 pub use serve::run;
+mod admin;
 #[cfg(test)]
 mod build_timeout_tests;
+pub use admin::decommission;
+mod known;
 
 use crate::errors::{Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
@@ -89,7 +94,9 @@ struct CapsGuard {
 impl CapsGuard {
     fn new(state: Arc<HubState>, caps: WorkerCaps) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        // Known before it is connected, under the known set's lock.
+        let connect = || _ = state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        state.known.join(&caps, connect);
         // Wake submissions waiting for a capable worker to appear.
         state.caps_changed.notify_waiters();
         state.regen_nix_config();

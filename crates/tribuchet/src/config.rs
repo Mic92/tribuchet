@@ -89,8 +89,9 @@ pub struct HubConfig {
     pub tailscale_allowed_tags: Vec<String>,
     /// When set, the hub rewrites a nix.conf fragment (the
     /// external-builders and max-jobs settings) whenever the
-    /// connected-worker set changes, so a local nix-daemon offloads to
-    /// whatever systems are available right now.
+    /// known or the connected workers change, so a local nix-daemon
+    /// hands it the builds of every known worker's systems, even while
+    /// those workers are away.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.
@@ -112,6 +113,16 @@ pub fn default_chunk_cache_dir() -> PathBuf {
         .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/var/cache"));
     base.join("tribuchet").join("chunks")
+}
+
+/// XDG_STATE_HOME/tribuchet/known-workers, with the usual ~/.local/state
+/// fallback: the workers the hub knows (state, not cache: the only copy).
+pub fn default_known_workers() -> PathBuf {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib"))
+        .join("tribuchet/known-workers")
 }
 
 /// A hub-maintained nix.conf fragment. A local nix.conf `include`s the
