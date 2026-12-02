@@ -10,7 +10,7 @@ use std::io;
 use std::thread;
 use std::time::Duration;
 
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -275,6 +275,9 @@ pub(super) struct AgentBuild {
     /// The build's cgroup.freeze, write-only, where it has a cgroup: the
     /// arbiter's to freeze and thaw it with while the lease lasts.
     pub(super) freeze: Option<fs::File>,
+    /// A producer's listener (StartReply.rpc_listener), the last fd.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the worker's handoff takes it"))]
+    pub(super) listener: Option<OwnedFd>,
 }
 
 impl AgentBuild {
@@ -292,15 +295,17 @@ impl AgentBuild {
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
-        let (reply, fds) = framing::recv_reply(&conn)?;
+        let (reply, mut fds) = framing::recv_reply(&conn)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
+        let listener = if reply.rpc_listener { fds.pop() } else { None };
         Ok(Self {
             conn,
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
             freeze: fds.into_iter().next().map(fs::File::from),
+            listener,
         })
     }
 
@@ -337,6 +342,7 @@ impl AgentBuild {
             pid: reply.pid,
             scratch_dir: PathBuf::from(reply.scratch_dir),
             freeze: fds.into_iter().next().map(fs::File::from),
+            listener: None,
         };
         Ok((build, reply.exit_code))
     }

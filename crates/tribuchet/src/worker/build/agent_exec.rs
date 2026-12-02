@@ -132,6 +132,7 @@ impl ActiveBuild {
             sandbox_json,
             outputs: outputs.clone(),
             memory_max_bytes: self.ctx.build_memory_max_bytes,
+            rpc_socket: None,
         };
         // The builder writes dir/build.log directly through this fd.
         let log_w = fs::OpenOptions::new()

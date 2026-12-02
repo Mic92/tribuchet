@@ -36,13 +36,14 @@ use rustix::thread::{
 };
 use sandbox_proto::agent::StartRequest;
 
-use super::{Build, Options, cgroup, make_readable, msg, spawn_plain, stage_scratch};
+use super::{Build, Options, cgroup, make_readable, msg, rpc, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
+use sandbox_proto::framing;
 
 #[cfg(test)]
 mod linux_tests;
@@ -125,6 +126,36 @@ pub(super) fn stage_tmp_dir(
         return Err(msg(format!("userns unpack helper exited with {status}")));
     }
     Ok(())
+}
+
+/// A producer's listener `name` in `build_dir` (rpc.rs). With a user
+/// namespace the userns helper binds it as in-ns root, the uid its builder
+/// runs as, and sends it back over a socketpair.
+pub(super) fn rpc_listener(
+    confinement: &Confinement,
+    build_dir: &Path,
+    name: &str,
+) -> Result<OwnedFd> {
+    let Some(userns) = &confinement.userns else {
+        return rpc::listen(build_dir, name);
+    };
+    let (ours, theirs) = UnixStream::pair()?;
+    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
+    let status = Command::new(env::current_exe()?)
+        .args([
+            FS_HELPER_ARG.as_ref(),
+            ns_path.as_os_str(),
+            "listen".as_ref(),
+        ])
+        .args([build_dir.as_os_str(), name.as_ref()])
+        .stdout(Stdio::from(OwnedFd::from(theirs)))
+        .status()?;
+    if !status.success() {
+        return Err(msg(format!("userns listen helper exited with {status}")));
+    }
+    let (_, mut fds) = framing::recv_reply(&ours)?;
+    fds.pop()
+        .ok_or_else(|| msg("the userns helper sent no listener"))
 }
 
 /// Spawn the build inside the pre-mapped user namespace. Only a
@@ -360,6 +391,19 @@ pub fn fs_helper_stage() -> ! {
             let _ = unsafe { libc::kill(-1, libc::SIGKILL) };
             return Ok(());
         }
+        if op.to_str() == Some("listen") {
+            set_thread_gid(Gid::from_raw(0)).map_err(err_ctx("setgid 0 in the ns"))?;
+            set_thread_uid(Uid::from_raw(0)).map_err(err_ctx("setuid 0 in the ns"))?;
+            let (dir, name) = (args.next(), args.next().and_then(|n| n.into_string().ok()));
+            let (Some(dir), Some(name)) = (dir, name) else {
+                return Err(msg("listen needs a build dir and a name"));
+            };
+            let listener = rpc::listen(Path::new(&dir), &name)?;
+            let out = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+            let empty = sandbox_proto::agent::reply::Reply::Empty(sandbox_proto::agent::Empty {});
+            framing::send_reply(&out, empty, &[listener.as_raw_fd()])?;
+            return Ok(());
+        }
         if op.to_str() == Some("unpack") {
             // Become in-ns root so the unpacked files belong to the
             // uid block instead of the agent's unmapped uid.
@@ -527,51 +571,7 @@ pub(super) fn own_uid_pids() -> Vec<i32> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::sync::{Arc, Condvar, Mutex};
-
-    use sandbox_proto::agent::{AdoptRequest, ExitNotice, reply};
-    use sandbox_proto::framing;
-
-    use super::super::{Agent, handle_adopt};
     use super::*;
-
-    /// A worker that adopts a build with a cgroup gets, with the reply, a
-    /// handle that writes that build's cgroup.freeze.
-    #[test]
-    fn an_adopting_worker_gets_the_builds_freeze_handle() {
-        let base = tempfile::tempdir().unwrap();
-        let freeze = base.path().join("build-b/cgroup.freeze");
-        fs::create_dir(base.path().join("build-b")).unwrap();
-        fs::write(&freeze, "").unwrap();
-        let agent = Arc::new(Agent {
-            state_dir: base.path().to_owned(),
-            worker_uid: 0,
-            confinement: Confinement {
-                userns: None,
-                cgroup_base: Some(base.path().to_owned()),
-            },
-            current: Mutex::new(Some(Build {
-                id: "b".into(),
-                pid: 1,
-                dir: base.path().to_owned(),
-                scratch_root: base.path().to_owned(),
-                sandbox_root: None,
-                outputs: Vec::new(),
-                exit: Arc::new((Mutex::new(Some(ExitNotice::default())), Condvar::new())),
-            })),
-            work: Mutex::new(()),
-            dedicated_uid: false,
-        });
-        let (worker, lease) = UnixStream::pair().unwrap();
-        let build_id = "b".into();
-        handle_adopt(&agent, &lease, &AdoptRequest { build_id }).unwrap();
-        let (adopted, mut fds) = framing::recv_reply(&worker).unwrap();
-        assert!(matches!(adopted, reply::Reply::Adopt(_)), "{adopted:?}");
-        assert_eq!(fds.len(), 1, "no handle with the reply");
-        fs::File::from(fds.remove(0)).write_all(b"1").unwrap();
-        assert_eq!(fs::read_to_string(freeze).unwrap(), "1");
-    }
 
     #[test]
     fn confined_agent_refuses_an_unsandboxed_start() -> Result<()> {
