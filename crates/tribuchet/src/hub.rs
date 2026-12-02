@@ -392,9 +392,14 @@ fn count(job: &mut Job, transport: bool) -> Result<(), String> {
 /// build kept for them (Some) to run again; at its next loss past a cap,
 /// or when the hub cannot carry it, they fail with `why`.
 async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<Job> {
-    if !job.req.fixed_output {
-        let waiting = decline(state, &job, &why).await;
-        if waiting > 0 && lost && first_past_a_cap(&job) {
+    // The answer is decided at one instant: a client that comes after
+    // starts a build of its own (Replay::decide).
+    if job.req.fixed_output {
+        job.replay.decide(Vec::new(), false, false).await;
+    } else {
+        let keep = lost && first_past_a_cap(&job);
+        let waiting = decline(state, &job, &why, keep).await;
+        if waiting > 0 && keep {
             tracing::warn!(id = job.id, waiting, "{why}; its other clients wait on");
             return Some(job);
         }
@@ -423,8 +428,8 @@ fn first_past_a_cap(job: &Job) -> bool {
 /// Hand a build back for `why` to each client whose own Nix builds it,
 /// as one no worker serves is: a lost run, or the hub's own failure, is
 /// no outcome of the build. Their output transfers are dropped first.
-/// How many other clients still wait.
-async fn decline(state: &HubState, job: &Job, why: &str) -> usize {
+/// How many other clients still wait; they are kept if `keep`.
+async fn decline(state: &HubState, job: &Job, why: &str, keep: bool) -> usize {
     let restarts = job.req.outputs.values();
     let mut events: Vec<_> = (restarts.cloned())
         .map(attach_event::Event::OutputRestart)
@@ -432,7 +437,7 @@ async fn decline(state: &HubState, job: &Job, why: &str) -> usize {
     let log = format!("tribuchet: {why}; declining it\n");
     events.push(attach_event::Event::Log(log.into_bytes()));
     events.push(attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
-    let (declined, waiting) = job.replay.decline_local(events).await;
+    let (declined, waiting) = job.replay.decide(events, true, keep).await;
     // Counted as before when no other client waits, a decline of no one.
     if declined > 0 || waiting == 0 {
         tracing::warn!(id = job.id, declined, "build declined: {why}");

@@ -225,7 +225,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
 impl AttachSvc {
     /// Admit a submission read off its stream: decline it, join the build
     /// in flight with its key, or queue it.
-    async fn admit(
+    pub(super) async fn admit(
         &self,
         req: BuildRequest,
         tmp_dir_pack: Vec<u8>,
@@ -265,7 +265,13 @@ impl AttachSvc {
                 .cloned();
             if let Some(replay) = existing {
                 tracing::info!(key, "deduplicating build submission");
-                break replay.subscribe_as(can_local).await;
+                if let Some(rx) = replay.join(can_local).await {
+                    break rx;
+                }
+                // Its answer was decided before this client came: once it
+                // is unlisted, this client starts a build of its own.
+                notified.await;
+                continue;
             }
             let replay = Arc::new(Replay::default());
             // A different request claiming an in-flight scratch path
@@ -481,7 +487,7 @@ mod tests {
         let replay = svc.state.queue.lock().await[0].replay.clone();
         let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
         assert_eq!(
-            replay.decline_local(decline).await,
+            replay.decide(decline, true, true).await,
             (2, 1),
             "declined, waiting"
         );

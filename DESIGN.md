@@ -172,6 +172,21 @@ Warm workers skip most bytes this way and re-staging a cached closure
 costs one round trip. The hub remembers per session which paths a
 worker has, so repeat builds carry bare path names only.
 
+The path info for a manifest comes from the hub's own nix-daemon.
+Once a failure of class c has repeated θ(c) times in a row on the same
+request, as that build counts them, each client whose Nix builds it is
+declined and the others fail, naming the cause; otherwise the build
+waits, backing off from 1 s to 30 s without holding a connection, and
+its clients are told once; once they have all been gone 10 s it fails,
+as a dispatched build is cancelled (`hub/relay/daemon.rs`):
+
+| class | θ |
+|---|---|
+| a refusal of the request, a handshake the hub cannot speak, a new connection closed before the handshake as the daemon's journal says it refuses the hub's user | 1 |
+| a message the hub cannot read | 2 |
+| a request the daemon drops as its journal says a worker crashed | 3 |
+| anything else: a drop or close with no such word in the journal, no answer within a minute, a silent daemon's included | ∞ |
+
 Both sides back this with an on-disk chunk store (hub:
 `chunk-cache-bytes`, worker: `chunk-store-bytes`, 10 GiB default): append-only packs with S3-FIFO eviction, chosen over LRU
 because cold stagings are one-hit-wonder scans. The store is never a

@@ -3,6 +3,7 @@
 
 use super::*;
 
+use crate::hub::relay::daemon::fake::{Daemon, hub_with};
 use crate::proto::AttachEvent;
 
 /// What a client was told so far.
@@ -62,17 +63,52 @@ async fn a_further_loss_past_the_cap_fails_the_waiting_client() {
     assert!(state.queue.lock().await.is_empty(), "kept again");
 }
 
+/// A client that finds a build whose answer was decided, before it is
+/// unlisted, does not join it: once it is unlisted the client starts a
+/// build of its own, never reading the answer meant for the others.
+#[tokio::test(start_paused = true)]
+async fn a_client_after_the_decision_starts_a_build_of_its_own() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let _worker = register(&state, "w1", &[]);
+    let svc = submit::AttachSvc {
+        state: state.clone(),
+    };
+    let h = "00000000000000000000000000000000";
+    let req = |can_local| BuildRequest {
+        system: "x86_64-linux".into(),
+        builder: format!("/nix/store/{h}-bash/bin/bash"),
+        outputs: [("out".to_owned(), format!("/nix/store/{h}-out"))].into(),
+        tmp_dir_in_sandbox: "/build".into(),
+        store_dir: "/nix/store".into(),
+        can_local: Some(can_local),
+        ..Default::default()
+    };
+    let _other = svc.admit(req(false), Vec::new()).await.unwrap();
+    let job = state.queue.lock().await.pop_front().expect("queued");
+    job.replay.decide(Vec::new(), true, false).await;
+    let late = svc.admit(req(true), Vec::new());
+    tokio::pin!(late);
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut late).await;
+    assert!(early.is_err(), "joined a build whose answer was decided");
+    state.finish(&job).await;
+    let late = tokio::time::timeout(Duration::from_secs(10), late).await;
+    assert!(late.expect("no build of its own").is_ok(), "refused");
+    assert_eq!(state.queue.lock().await.len(), 1, "no build of its own");
+}
+
 /// A loss past a cap before the assignment went out (preparing it failed:
-/// an input the hub cannot look up) is a loss too: a client whose Nix
-/// would not build it is not failed at once; it waits on, requeued.
+/// an input the hub's daemon does not have) is a loss too: a client whose
+/// Nix would not build it is not failed at once; it waits on, requeued.
 #[tokio::test]
 async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(hub_with(dir.path(), Daemon::Lacks, 1));
     let replay = Arc::new(Replay::default());
     let mut other = replay.subscribe_as(false).await;
     let mut job = job(replay);
     job.attempts = MAX_JOB_ATTEMPTS;
-    let (input, recipe) = ("not-a-store-path".to_owned(), Arc::default());
+    let input = "/nix/store/00000000000000000000000000000000-in".to_owned();
+    let recipe = Arc::default();
     state.chunks.store_recipe(input.clone(), vec![], recipe);
     job.req.input_paths = vec![input];
     let router = Router::default();
@@ -81,7 +117,7 @@ async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
     let sess = Arc::new(WorkerSession::new());
     let worker = (0, "w1".to_owned());
     let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker);
-    // Bounds the daemon pool's own connect timeout (1 min).
+    // The daemon answers at once that it lacks the input.
     let ended = tokio::time::timeout(Duration::from_mins(3), supervised).await;
     assert!(ended.is_ok(), "the lookup did not end");
     assert_eq!(told(&mut other), [], "failed at once");
