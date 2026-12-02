@@ -364,6 +364,21 @@ async fn each_assignment_is_a_run_of_its_own() {
     assert_ne!(runs[0], runs[1], "one run id for two dispatches");
 }
 
+/// Each counted loss logs a line with the build and its count: one
+/// without a resume, then one in transport.
+#[test]
+fn each_counted_loss_is_logged() {
+    testlog::capture();
+    let mut job = job(0, Arc::new(Replay::default()));
+    let id = format!("id={:?} losses=1", job.id);
+    assert_eq!(count(&mut job, false), Ok(()));
+    assert_eq!(count(&mut job, true), Ok(()));
+    let genuine = testlog::line("build lost without a resume");
+    assert!(genuine.contains(&id), "{genuine}");
+    let transport = testlog::line("build lost in transport");
+    assert!(transport.contains(&id), "{transport}");
+}
+
 /// End to end: a worker holding the build keyed "k" resumes it when the
 /// hub hands it back by key. Its agent then answers without it, so the
 /// worker drops it; the worker's next heartbeat leaves the key out, and
