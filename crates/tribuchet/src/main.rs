@@ -105,6 +105,10 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // A closed peer is an error where it is written to, not a signal.
+    // Rust's runtime does the same but does not promise it.
+    // SAFETY: installs no handler.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
