@@ -61,6 +61,7 @@ fn a_run_and_its_result_name_their_run() {
         extras: vec![],
         dir: PathBuf::new(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     deliver(&fin, ("b1", run), &out_tx).unwrap();
     let named = |m: Option<WorkerMessage>| match m.and_then(|m| m.msg) {
@@ -97,6 +98,7 @@ fn an_adoption_says_whether_the_run_finished() {
         extras: vec![],
         dir: dir.path().into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     for finished in [None, Some(fin)] {
         let done = finished.is_some();

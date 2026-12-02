@@ -135,12 +135,12 @@ pub(super) fn rpc_listener(
     confinement: &Confinement,
     build_dir: &Path,
     name: &str,
-) -> Result<OwnedFd> {
+) -> io::Result<OwnedFd> {
     let Some(userns) = &confinement.userns else {
         return rpc::listen(build_dir, name);
     };
     let (ours, theirs) = UnixStream::pair()?;
-    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
+    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd).map_err(io::Error::other)?;
     let status = Command::new(env::current_exe()?)
         .args([
             FS_HELPER_ARG.as_ref(),
@@ -151,11 +151,12 @@ pub(super) fn rpc_listener(
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .status()?;
     if !status.success() {
-        return Err(msg(format!("userns listen helper exited with {status}")));
+        let e = format!("userns listen helper exited with {status}");
+        return Err(io::Error::other(e));
     }
-    let (_, mut fds) = framing::recv_reply(&ours)?;
+    let (_, mut fds) = framing::recv_reply(&ours).map_err(io::Error::other)?;
     fds.pop()
-        .ok_or_else(|| msg("the userns helper sent no listener"))
+        .ok_or_else(|| io::Error::other("the userns helper sent no listener"))
 }
 
 /// Spawn the build inside the pre-mapped user namespace. Only a

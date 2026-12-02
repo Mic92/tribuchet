@@ -277,6 +277,7 @@ fn dispatch(
         call::Call::Finish(req) => handle_finish(agent, conn, &req),
         call::Call::Cleanup(req) => handle_cleanup(agent, conn, &req),
         call::Call::Shutdown(_) => Err(msg("shutdown handled in the accept loop")),
+        call::Call::Handoff(_) => Err(msg("a handoff is for the worker's handoff socket")),
     }
 }
 

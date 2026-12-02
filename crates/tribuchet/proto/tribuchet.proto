@@ -264,6 +264,10 @@ message BuildResult {
   // What the build used on the worker; all 0 when unknown.
   BuildUsage usage = 6;
   RunId run = 7;
+  // A producer's run killed because no attach fetched its listener in
+  // time, or because a restarted worker found it never handed off: the
+  // run reached no client, so the hub settles it as a loss, not a result.
+  bool handoff_expired = 8;
 }
 
 message BuildUsage {

@@ -33,6 +33,7 @@ fn finished(dir: &Path, exit_code: i32, error: &str) -> FinishedBuild {
         extras: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     }
 }
 
@@ -120,6 +121,7 @@ fn a_run_its_agent_no_longer_has_is_reported_lost() {
             deadline_unix: None,
             max_silent_secs: 0,
             agent_socket: agent.clone(),
+            producer: false,
         };
         st.persist(&dir).unwrap();
     }

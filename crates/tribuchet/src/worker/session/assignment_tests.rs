@@ -154,6 +154,7 @@ async fn resumed_is_counted(finished: bool) {
         extras: vec![],
         dir: dir.path().into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     });
     let held = Some(RunId { epoch: 1, seq: 1 });
     let ids = (String::new(), held);

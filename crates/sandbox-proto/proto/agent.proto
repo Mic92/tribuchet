@@ -16,6 +16,10 @@ message Call {
     FinishRequest finish = 5;
     CleanupRequest cleanup = 6;
     ShutdownRequest shutdown = 7;
+    // On the worker's handoff socket, not an agent's: a producer's attach
+    // asking for its run's listener. Answered with `empty` and the
+    // listener attached, or an error.
+    HandoffRequest handoff = 8;
   }
 }
 
@@ -74,6 +78,12 @@ message StartReply {
   // Then the last attached fd is the listener of StartRequest.rpc_socket.
   // The agent keeps no copy.
   bool rpc_listener = 3;
+}
+
+// A producer's attach asking the worker's handoff socket for its run's
+// listener, by the token the hub gave both.
+message HandoffRequest {
+  bytes token = 1;
 }
 
 // Sent on the Start/Adopt connection when the builder exits.

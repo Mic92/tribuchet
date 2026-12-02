@@ -19,6 +19,7 @@ pub mod binfmt;
 mod build;
 mod caps;
 mod frozen;
+mod handoff;
 mod logtail;
 mod pins;
 mod resume;
@@ -120,6 +121,8 @@ struct WorkerCtx {
     /// Parallel daemon connections importing input NARs per build.
     import_jobs: usize,
     chunks: Arc<Mutex<ChunkStore>>,
+    /// Producers' listeners, where this worker serves the handoff socket.
+    handoffs: Option<Arc<handoff::Handoffs>>,
 }
 
 impl WorkerCtx {
@@ -190,6 +193,9 @@ impl WorkerCtx {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
+                if let Some(h) = &self.handoffs {
+                    h.retoken(&a.dedupe_key, &a.handoff_token);
+                }
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 if let Some(t) = e.log_tail.take() {
@@ -443,6 +449,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         recursive_nix: opts.recursive_nix,
         agents: agents::AgentPool::new(opts.agent_sockets.clone()),
         arbiter: arbiter::Arbiter::new(),
+        handoffs: handoff::start(&opts)?,
     });
 
     // Ready once local setup is done, not once the hub answers: the
@@ -535,6 +542,7 @@ mod tests {
                 claims: build::Claims::default(),
                 import_jobs: 1,
                 chunks: Arc::new(Mutex::new(chunks)),
+                handoffs: None,
             }))
         }
     }

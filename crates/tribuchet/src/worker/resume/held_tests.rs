@@ -78,6 +78,7 @@ fn worker_taking(tmp: &Path, deadline_unix: u64, conns: usize) -> (Arc<WorkerCtx
         deadline_unix: Some(deadline_unix),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     st.persist(&dir).unwrap();
     let ctx = WorkerCtx::for_test(tmp, 1, vec![socket.clone()]).unwrap();

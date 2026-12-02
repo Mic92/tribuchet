@@ -276,7 +276,6 @@ pub(super) struct AgentBuild {
     /// arbiter's to freeze and thaw it with while the lease lasts.
     pub(super) freeze: Option<fs::File>,
     /// A producer's listener (StartReply.rpc_listener), the last fd.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the worker's handoff takes it"))]
     pub(super) listener: Option<OwnedFd>,
 }
 

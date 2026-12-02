@@ -32,6 +32,7 @@ fn running_build(root: &Path, socket: &Path, id: &str) -> Result<mpsc::Receiver<
         deadline_unix: Some(u64::MAX),
         max_silent_secs: 0,
         agent_socket: socket.to_path_buf(),
+        producer: false,
     };
     st.persist(&dir)?;
     let listener = sockpath::bind(socket)?;

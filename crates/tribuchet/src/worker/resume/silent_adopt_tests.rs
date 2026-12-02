@@ -33,6 +33,7 @@ fn a_silent_agent_does_not_stop_adoption() {
         deadline_unix: None,
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     st.persist(&build).unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();

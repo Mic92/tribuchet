@@ -14,11 +14,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
+use super::validate::rpc_socket;
 use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
-use crate::errors::chain;
-#[cfg(target_os = "macos")]
-use crate::errors::err_msg;
-use crate::errors::{Result, err_ctx};
+use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
@@ -28,7 +26,7 @@ use crate::worker::caps::requires_uid_range;
 use crate::worker::caps::requires_uid_range;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
-use crate::worker::{WorkerCtx, agents, frozen, sandbox};
+use crate::worker::{WorkerCtx, agents, frozen, handoff, sandbox};
 
 impl ActiveBuild {
     /// Lease a per-uid agent and run the build there. The agent
@@ -77,6 +75,7 @@ impl ActiveBuild {
             extras,
             dir: self.dir.clone(),
             finished_at: Instant::now(),
+            handoff_expired: false,
         }
     }
 
@@ -86,34 +85,28 @@ impl ActiveBuild {
         timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         let a = &self.assignment;
-        let outputs: Vec<String> = a.outputs.values().cloned().collect();
+        // A producer gets a socket to its client's store, served only
+        // where a handoff socket hands its listener on, and packs no
+        // outputs: it submits them to the client itself.
+        let rpc_socket = rpc_socket(a).map_err(err_msg)?;
+        let handoffs = self.ctx.handoffs.as_ref().filter(|_| rpc_socket.is_some());
+        if rpc_socket.is_some() && handoffs.is_none() {
+            return Ok(self.unfetchable());
+        }
+        let outputs: Vec<String> = match rpc_socket {
+            Some(_) => Vec::new(),
+            None => a.outputs.values().cloned().collect(),
+        };
         // The agent-side confinement of the builder: a seatbelt
         // profile on macOS, the namespace sandbox spec on Linux. The
         // spec doubles as the packing/resume state, so the Linux one
         // carries the full input and network configuration.
         #[cfg(target_os = "macos")]
-        let (profile, sandbox_json, spec) = (
-            if self.ctx.sandbox {
-                agents::seatbelt_profile(
-                    &outputs,
-                    &self.ctx.secret_paths,
-                    a.fixed_output,
-                    a.local_networking,
-                )?
-            } else {
-                String::new()
-            },
-            None,
-            sandbox::SandboxSpec {
-                outputs: outputs.clone(),
-                store_inputs: self.input_list(),
-                recursive_nix: self.recursive_nix(),
-                ..sandbox::SandboxSpec::default()
-            },
-        );
+        let (profile, sandbox_json, spec) = self.seatbelt(&outputs)?;
         #[cfg(target_os = "linux")]
         let (profile, sandbox_json, mut spec) = {
-            let spec = self.build_spec()?;
+            let mut spec = self.build_spec()?;
+            spec.outputs.clone_from(&outputs);
             (String::new(), Some(serde_json::to_string(&spec)?), spec)
         };
         // Re-pack the staged tmp dir: the agent unpacks it into its own
@@ -132,14 +125,14 @@ impl ActiveBuild {
             sandbox_json,
             outputs: outputs.clone(),
             memory_max_bytes: self.ctx.build_memory_max_bytes,
-            rpc_socket: None,
+            rpc_socket: rpc_socket.clone(),
         };
         // The builder writes dir/build.log directly through this fd.
         let log_w = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let (socket, build) = self.ctx.agents.start(
+        let (socket, mut build) = self.ctx.agents.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
@@ -148,6 +141,11 @@ impl ActiveBuild {
             || self.tell_waiting(),
         )?;
         drop(log_w);
+        if let Some(handoffs) = handoffs {
+            let listener = (build.listener.take())
+                .ok_or_else(|| err_msg("the agent sent no listener for the producer's socket"))?;
+            handoffs.ready(&a.dedupe_key, &a.handoff_token, listener, &self.dir);
+        }
         tracing::info!(
             id = a.build_id,
             pid = build.pid,
@@ -189,6 +187,7 @@ impl ActiveBuild {
             deadline_unix: deadline_at(started_unix, timeout, a.timeout_secs),
             max_silent_secs: a.max_silent_secs,
             agent_socket: socket.clone(),
+            producer: rpc_socket.is_some(),
         };
         if let Err(e) = resume.persist(&self.dir) {
             tracing::warn!(id = a.build_id, "persisting resume state: {}", chain(&e));
@@ -204,6 +203,47 @@ impl ActiveBuild {
     fn tell_waiting(&self) {
         let a = &self.assignment;
         tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
+    }
+
+    /// A producer's run on a worker with no handoff socket: no attach can
+    /// fetch its listener here, so it ends at once, a loss, as an expiry.
+    fn unfetchable(&self) -> FinishedBuild {
+        FinishedBuild {
+            exit_code: 1,
+            usage: Usage::default(),
+            error: handoff::NO_SUCH_RUN.into(),
+            outputs: vec![],
+            extras: vec![],
+            dir: self.dir.clone(),
+            finished_at: Instant::now(),
+            handoff_expired: true,
+        }
+    }
+
+    /// The seatbelt profile and spec of a macOS build of `outputs`.
+    #[cfg(target_os = "macos")]
+    fn seatbelt(
+        &self,
+        outputs: &[String],
+    ) -> Result<(String, Option<String>, sandbox::SandboxSpec)> {
+        let a = &self.assignment;
+        let profile = if self.ctx.sandbox {
+            agents::seatbelt_profile(
+                outputs,
+                &self.ctx.secret_paths,
+                a.fixed_output,
+                a.local_networking,
+            )?
+        } else {
+            String::new()
+        };
+        let spec = sandbox::SandboxSpec {
+            outputs: outputs.to_vec(),
+            store_inputs: self.input_list(),
+            recursive_nix: self.recursive_nix(),
+            ..sandbox::SandboxSpec::default()
+        };
+        Ok((profile, None, spec))
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
@@ -292,7 +332,7 @@ pub(in crate::worker) fn supervise_agent(
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
     let waiter = thread::spawn(move || build.wait_exit());
-    let mut aborted: Option<String> = None;
+    let (mut aborted, mut expired): (Option<String>, bool) = (None, false);
     let mut silence = Silence::default();
     while !waiter.is_finished() {
         if aborted.is_none() {
@@ -302,8 +342,12 @@ pub(in crate::worker) fn supervise_agent(
             let silent = silence.observe(&log_path, Instant::now(), frozen);
             let silent = (!max_silent.is_zero() && silent > max_silent)
                 .then(|| format!("build produced no output for {}s", max_silent.as_secs()));
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out, silent) {
-                aborted = Some(r);
+            // A producer's listener that reached no attach.
+            let lapsed = st.producer
+                && (ctx.handoffs.as_ref()).is_none_or(|h| h.lapsed(&st.dedupe_key, &dir));
+            let reason = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out, silent);
+            if let Some(r) = lapsed.then(|| handoff::EXPIRED.to_owned()).or(reason) {
+                (aborted, expired) = (Some(r), lapsed);
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
                         id = st.build_id,
@@ -368,6 +412,7 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+        handoff_expired: expired,
     }
 }
 

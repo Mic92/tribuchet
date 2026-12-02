@@ -175,6 +175,8 @@ pub(in crate::worker) struct FinishedBuild {
     /// Build dir holding the chunk frames, removed after delivery.
     pub(in crate::worker) dir: PathBuf,
     pub(in crate::worker) finished_at: Instant,
+    /// A producer's run killed as its listener reached no attach.
+    pub(in crate::worker) handoff_expired: bool,
 }
 
 /// One NAR chunk as a zstd frame at `off..off+len` in a frames file.
@@ -254,6 +256,7 @@ fn persist_finished(key: &str, (build_id, run): (&str, Option<RunId>), fin: &Fin
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
         extras: fin.extras.clone(),
+        handoff_expired: fin.handoff_expired,
     };
     let tmp = fin.dir.join("state.json.tmp");
     if let Ok(json) = serde_json::to_vec(&state)
@@ -343,6 +346,7 @@ pub(in crate::worker) fn execute_to_finished(
                 extras: vec![],
                 dir: build.dir.clone(),
                 finished_at: Instant::now(),
+                handoff_expired: false,
             }
         })
 }
@@ -358,6 +362,7 @@ fn deliver(
         build_id: build_id.into(),
         run,
         exit_code: fin.exit_code,
+        handoff_expired: fin.handoff_expired,
         usage: Some(fin.usage.into()),
         extras: fin
             .extras

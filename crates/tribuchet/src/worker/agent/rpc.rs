@@ -6,20 +6,21 @@
 //! queue on a backlog nobody accepts).
 
 use std::fs;
+use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Component, Path};
 
-use crate::errors::{Result, err_msg};
 use crate::fsutil::io_ctx;
 
 /// The listener at `basename` in `build_dir`, made by `bind` (as the
 /// build's uid where the agent has a namespace for it), mode 0600.
-pub(super) fn listen(build_dir: &Path, basename: &str) -> Result<OwnedFd> {
+pub(super) fn listen(build_dir: &Path, basename: &str) -> io::Result<OwnedFd> {
     let mut parts = Path::new(basename).components();
     let (Some(Component::Normal(_)), None) = (parts.next(), parts.next()) else {
-        return Err(err_msg(format!("invalid rpc socket name {basename:?}")));
+        let e = format!("invalid rpc socket name {basename:?}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
     };
     let path = build_dir.join(basename);
     let listener = UnixListener::bind(&path).map_err(io_ctx("binding", &path))?;

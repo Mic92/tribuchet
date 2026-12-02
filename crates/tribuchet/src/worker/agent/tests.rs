@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::error::Error as StdError;
 use std::io::ErrorKind;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
@@ -147,7 +149,7 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
 /// worker's.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_producers_listener_reaches_the_worker_only() -> Result<()> {
+fn a_producers_listener_reaches_the_worker_only() -> Result<(), Box<dyn StdError>> {
     const ID: &str = "0123456789abcdef0123456789abcdeb";
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("agent.sock");
@@ -201,5 +203,5 @@ fn a_producers_listener_reaches_the_worker_only() -> Result<()> {
         .filter(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == name))
         .count();
     assert_eq!(ours, 1, "the agent kept a copy of the listener");
-    cleanup(&socket, ID)
+    Ok(cleanup(&socket, ID)?)
 }

@@ -8,7 +8,7 @@ use std::thread;
 
 use super::WorkerCtx;
 use crate::config::WorkerConfig;
-use crate::proto::{BuildAssignment, CLIENT_LIMITS, SystemCaps};
+use crate::proto::{BUILDER_RPC, BuildAssignment, CLIENT_LIMITS, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
 /// builder as in-namespace root (containers, systemd-nspawn).
@@ -22,7 +22,7 @@ pub(super) fn requires_uid_range(a: &BuildAssignment) -> bool {
 /// and recursive-nix under emulation are untested. uid-range needs the
 /// delegated cgroup that spawned agents lack. The builder opens
 /// /dev/kvm as a groupless block uid, so the node must be 0666.
-fn local_features(native: bool, opts: &WorkerConfig) -> Vec<String> {
+fn local_features(native: bool, opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<String> {
     let mut features = vec![
         "nixos-test".to_owned(),
         "benchmark".to_owned(),
@@ -36,6 +36,10 @@ fn local_features(native: bool, opts: &WorkerConfig) -> Vec<String> {
         }
         if opts.spawn_agents == 0 {
             features.push("uid-range".to_owned());
+        }
+        // A producer's listener reaches only an attach on this host.
+        if ctx.handoffs.is_some() {
+            features.push(BUILDER_RPC.to_owned());
         }
     }
     if native && opts.recursive_nix {
@@ -52,8 +56,8 @@ fn kvm_usable(dev: &Path) -> bool {
 /// Per-system capability list for Register; native systems get the
 /// full feature set, emulated ones only the baseline.
 pub(super) fn system_caps(opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<SystemCaps> {
-    let native = local_features(true, opts);
-    let emulated = local_features(false, opts);
+    let native = local_features(true, opts, ctx);
+    let emulated = local_features(false, opts, ctx);
     opts.systems
         .iter()
         .map(|s| SystemCaps {
@@ -99,6 +103,8 @@ pub fn host_system() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -114,8 +120,10 @@ mod tests {
     #[test]
     fn client_limits_are_advertised_for_every_system() {
         let opts: WorkerConfig = toml::from_str("hub = \"x\"").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
         for native in [true, false] {
-            assert!(local_features(native, &opts).contains(&CLIENT_LIMITS.to_owned()));
+            assert!(local_features(native, &opts, &ctx).contains(&CLIENT_LIMITS.to_owned()));
         }
     }
 
@@ -123,14 +131,16 @@ mod tests {
     fn recursive_nix_advertised_only_when_enabled_and_native() {
         let toml =
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
         let off = toml("");
-        assert!(!local_features(true, &off).contains(&"recursive-nix".to_owned()));
-        assert!(!local_features(false, &off).contains(&"recursive-nix".to_owned()));
+        assert!(!local_features(true, &off, &ctx).contains(&"recursive-nix".to_owned()));
+        assert!(!local_features(false, &off, &ctx).contains(&"recursive-nix".to_owned()));
 
         let on = toml("recursive-nix = true");
-        assert!(local_features(true, &on).contains(&"recursive-nix".to_owned()));
+        assert!(local_features(true, &on, &ctx).contains(&"recursive-nix".to_owned()));
         // emulated systems must not inherit the host's recursive-nix
-        assert!(!local_features(false, &on).contains(&"recursive-nix".to_owned()));
+        assert!(!local_features(false, &on, &ctx).contains(&"recursive-nix".to_owned()));
     }
 
     /// MemTotal where the cgroup has no limit (no file, or `max`) or one
@@ -160,5 +170,25 @@ mod tests {
             fs::write(dir.path().join("memory.max"), max).unwrap();
             assert_eq!(memory(), Some(want), "memory.max {max:?}");
         }
+    }
+
+    /// builder-rpc-v0 is advertised where, and only where, the worker
+    /// serves the handoff socket, for its native system.
+    #[test]
+    fn builder_rpc_v0_only_with_the_handoff_socket() {
+        let opts: WorkerConfig =
+            toml::from_str("hub = \"x\"\nsystems = [\"x86_64-linux\", \"aarch64-linux\"]").unwrap();
+        let advertised = |handoff: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.handoffs = handoff.then(Arc::default);
+            c.emulators.insert("aarch64-linux".into(), "/qemu".into());
+            (system_caps(&opts, &ctx).iter())
+                .map(|c| c.features.iter().any(|f| f == BUILDER_RPC))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(advertised(true), [cfg!(target_os = "linux"), false]);
+        assert_eq!(advertised(false), [false, false]);
     }
 }
