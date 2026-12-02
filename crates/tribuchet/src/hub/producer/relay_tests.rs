@@ -4,7 +4,7 @@
 use super::super::super::losses::{self, Dispatch, Run};
 use super::super::super::submit::dedupe_key;
 use super::*;
-use crate::proto::{DECLINE_EXIT_CODE, Need};
+use crate::proto::{BuildResult, DECLINE_EXIT_CODE, Need};
 
 /// A producer's request whose client's Nix says `can_local`.
 fn request(can_local: Option<bool>) -> BuildRequest {
@@ -255,4 +255,36 @@ async fn a_loss_not_relayed_ends_the_run_at_once() {
         !job.replay.relay_started_by(&[5; 16]),
         "the lost run's RelayStarted counted before its requeue"
     );
+}
+
+/// A producer's result saying its listener reached no attach
+/// (handoff_expired) is a loss, not the build's failure: acknowledged,
+/// counted once in transport, its run gone, and the build requeued. Its
+/// worker back takes it fresh with no further charge.
+#[tokio::test(start_paused = true)]
+async fn an_expired_handoff_is_a_transport_loss_and_requeued() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let _keep = worker(&state);
+    let w1 = worker(&state);
+    let (_tx, _events) = submit_open(&state, producer_request()).await;
+    let job = state.take_job(&serving_caps(), w1.id).await.unwrap();
+    let result = worker_message::Msg::Result(BuildResult {
+        build_id: job.id.clone(),
+        exit_code: 1,
+        handoff_expired: true,
+        ..BuildResult::default()
+    });
+    let said = vec![started(&job), result];
+    let sent = dispatch(&state, job, w1, said).await;
+    let acked = sent
+        .iter()
+        .any(|m| matches!(m, hub_message::Msg::ResultAck(_)));
+    assert!(acked, "the result was not acknowledged");
+    let back = worker(&state);
+    state.held.lock().unwrap().insert(back.id, HashSet::new());
+    let job = state.take_job(&serving_caps(), back.id).await;
+    assert!(job.is_some(), "not requeued");
+    let job = losses::settle(&state, job.unwrap(), "w1", false).await;
+    let counted = job.map(|j| (j.attempts, j.transport_losses));
+    assert_eq!(counted, Some((0, 1)), "the losses counted");
 }

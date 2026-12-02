@@ -191,6 +191,11 @@ pub(super) async fn run_job(
                     let of = &Of::new(job);
                     state.record.result(&state.used, req, res.exit_code, u, of);
                 }
+                if res.handoff_expired {
+                    dispatch.expired = true;
+                    ack_result(out_tx, job).await;
+                    return Err(Error::HandoffExpired);
+                }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }

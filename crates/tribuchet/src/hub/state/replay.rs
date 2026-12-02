@@ -55,6 +55,8 @@ struct ReplayInner {
     done: bool,
     /// Its answer was decided (`decide`): no client joins.
     closed: bool,
+    /// The place in `events` of the latest fresh RelayReady.
+    last_fresh: Option<usize>,
 }
 
 /// A client listening, and whether its own Nix can build the key
@@ -104,6 +106,9 @@ impl Replay {
             return;
         }
         inner.bytes += sz;
+        if matches!(&ev.event, Some(attach_event::Event::RelayReady(r)) if r.fresh) {
+            inner.last_fresh = Some(inner.events.len());
+        }
         inner.events.push(ev);
     }
 
@@ -141,8 +146,15 @@ impl Replay {
         // Enough capacity for the whole backlog plus live slack (and
         // one error slot), so the snapshot below cannot drop events.
         let (tx, rx) = mpsc::channel(inner.events.len() + SUB_CHANNEL_SLACK);
-        for ev in &inner.events {
-            let _ = tx.try_send(Ok(ev.clone()));
+        for (i, ev) in inner.events.iter().enumerate() {
+            // A producer's attach reconnecting: none of a run a fresh
+            // start replaced. The latest fresh start's and each resume
+            // after go as published: attach keeps a listener it holds.
+            let replaced = matches!(ev.event, Some(attach_event::Event::RelayReady(_)))
+                && inner.last_fresh.is_some_and(|f| i < f);
+            if !replaced {
+                let _ = tx.try_send(Ok(ev.clone()));
+            }
         }
         if inner.done {
             // Finished without a verdict in the backlog (e.g. the job
@@ -254,6 +266,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::proto::RelayReady;
 
     #[tokio::test(start_paused = true)]
     async fn slow_subscriber_paces_publish() {
@@ -293,5 +306,37 @@ mod tests {
             decided.join(true).await.is_none(),
             "joined after its answer"
         );
+    }
+
+    /// A producer's attach that joins again (reconnecting) is told only
+    /// the latest fresh start's RelayReady and each resume's after it:
+    /// none of a run a fresh start replaced. Other events go as published.
+    #[tokio::test]
+    async fn a_rejoining_client_gets_no_relay_ready_of_a_replaced_run() {
+        let ready = |t: u8, fresh| {
+            let handoff_token = vec![t; 16];
+            attach_event::Event::RelayReady(RelayReady {
+                handoff_token,
+                fresh,
+            })
+        };
+        let replay = Replay::default();
+        let published = [
+            ready(1, true),
+            ready(2, false),
+            attach_event::Event::Log(b"x".to_vec()),
+            ready(3, true),
+            ready(4, false),
+        ];
+        for ev in published.clone() {
+            replay.publish(ev).await;
+        }
+        let mut rx = replay.join(true).await.expect("turned away");
+        let mut told = Vec::new();
+        while let Ok(Ok(ev)) = rx.try_recv() {
+            told.extend(ev.event);
+        }
+        let want = published[2..].to_vec();
+        assert_eq!(told, want, "a rejoining client's backlog");
     }
 }

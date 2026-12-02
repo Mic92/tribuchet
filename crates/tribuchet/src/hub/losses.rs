@@ -27,6 +27,10 @@ pub(super) enum Run {
 
 /// What one dispatch established about the build's run.
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, each set once"
+)]
 pub(super) struct Dispatch {
     /// The assignment went out to the worker.
     pub(super) sent: bool,
@@ -38,6 +42,9 @@ pub(super) struct Dispatch {
     pub(super) reached: Run,
     /// The worker said it holds a run of the build already (Resumed).
     pub(super) resumed: bool,
+    /// A producer's run ended as no attach fetched its listener
+    /// (handoff_expired): how its dispatch moved it, not what it does.
+    pub(super) expired: bool,
 }
 
 impl Dispatch {
@@ -109,10 +116,15 @@ pub(super) async fn lost(
         job = producer::lost_relayed(state, job, "gone").await?;
     }
     // A run started here may go on, or ended without an outcome: the
-    // next dispatch settles which.
-    let pending = run == Run::Started && dispatch.reached == Run::Started && !dispatch.resumed;
+    // next dispatch settles which. A producer's listener that reached no
+    // attach is charged now, as transport: how it was moved, not what
+    // it does.
+    let pending = !dispatch.expired
+        && run == Run::Started
+        && dispatch.reached == Run::Started
+        && !dispatch.resumed;
     if !pending {
-        job = charge(state, job, !ended).await?;
+        job = charge(state, job, dispatch.expired || !ended).await?;
     }
     let charged = !pending;
     // One its worker no longer has is settled here: the next dispatch

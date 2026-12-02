@@ -535,8 +535,9 @@ async fn supervise_job(
         return;
     };
     // A worker that no longer lists a build it resumed lost it as much
-    // as one whose session died, though the session lives on.
-    let gone = matches!(err, Error::Unlisted);
+    // as one whose session died, though the session lives on; so did
+    // one whose producer's listener reached no attach.
+    let gone = matches!(err, Error::Unlisted | Error::HandoffExpired);
     if matches!(err, Error::Relayed) {
         // A fresh run of a relayed producer: stopped before it staged.
         cancel(&out_tx, &job).await;
