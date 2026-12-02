@@ -34,6 +34,14 @@ message WorkerMessage {
   }
 }
 
+// A run: one assignment of a build to a worker, numbered by the hub
+// after every run an earlier hub process numbered (epoch). Unset from
+// peers predating it.
+message RunId {
+  uint64 epoch = 1;
+  uint64 seq = 2;
+}
+
 message Resumed {
   string build_id = 1;
 }
@@ -162,6 +170,7 @@ message BuildAssignment {
   repeated Manifest inputs = 11;
   repeated string required_features = 12;
   bool local_networking = 13;
+  RunId run = 17;
 }
 
 message TmpDirArchive {

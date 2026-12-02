@@ -32,6 +32,7 @@ mod metrics;
 mod placement;
 mod record;
 mod relay;
+mod runs;
 #[cfg(test)]
 mod semantics;
 mod serve;

@@ -66,6 +66,7 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            run: Some(state.runs.next()),
         }),
     )
     .await?;

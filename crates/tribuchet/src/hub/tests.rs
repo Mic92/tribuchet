@@ -270,3 +270,22 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
 }
+
+/// Each dispatch is a run of its own: its assignment names a run id no
+/// assignment had before.
+#[tokio::test(start_paused = true)]
+async fn each_assignment_is_a_run_of_its_own() {
+    let mut s = session(queued(2), &[]).await;
+    s.to_hub.send(request_job(2, Some(0))).await.unwrap();
+    let mut runs = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(QUIET, s.from_hub.recv()).await {
+        if let Ok(HubMessage {
+            msg: Some(hub_message::Msg::Assignment(a)),
+        }) = m
+        {
+            runs.push(a.run.expect("an assignment names its run"));
+        }
+    }
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_ne!(runs[0], runs[1], "one run id for two dispatches");
+}

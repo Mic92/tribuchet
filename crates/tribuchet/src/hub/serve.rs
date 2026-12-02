@@ -19,10 +19,11 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
 use super::chunkcache::ChunkCache;
 use super::metrics;
+use super::runs::Runs;
 use super::state::HubState;
 use super::submit::AttachSvc;
 use super::{PeerAuth, WorkerSvc};
-use crate::config::{Auth, HubConfig, default_chunk_cache_dir, default_record};
+use crate::config::{Auth, HubConfig, NixConfig, default_chunk_cache_dir, default_record};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::worker_hub_server::WorkerHubServer;
@@ -139,14 +140,9 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
     let config_dir = cfg.config_dir.as_path();
     let chunks = open_chunk_cache(&cfg)?;
 
-    let state = Arc::new(HubState::new(
-        Duration::from_secs(cfg.worker_grace_secs),
-        cfg.nix_config.clone(),
-        chunks,
-    ));
-    // What the hub learned is the build record's fold, before it serves.
     let record = cfg.placement.record.clone().unwrap_or_else(default_record);
-    state.record.open(&record, &state.used);
+    let grace = Duration::from_secs(cfg.worker_grace_secs);
+    let state = open_state(grace, cfg.nix_config.clone(), chunks, &record);
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 
@@ -258,4 +254,41 @@ fn open_chunk_cache(cfg: &HubConfig) -> Result<Arc<ChunkCache>> {
     let cache = ChunkCache::open(dir.clone(), cfg.chunk_cache_bytes)
         .map_err(io_ctx("opening chunk cache", &dir))?;
     Ok(Arc::new(cache))
+}
+
+/// The hub's state as it starts serving: what it learned is the build
+/// record's fold, and its runs are numbered past every run a hub before
+/// it numbered, the epoch kept beside the record: both are its state.
+fn open_state(
+    grace: Duration,
+    nix_config: Option<NixConfig>,
+    chunks: Arc<ChunkCache>,
+    record: &Path,
+) -> Arc<HubState> {
+    let mut state = HubState::new(grace, nix_config, chunks);
+    state.runs = Runs::open(&record.with_file_name("run-epoch"));
+    let state = Arc::new(state);
+    state.record.open(record, &state.used);
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hub started again on the same state numbers its runs after
+    /// every run the hub before it numbered.
+    #[tokio::test]
+    async fn a_hub_started_again_numbers_runs_past_the_last_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record.sqlite");
+        let mut epochs = Vec::new();
+        for n in 0..2 {
+            let chunks = ChunkCache::open(dir.path().join(format!("chunks{n}")), 1 << 20);
+            let state = open_state(Duration::ZERO, None, Arc::new(chunks.unwrap()), &record);
+            epochs.push(state.runs.next().epoch);
+            state.record.stop().await;
+        }
+        assert!(epochs[1] > epochs[0], "epochs {epochs:?}");
+    }
 }
