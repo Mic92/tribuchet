@@ -146,6 +146,14 @@
             }
           );
 
+          nixos-test-daemon = pkgs.testers.runNixOSTest (
+            import ./nix/test.nix {
+              tribuchet = self.packages.x86_64-linux.default;
+              nixosModule = self.nixosModules.default;
+              phase = "daemon";
+            }
+          );
+
           nixos-test-container = pkgs.testers.runNixOSTest (
             import ./nix/container-test.nix {
               tribuchet = self.packages.x86_64-linux.default;
