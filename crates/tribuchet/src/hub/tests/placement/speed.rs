@@ -51,6 +51,24 @@ fn a_worker_never_compared_has_no_factor() {
     assert_eq!(used.speed("b"), None, "a run not quiet, or without a name");
 }
 
+/// A run its worker's kernel OOM-killed did not finish, though it
+/// exited 0: it compares no workers and keeps no seconds.
+#[test]
+fn an_oom_killed_run_teaches_no_speed() {
+    let used = Used::default();
+    let killed = BuildUsage {
+        oom_killed: true,
+        ..took(40_000)
+    };
+    run(&used, "lib-1", "a", 10_000);
+    run(&used, "lib-1", "b", 20_000);
+    assert!(used.speed("b").is_some(), "a finished run compared nothing");
+    used.ran(&named("lib-1"), Some(&killed), "c", true);
+    assert_eq!(used.speed("c"), None, "an OOM-killed run compared");
+    used.ran(&named("solo-1"), Some(&killed), "c", false);
+    assert_eq!(used.secs(&named("solo-1")), None, "an OOM-killed run kept");
+}
+
 /// One comparison of 10 s against 20 s, ln 2, counts as BOUND, 0.5,
 /// aged at once by its own two parts, 0.999 in all, and the prior
 /// holds it back: each ln factor is 0.4995 / (1.998 + 1.17). The fit

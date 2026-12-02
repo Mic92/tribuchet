@@ -84,7 +84,9 @@ impl Used {
             return;
         };
         self.learn(req, usage);
-        let (Some(key), true) = (key(req), usage.wall_ms > 0) else {
+        // One its worker's kernel OOM-killed did not finish, though it
+        // exited 0: it teaches no running time.
+        let (Some(key), true) = (key(req), usage.wall_ms > 0 && !usage.oom_killed) else {
             return;
         };
         let secs = Duration::from_millis(usage.wall_ms).as_secs_f64();
