@@ -45,6 +45,8 @@ fn job(n: usize, chunks: usize) -> Job {
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
+        loss: None,
         queued_at: Instant::now(),
     }
 }

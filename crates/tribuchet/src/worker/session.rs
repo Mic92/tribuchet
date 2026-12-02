@@ -351,14 +351,16 @@ async fn handle_assignment(
 ) -> Result<Option<String>> {
     // A key we already hold means a hub (likely freshly restarted)
     // re-dispatched a build we run or have finished: adopt the new
-    // build_id and deliver the result instead of building again.
-    // Resumed has its room first, so that the result cannot pass it.
+    // build_id and deliver the result when there is one, instead of
+    // building again. Resumed has its room first, so that the result
+    // cannot pass it.
     let room = out_tx.reserve().await;
     let room = room.map_err(|_| err_msg("hub connection lost"))?;
-    if ctx.adopt_assignment(&a, out_tx) {
+    if let Some(finished) = ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
         room.send(msg(worker_message::Msg::Resumed(Resumed {
             build_id: a.build_id.clone(),
+            finished,
         })));
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key));

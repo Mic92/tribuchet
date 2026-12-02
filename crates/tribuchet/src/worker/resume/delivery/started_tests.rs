@@ -46,3 +46,34 @@ fn the_run_happens_when_the_session_is_gone() {
     drop(out_rx);
     assert!(start_run("b1", &out_tx, || true));
 }
+
+/// A build assigned again by key is adopted, saying whether its run has
+/// finished; one not held is not.
+#[test]
+fn an_adoption_says_whether_the_run_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let a = BuildAssignment {
+        build_id: "b2".into(),
+        dedupe_key: "k".into(),
+        ..Default::default()
+    };
+    assert_eq!(ctx.adopt_assignment(&a, &out_tx), None);
+    let fin = FinishedBuild {
+        exit_code: 0,
+        usage: Usage::default(),
+        error: String::new(),
+        outputs: vec![],
+        extras: vec![],
+        dir: dir.path().into(),
+        finished_at: Instant::now(),
+    };
+    for finished in [None, Some(fin)] {
+        let done = finished.is_some();
+        ResumableBuild::insert(&ctx, "k".into(), "b1".into(), dir.path().into(), finished);
+        assert_eq!(ctx.adopt_assignment(&a, &out_tx), Some(done));
+    }
+    // Gone from the registry, the log tailer stops.
+    ctx.resumable.lock().unwrap().clear();
+}
