@@ -44,6 +44,8 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
     /// The session's channel for chunk frames and tmp dirs.
     pub(super) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
@@ -53,6 +55,7 @@ impl WorkerSession {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            worker: String::new(),
             bulk,
         }
     }

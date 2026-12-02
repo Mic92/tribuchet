@@ -22,6 +22,8 @@ fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
     }
 }
 
+mod dispatch_line;
+
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
         id: format!("{n:032x}"),

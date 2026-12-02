@@ -32,12 +32,14 @@ use crate::proto::{
     worker_message,
 };
 
+mod caps;
 mod chunkcache;
 mod link;
 #[cfg(test)]
 mod loss_tests;
 mod losses;
 mod metrics;
+mod naming;
 mod placement;
 mod producer;
 mod record;
@@ -53,6 +55,7 @@ mod testlog;
 pub use serve::run;
 
 use crate::errors::{Error, Result, chain};
+use caps::CapsGuard;
 use link::{Half, Pending, beat, route_bulk};
 use losses::{Dispatch, count, give_up};
 use metrics::Metrics;
@@ -88,47 +91,6 @@ struct WorkerSvc {
     state: Arc<HubState>,
     auth: Arc<PeerAuth>,
     pending: Pending,
-}
-
-/// Registers the worker's capabilities while alive; removes them on
-/// drop so admission control tracks actual capacity.
-struct CapsGuard {
-    state: Arc<HubState>,
-    id: u64,
-    caps: WorkerCaps,
-    room: Arc<Room>,
-}
-
-impl CapsGuard {
-    fn new(state: Arc<HubState>, caps: WorkerCaps, room: Room) -> Self {
-        let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        state.worker_caps.lock().unwrap().insert(id, caps.clone());
-        let room = Arc::new(room);
-        state.rooms.lock().unwrap().insert(id, room.clone());
-        // Wake submissions waiting for a capable worker to appear.
-        state.caps_changed.notify_waiters();
-        state.regen_nix_config();
-        Self {
-            state,
-            id,
-            caps,
-            room,
-        }
-    }
-}
-
-impl Drop for CapsGuard {
-    fn drop(&mut self) {
-        self.state.worker_caps.lock().unwrap().remove(&self.id);
-        self.state.rooms.lock().unwrap().remove(&self.id);
-        wake_all(&self.state.rooms);
-        self.state.held.lock().unwrap().remove(&self.id);
-        self.state.listed.lock().unwrap().remove(&self.id);
-        self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
-    }
 }
 
 /// What a build's Inbox is fed by: control, never waited on, and output
@@ -205,8 +167,12 @@ impl Router {
 /// What the hub may still send one worker session. The worker alone
 /// decides its capacity; the hub only takes off the assignments it sent
 /// that a declaration had not counted yet.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Admission {
+    /// The worker's last declaration as it was sent, for the log and
+    /// the record.
+    capacity: u32,
+    assignments: Option<u64>,
     /// Left of the worker's last declaration.
     free: u32,
     /// Builds handed to this session, each sent as one assignment.
@@ -214,9 +180,6 @@ struct Admission {
     /// The one build `free` held beyond the worker's free slots at its
     /// last declaration. A worker that does not tell them has none.
     lookahead: Option<u32>,
-    /// The last declaration's capacity and assignments, for the record.
-    capacity: u32,
-    assignments: Option<u64>,
 }
 
 impl Admission {
@@ -237,6 +200,8 @@ impl Admission {
     /// A worker predating `assignments` sends none and its value
     /// stands as is, as before.
     fn declare(&mut self, r: &RequestJob) {
+        self.capacity = r.capacity;
+        self.assignments = r.assignments;
         let unseen = r
             .assignments
             .map_or(0, |seen| self.sent.saturating_sub(seen));
@@ -244,7 +209,6 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
         self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
-        (self.capacity, self.assignments) = (r.capacity, r.assignments);
     }
 
     /// Build slots with no build in them or on its way to them.
@@ -440,10 +404,14 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         worker_id,
     ));
     let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone()));
-    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk_tx)));
+    let mut sess = WorkerSession::new(chunkio::Bulk(bulk_tx));
+    sess.worker.clone_from(&register.worker_name);
+    let sess = Arc::new(sess);
 
     'outer: loop {
-        let (job, resumed) = loop {
+        // With the build: whether the worker holds it already, and the
+        // session's admission as this build was counted.
+        let (job, resumed, admitted) = loop {
             if out_tx.is_closed() || route.is_finished() || bulk.is_finished() {
                 break 'outer;
             }
@@ -453,8 +421,9 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 let Some(job) = losses::settle(&state, job, name, true).await else {
                     continue;
                 };
-                admission.lock().unwrap().sent += 1;
-                break (job, true);
+                let mut a = admission.lock().unwrap();
+                a.sent += 1;
+                break (job, true, *a);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -466,7 +435,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break (job, false);
+                break (job, false, *a);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -481,6 +450,12 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            drv = naming::drv_name(&job.req).unwrap_or_default(),
+            resumed,
+            capacity = admitted.capacity,
+            assignments = admitted.assignments,
+            free = admitted.free,
+            sent = admitted.sent,
             "dispatching build"
         );
         let expect = state.used.expect(&job.req);
