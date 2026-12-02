@@ -19,7 +19,8 @@ message WorkerMessage {
     // Output chunks answering the hub's Need, then one eof.
     ChunkFrame chunk = 5;
     // Worker-side admission: how many more assignments the worker
-    // accepts right now. Level-triggered: each one replaces the last.
+    // accepts right now. Level-triggered: each one replaces the last,
+    // less the assignments sent that it had not seen yet.
     RequestJob request_job = 6;
     // Answer to a BuildAssignment whose dedupe_key matches a build the
     // worker already runs (or has finished but not delivered): the hub
@@ -39,6 +40,13 @@ message Resumed {
 
 message RequestJob {
   uint32 capacity = 1;
+  // Assignments this session had received when the worker counted
+  // `capacity`. The hub takes off the ones it sent since. Unset by
+  // workers predating the field.
+  optional uint64 assignments = 2;
+  // Build slots with no build in them, without the one lookahead that
+  // `capacity` adds. Unset by workers predating the field.
+  optional uint32 free_slots = 3;
 }
 
 message HubMessage {
@@ -121,6 +129,13 @@ message Register {
   // Advisory capacity, summed across workers to size the max-jobs of
   // the generated nix.conf fragment. Not the RequestJob dispatch path.
   uint32 max_jobs = 4;
+  // What the worker's builds share: its CPUs (affinity and quota), and
+  // bytes of memory (MemTotal, or a container's lower memory limit).
+  // Unset where the worker cannot tell, and by workers older than the
+  // fields. Logged at registration. The hub weighs both where it
+  // places a build.
+  optional uint32 cores = 5;
+  optional uint64 build_memory = 6;
 }
 
 message Heartbeat {
@@ -141,12 +156,16 @@ message BuildAssignment {
   string tmp_dir_in_sandbox = 7; // "/build"
   string store_dir = 8; // "/nix/store"
   bool fixed_output = 9; // grants network inside the sandbox
-  // Hash of the full BuildRequest; stable across hub restarts, unlike
-  // build_id. Keys the worker's resume bookkeeping.
+  // Hash of the BuildRequest but its limits; stable across hub restarts,
+  // unlike build_id. Keys the worker's resume bookkeeping.
   string dedupe_key = 10;
   repeated Manifest inputs = 11;
   repeated string required_features = 12;
   bool local_networking = 13;
+  // BuildRequest's limits. The worker takes the lesser of each and its
+  // own; 0 (none, or from hubs predating the fields) leaves its own.
+  uint64 timeout_secs = 14;
+  uint64 max_silent_secs = 15;
 }
 
 message TmpDirArchive {
@@ -205,6 +224,9 @@ message BuildUsage {
   // censored when oom_killed.
   uint64 peak_memory_bytes = 3;
   bool oom_killed = 4;
+  // Of wall_ms, the milliseconds the build was frozen, by the worker's
+  // CPU arbiter or from outside. 0 when not frozen, and when unknown.
+  uint64 frozen_ms = 5;
 }
 
 // Local service between `tribuchet attach` and the hub, served on a unix
@@ -246,6 +268,11 @@ message BuildRequest {
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
+  // Nix's timeout and max-silent-time for the build, from build.json; 0
+  // is none. The worker counts them in the build's running time, not in
+  // the time it waits for a worker.
+  uint64 timeout_secs = 12;
+  uint64 max_silent_secs = 13;
 }
 
 message AttachEvent {
