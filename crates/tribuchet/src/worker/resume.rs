@@ -18,7 +18,7 @@ use crate::errors::chain;
 use crate::fsutil::io_ctx;
 
 pub(super) use delivery::{
-    FinishedBuild, OutChunk, PackedExtra, PackedOutput, ResumableBuild, Usage, ack_delivery,
+    FinishedBuild, OutChunk, PackedOutput, ResumableBuild, Usage, ack_delivery,
     execute_to_finished, record_finished, serve_chunks, spawn_resumable_reaper, try_deliver,
 };
 
@@ -43,7 +43,6 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                 usage,
                 error,
                 outputs,
-                extras,
             }) => {
                 tracing::info!(id = build_id, "adopted finished build awaiting delivery");
                 let fin = FinishedBuild {
@@ -51,7 +50,6 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     usage,
                     error,
                     outputs,
-                    extras,
                     dir: dir.clone(),
                     finished_at: Instant::now(),
                 };
@@ -202,8 +200,6 @@ pub(super) enum BuildState {
         usage: Usage,
         error: String,
         outputs: Vec<PackedOutput>,
-        #[serde(default)]
-        extras: Vec<PackedExtra>,
     },
 }
 
@@ -269,7 +265,6 @@ mod tests {
             usage: u,
             error: String::new(),
             outputs: vec![],
-            extras: vec![],
         };
         let json = serde_json::to_string(&st).unwrap();
         let Ok(BuildState::Finished { usage, .. }) = serde_json::from_str(&json) else {

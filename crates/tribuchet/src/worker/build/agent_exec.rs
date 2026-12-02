@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
+use super::{ActiveBuild, pack_outputs, unix_now};
 use crate::errors::chain;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
@@ -63,22 +63,18 @@ impl ActiveBuild {
         let spec = sandbox::SandboxSpec {
             outputs: self.assignment.outputs.values().cloned().collect(),
             store_inputs: self.input_list(),
-            recursive_nix: self.recursive_nix(),
             ..sandbox::SandboxSpec::default()
         };
         let deadline = Instant::now() + Duration::from_mins(10);
-        let packed = tokio::runtime::Handle::current()
-            .block_on(pack_outputs_and_extras(&self.dir, &spec, None, deadline));
-        let (exit_code, error, outputs, extras) = match packed {
-            Ok((o, e)) => (0, String::new(), o, e),
-            Err(e) => (1, chain(&e), vec![], vec![]),
+        let (exit_code, error, outputs) = match pack_outputs(&self.dir, &spec, None, deadline) {
+            Ok(o) => (0, String::new(), o),
+            Err(e) => (1, chain(&e), vec![]),
         };
         FinishedBuild {
             exit_code,
             usage: Usage::default(),
             error,
             outputs,
-            extras,
             dir: self.dir.clone(),
             finished_at: Instant::now(),
         }
@@ -112,7 +108,6 @@ impl ActiveBuild {
             sandbox::SandboxSpec {
                 outputs: outputs.clone(),
                 store_inputs: self.input_list(),
-                recursive_nix: self.recursive_nix(),
                 ..sandbox::SandboxSpec::default()
             },
         );
@@ -201,15 +196,6 @@ impl ActiveBuild {
     /// The Linux sandbox spec sent with the StartRequest. The agent
     /// fills in its scratch paths, user namespace and uid block before
     /// spawning the setup stage with it.
-    fn recursive_nix(&self) -> bool {
-        self.ctx.recursive_nix
-            && self
-                .assignment
-                .required_features
-                .iter()
-                .any(|f| f == "recursive-nix")
-    }
-
     #[cfg(target_os = "linux")]
     fn build_spec(&self) -> Result<sandbox::SandboxSpec> {
         let a = &self.assignment;
@@ -226,8 +212,6 @@ impl ActiveBuild {
                 emulator: self.ctx.emulators.get(&a.system).map(PathBuf::as_path),
                 net_isolation: self.ctx.fod_isolation,
                 net_policy: self.ctx.fod_network.clone(),
-                recursive_nix: self.recursive_nix(),
-                nix_daemon_socket: None,
             },
         )?;
         tracing::info!(
@@ -284,8 +268,8 @@ pub(in crate::worker) fn supervise_agent(
         }
     };
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
-    let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
-        (1, reason, vec![], vec![])
+    let (exit_code, error, outputs) = if let Some(reason) = aborted {
+        (1, reason, vec![])
     } else if code != 0 {
         // A Linux setup-stage failure leaves its message under the
         // sandbox root; a plain builder failure leaves none.
@@ -293,7 +277,7 @@ pub(in crate::worker) fn supervise_agent(
         let detail = sandbox::setup_error_detail(&st.spec).unwrap_or_default();
         #[cfg(target_os = "macos")]
         let detail = String::new();
-        (code, detail, vec![], vec![])
+        (code, detail, vec![])
     } else {
         // Finish makes the outputs (at their real store paths on
         // macOS, under the sandbox root on Linux) readable for
@@ -302,13 +286,10 @@ pub(in crate::worker) fn supervise_agent(
         let deadline = Instant::now() + remaining.max(Duration::from_mins(10));
         let packed = agents::finish(socket, &st.build_id)
             .map_err(err_ctx("finishing the build on its agent"))
-            .and_then(|()| {
-                tokio::runtime::Handle::current()
-                    .block_on(pack_outputs_and_extras(&dir, &st.spec, None, deadline))
-            });
+            .and_then(|()| pack_outputs(&dir, &st.spec, None, deadline));
         match packed {
-            Ok((o, e)) => (0, String::new(), o, e),
-            Err(e) => (1, chain(&e), vec![], vec![]),
+            Ok(o) => (0, String::new(), o),
+            Err(e) => (1, chain(&e), vec![]),
         }
     };
     // The agent removes its scratch dir and the scratch outputs
@@ -323,7 +304,6 @@ pub(in crate::worker) fn supervise_agent(
         usage,
         error,
         outputs,
-        extras,
         dir,
         finished_at: Instant::now(),
     }
