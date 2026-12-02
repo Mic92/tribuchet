@@ -399,6 +399,27 @@ in
           assertion = config.users.groups.${hub.socketGroup}.gid or null != null;
           message = "the hub's socketGroup ${hub.socketGroup} needs a fixed gid for the handoff socket.";
         }
+        (
+          let
+            socket = toString worker.handoffSocket;
+          in
+          {
+            # systemd normalises the directory; the check below compares strings
+            assertion = builtins.match ".*(//.*|/\\.\\.?(/.*)?|/)" socket == null;
+            message = "services.tribuchet-worker.handoffSocket ${socket} must be in normal form: no //, no . or .. component, no trailing /.";
+          }
+        )
+        (
+          let
+            own = dirOf (toString worker.handoffSocket);
+            hubs = "/run/${config.systemd.services.tribuchet-hub.serviceConfig.RuntimeDirectory or ""}";
+          in
+          {
+            # the worker's RuntimeDirectory is removed when it stops
+            assertion = own != hubs;
+            message = "services.tribuchet-worker.handoffSocket's directory ${own} is the hub's RuntimeDirectory ${hubs}, which would be removed with the worker.";
+          }
+        )
       ];
       # The handoff socket's directory, and the group it is given to.
       systemd.services.tribuchet-worker.serviceConfig = {

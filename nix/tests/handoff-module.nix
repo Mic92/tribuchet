@@ -49,6 +49,9 @@ let
     services.tribuchet-worker.handoffSocket = "/var/lib/handoff.sock";
   };
   unset = system { };
+  shared = system { services.tribuchet-worker.handoffSocket = "/run/tribuchet/handoff.sock"; };
+  doubled = system { services.tribuchet-worker.handoffSocket = "/run/tribuchet//handoff.sock"; };
+  dotted = system { services.tribuchet-worker.handoffSocket = "/run/tribuchet/./handoff.sock"; };
   unit = good.systemd.services.tribuchet-worker.serviceConfig;
   unsetUnit = unset.systemd.services.tribuchet-worker.serviceConfig;
 in
@@ -62,6 +65,9 @@ pkgs.runCommand "tribuchet-handoff-module"
     groups = toString (unit.SupplementaryGroups or [ ]);
     goodFailed = toString (failed good);
     badFailed = toString (failed bad);
+    sharedFailed = toString (failed shared);
+    doubledFailed = toString (failed doubled);
+    dottedFailed = toString (failed dotted);
     # without the option: nothing of it in worker.toml, attach or the unit
     unsetWorker = unset.environment.etc."tribuchet/worker.toml".source;
     unsetAttach = unset.services.tribuchet-hub.settings.nix-config.attach-program;
@@ -93,6 +99,9 @@ pkgs.runCommand "tribuchet-handoff-module"
     [ -z "$goodFailed" ] || fail "a socket under /run/ is refused: $goodFailed"
     case "$badFailed" in *"must be under /run/"*) ;; *) fail "a socket outside /run/ is not refused" ;; esac
     case "$badFailed" in *"needs a fixed gid"*) ;; *) fail "a group without a fixed gid is not refused" ;; esac
+    case "$sharedFailed" in *"the hub's RuntimeDirectory /run/tribuchet"*) ;; *) fail "a socket in the hub's RuntimeDirectory is not refused" ;; esac
+    case "$doubledFailed" in *"handoffSocket /run/tribuchet//handoff.sock must be in normal form"*) ;; *) fail "a socket path with // is not refused" ;; esac
+    case "$dottedFailed" in *"handoffSocket /run/tribuchet/./handoff.sock must be in normal form"*) ;; *) fail "a socket path with /./ is not refused" ;; esac
     ! grep -q handoff $unsetWorker || fail "worker.toml names handoff without the option"
     ! grep -q handoff $unsetAttach || fail "attach names handoff without the option"
     [ -z "$unsetUnit" ] || fail "the worker unit sets $unsetUnit without the option"
