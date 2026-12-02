@@ -13,6 +13,7 @@ use crate::worker::{WorkerCtx, agent, sandbox, unix_now};
 
 #[cfg(target_os = "linux")]
 mod full_queue;
+mod start;
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -92,7 +93,8 @@ fn agent_runs_a_build_end_to_end() -> Result<()> {
         .create(true)
         .append(true)
         .open(&log_path)?;
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
+    let pack = fs::File::open(&pack_path)?;
+    let build = AgentBuild::start(&socket, &req, &pack, &log_w, None)?;
     assert!(build.pid > 0);
     let exit = build.wait_exit()?;
     assert_eq!(exit.exit_code, 0);
@@ -124,7 +126,7 @@ fn an_adopted_lease_has_no_bound() {
     let req = start_request(build_id, "true".into(), vec![]);
     let pack = fs::File::open(&pack_path).unwrap();
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
-    let started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    let started = AgentBuild::start(&socket, &req, &pack, &log, None).unwrap();
     let sends = started.conn.write_timeout().unwrap();
     assert_eq!(
         sends, None,
@@ -158,13 +160,13 @@ fn start_skips_unreachable_agents() -> Result<()> {
     let req = start_request(build_id, "true".into(), vec![]);
     let pack = fs::File::open(&pack_path)?;
     let log = fs::File::create(dir.path().join("build.log"))?;
-    let (socket, build) = pool.start(&req, &pack, &log, || false, || {})?;
+    let (socket, build) = pool.start(&req, &pack, &log, None, || false, || {})?;
     assert_eq!(socket, live);
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert_eq!(pool.down_sockets(), vec![dead, stale, missing]);
     assert_eq!(pool.usable(), 1);
     pool.release(live.clone());
-    let busy = pool.start(&req, &pack, &log, || false, || {});
+    let busy = pool.start(&req, &pack, &log, None, || false, || {});
     assert!(busy.is_err());
     assert_eq!(pool.usable(), 1);
     cleanup(&live, build_id, None)
@@ -182,12 +184,12 @@ fn start_waits_for_an_agent() -> Result<()> {
     let req = start_request(build_id, "true".into(), vec![]);
     let pack = fs::File::open(&pack_path)?;
     let log = fs::File::create(dir.path().join("build.log"))?;
-    let Err(e) = pool.start(&req, &pack, &log, || true, || {}) else {
+    let Err(e) = pool.start(&req, &pack, &log, None, || true, || {}) else {
         panic!("started on an unreachable agent");
     };
     assert_eq!(chain(&e), "build cancelled");
     thread::scope(|s| {
-        let started = s.spawn(|| pool.start(&req, &pack, &log, || false, || {}));
+        let started = s.spawn(|| pool.start(&req, &pack, &log, None, || false, || {}));
         thread::sleep(Duration::from_millis(1500));
         assert!(!started.is_finished(), "the build did not wait");
         spawn_agent(&socket, dir.path().join("down"))?;
@@ -322,7 +324,7 @@ fn a_killed_build_that_never_exits_fails() {
         let pack = fs::File::create(dir.path().join("pack")).unwrap();
         let log = fs::File::create(dir.path().join("build.log")).unwrap();
         let req = start_request("b1", "true".into(), vec![]);
-        let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+        let build = AgentBuild::start(&socket, &req, &pack, &log, None).unwrap();
         // Read as an adopted build's state is; its deadline has passed.
         let st: ResumeState = serde_json::from_value(serde_json::json!({
             "dedupe_key": "key-b1",
@@ -391,7 +393,7 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();
     let (leased, build) = ctx
         .agents
-        .start(&req, &pack, &log, || false, || {})
+        .start(&req, &pack, &log, None, || false, || {})
         .unwrap();
     let st: ResumeState = serde_json::from_value(serde_json::json!({
         "dedupe_key": "key-b1",
@@ -411,7 +413,7 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
         .recv_timeout(Duration::from_secs(30))
         .expect("the build is still supervised after 30 s");
     assert_eq!(fin.exit_code, 1, "{}", fin.error);
-    let next = ctx.agents.start(&req, &pack, &log, || true, || {});
+    let next = ctx.agents.start(&req, &pack, &log, None, || true, || {});
     next.is_ok()
 }
 
@@ -487,7 +489,8 @@ fn seatbelt_profile_confines_the_builder() -> Result<()> {
         .create(true)
         .append(true)
         .open(dir_path.join("build.log"))?;
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
+    let pack = fs::File::open(&pack_path)?;
+    let build = AgentBuild::start(&socket, &req, &pack, &log_w, None)?;
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert!(!outside.exists());
     finish(&socket, build_id, None)?;

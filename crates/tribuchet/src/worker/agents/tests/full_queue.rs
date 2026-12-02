@@ -8,7 +8,7 @@ use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, 
 /// accepting none), and whether the call was still waiting after
 /// three times `within`: a guard then closes the listener, failing a
 /// connect that waits instead of hanging the test.
-fn on_a_full_queue<T>(within: Duration, call: impl FnOnce(&Path) -> T) -> (T, bool) {
+pub(super) fn on_a_full_queue<T>(within: Duration, call: impl FnOnce(&Path) -> T) -> (T, bool) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("full.sock");
     let listener = rustix::net::socket_with(

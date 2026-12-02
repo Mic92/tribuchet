@@ -147,11 +147,15 @@ impl AgentPool {
     /// Lease a free agent and start the build on it. An agent nothing
     /// answers on is marked down and the next one tried. With none
     /// free the build waits, calling `waiting` once, until `cancelled`.
+    /// The agent's answer is waited for the build's limit `within`: one
+    /// silent that long may still start the build, so it is marked down
+    /// (the rescan that reaches it cleans up) and the build fails.
     pub(super) fn start(
         &self,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
     ) -> Result<(PathBuf, AgentBuild)> {
@@ -167,8 +171,12 @@ impl AgentPool {
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            match AgentBuild::start(&socket, req, tmp_pack, log) {
+            match AgentBuild::start(&socket, req, tmp_pack, log, within) {
                 Ok(build) => return Ok((socket, build)),
+                Err(e @ Error::Framing(_)) if silent(&e) => {
+                    self.mark_down(&socket);
+                    return Err(err_ctx("build timed out while its agent started it")(e));
+                }
                 Err(e) if unreachable(&e) => {
                     tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));
                     self.mark_down(&socket);
@@ -283,21 +291,29 @@ pub(super) struct AgentBuild {
 }
 
 impl AgentBuild {
-    /// Start a build on the agent behind `socket`. The fds carry the
-    /// packed tmp dir and the builder's stdout/stderr.
+    /// Start a build on the agent behind `socket`, waiting `within` for
+    /// its answer: a limit of zero has run out before the call. The fds
+    /// carry the packed tmp dir and the builder's stdout/stderr.
     pub(super) fn start(
         socket: &Path,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
     ) -> Result<Self> {
+        if within == Some(Duration::ZERO) {
+            return Err(err_msg("build timed out before its agent started it"));
+        }
         let conn = connect(socket, AGENT_ANSWER)?;
+        bound(&conn, within)?;
         framing::send_call(
             &conn,
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
         let (reply, _fds) = framing::recv_reply(&conn)?;
+        // The lease waits for the exit notice, however late.
+        bound(&conn, None)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };

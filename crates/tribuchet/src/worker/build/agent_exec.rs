@@ -143,6 +143,7 @@ impl ActiveBuild {
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
+            timeout,
             || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
             || self.tell_waiting(),
         )?;
