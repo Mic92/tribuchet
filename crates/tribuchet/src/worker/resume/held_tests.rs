@@ -74,7 +74,9 @@ fn worker_taking(tmp: &Path, deadline_unix: u64, conns: usize) -> (Arc<WorkerCtx
             root: tmp.join("root"),
             ..sandbox::SandboxSpec::default()
         },
+        started_unix: 0,
         deadline_unix: Some(deadline_unix),
+        max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
     st.persist(&dir).unwrap();

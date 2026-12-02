@@ -17,7 +17,8 @@ use std::time::Duration;
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
 use tonic::Code;
-use tonic::transport::{Endpoint, Uri};
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
 use crate::build_json::{BuildJson, flag, required_system_features};
@@ -25,8 +26,8 @@ use crate::chunkio;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
-    BuildMessage, BuildRequest, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar, TmpDirChunk,
-    attach_event, attach_hub_client::AttachHubClient, build_message, producer,
+    BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar,
+    TmpDirChunk, attach_event, attach_hub_client::AttachHubClient, build_message, producer,
 };
 use crate::rt;
 use crate::tmpdir;
@@ -69,7 +70,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         return Ok(DECLINE_EXIT_CODE);
     }
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
-    tracing::info!(fixed_output, system = %build.system, "submitting build");
+    let can_local = build.can_local(fixed_output);
+    tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
     let req = BuildRequest {
         system: build.system,
         builder: build.builder,
@@ -82,6 +84,9 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         fixed_output,
         required_features,
         local_networking,
+        timeout_secs: build.timeout,
+        max_silent_secs: build.max_silent_time,
+        can_local,
         attach_id: Vec::new(),
     };
     // Packed once and resent verbatim on every reconnect attempt.
@@ -107,7 +112,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         match attempt_build(
             &req,
             &tmp_dir_pack,
-            &socket,
+            connect(&socket).await,
             &expected_outputs,
             &top_tmp_dir,
             &mut written,
@@ -175,12 +180,12 @@ fn submission(req: &BuildRequest, tmp_dir_pack: &[u8]) -> Vec<BuildMessage> {
 async fn attempt_build(
     req: &BuildRequest,
     tmp_dir_pack: &[u8],
-    socket: &Path,
+    hub: Result<Channel>,
     expected_outputs: &[String],
     top_tmp_dir: &Path,
     written: &mut HashSet<String>,
 ) -> Result<Outcome> {
-    let channel = match connect(socket).await {
+    let channel = match hub {
         Ok(c) => c,
         Err(e) => return Ok(Outcome::Retry(e)),
     };
@@ -197,6 +202,10 @@ async fn attempt_build(
         .build(tokio_stream::iter(submission(req, tmp_dir_pack)))
         .await
     {
+        Ok(s) if limits_dropped(req, s.metadata()) => {
+            tracing::info!("hub does not take the build's limits; declining so Nix counts them");
+            return Ok(Outcome::Done(DECLINE_EXIT_CODE));
+        }
         Ok(s) => s.into_inner(),
         Err(e) if retryable(&e) => {
             return Ok(Outcome::Retry(err_ctx("submitting build")(e)));
@@ -291,6 +300,8 @@ fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod decline_tests;
+#[cfg(test)]
+mod limit_tests;
 
 /// Deliberate hub rejections (no capable worker, bad request, output
 /// path conflict) are final; everything else is the transport dying
@@ -308,13 +319,24 @@ fn retryable(status: &tonic::Status) -> bool {
     )
 }
 
+/// Whether `req` carries a limit that the hub answering with `response`
+/// would drop: a hub that passes limits on says so (CLIENT_LIMITS), one
+/// predating them ignores the request's fields, and Nix has left them to us.
+fn limits_dropped(req: &BuildRequest, response: &MetadataMap) -> bool {
+    (req.timeout_secs > 0 || req.max_silent_secs > 0) && !response.contains_key(CLIENT_LIMITS)
+}
+
 /// Print Nix's \x02 ready marker exactly once, however many
-/// reconnect attempts the build takes.
+/// reconnect attempts the build takes. The word after it tells a Nix
+/// with nix/patches/external-builders-timeouts.patch to leave the build's
+/// timeouts to us; any other Nix reads the marker alone.
 fn ready_marker() -> Result<()> {
     static ONCE: Once = Once::new();
     let mut res = Ok(());
     ONCE.call_once(|| {
-        res = io::stderr().write_all(b"\x02\n").map_err(Into::into);
+        res = io::stderr()
+            .write_all(b"\x02timeouts\n")
+            .map_err(Into::into);
     });
     res
 }

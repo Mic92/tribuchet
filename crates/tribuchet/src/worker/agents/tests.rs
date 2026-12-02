@@ -1,10 +1,12 @@
 use super::*;
 use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, thread};
 
 use crate::tmpdir::pack_zstd_dir;
-use crate::worker::agent;
+use crate::worker::resume::ResumeState;
+use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -121,6 +123,57 @@ fn an_adopted_lease_has_no_bound() {
     assert_eq!(adopted.conn.read_timeout().unwrap(), None);
     assert_eq!(adopted.conn.write_timeout().unwrap(), None);
     cleanup(&socket, build_id).unwrap();
+}
+
+/// A build under supervision is ended for its timeout only once the
+/// clock is past the deadline's second, never within it. The builder
+/// ends by itself, failing, should nothing end it. While supervised
+/// it is the arbiter's, with the handle it came with, and not after.
+#[test]
+fn a_supervised_build_outlasts_its_deadlines_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+    let build_id = "00000000000000000000000000000005";
+    let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
+    let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
+    let pack = fs::File::open(&pack_path).unwrap();
+    let mut build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    // This agent's builds have no cgroup, so it sent no handle.
+    build.freeze = Some(log_w.try_clone().unwrap());
+    let deadline = unix_now() + 1;
+    let st = ResumeState {
+        dedupe_key: String::new(),
+        build_id: build_id.into(),
+        run: None,
+        pid: build.pid,
+        spec: sandbox::SandboxSpec::default(),
+        started_unix: unix_now(),
+        deadline_unix: Some(deadline),
+        max_silent_secs: 0,
+        agent_socket: socket.clone(),
+    };
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    // Whether the arbiter had the build and its handle at some point
+    // of its supervision; the clock only ends a watch nothing ended.
+    let done = AtomicBool::new(false);
+    let (fin, tracked) = thread::scope(|s| {
+        let watch = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) && unix_now() < deadline + 600 {
+                if ctx.arbiter.tracks(&st.dedupe_key) == Some(true) {
+                    return true;
+                }
+                thread::yield_now();
+            }
+            false
+        });
+        let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+        done.store(true, Ordering::Relaxed);
+        (fin, watch.join().unwrap())
+    });
+    assert!(tracked, "the arbiter never had the build and its handle");
+    assert_eq!(ctx.arbiter.tracks(&st.dedupe_key), None);
+    assert_eq!(fin.error, "build timed out");
+    assert!(unix_now() > deadline, "ended within its deadline's second");
 }
 
 /// A stopped socket unit's file, a missing socket and one that

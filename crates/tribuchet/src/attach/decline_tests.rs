@@ -43,7 +43,7 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
     attempt_build(
         &BuildRequest::default(),
         &[],
-        &socket,
+        connect(&socket).await,
         &expected,
         dir,
         &mut written,

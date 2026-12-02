@@ -10,6 +10,8 @@ use crate::proto::{
 use Said::{Delivered, Done, Holds, Nothing, Runs, Staged};
 use Take::{Back, Fresh};
 
+mod canlocal;
+
 fn job(replay: Arc<Replay>) -> Job {
     Job {
         id: "j1".into(),
@@ -99,7 +101,7 @@ fn register(state: &Arc<HubState>, name: &str, keys: &[&str]) -> CapsGuard {
 /// loss pending on it settled.
 async fn take(state: &Arc<HubState>, worker: &CapsGuard, by_key: bool) -> Option<Job> {
     let job = if by_key {
-        state.take_job_by_key(worker.id).await
+        state.take_job_by_key(&worker.caps, worker.id).await
     } else {
         state.take_job(&worker.caps, worker.id).await
     };
@@ -523,7 +525,8 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     let replay = Arc::new(Replay::default());
     let client = replay.subscribe().await;
     state.queue.lock().await.push_back(job(replay.clone()));
-    let j1 = state.take_job_by_key(w1.id).await.expect("not held");
+    let j1 = state.take_job_by_key(&w1.caps, w1.id).await;
+    let j1 = j1.expect("not held");
     let router = Router::default();
     let in_rx = router.register(&j1.id, 0);
     let (out_tx, mut out_rx) = mpsc::channel(64);
@@ -555,7 +558,7 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     tokio::time::sleep(Duration::from_secs(10)).await;
     // Another build of the key, handed to w1 as held: still listed.
     state.queue.lock().await.push_back(job(Arc::default()));
-    let again = state.take_job_by_key(w1.id).await;
+    let again = state.take_job_by_key(&w1.caps, w1.id).await;
     assert!(again.is_some(), "the key not held again");
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(requeued(), 0, "requeued while listed");

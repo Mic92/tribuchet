@@ -437,7 +437,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             }
             let name = &register.worker_name;
             // resumed builds already occupy their slot on the worker
-            if let Some(job) = state.take_job_by_key(worker_id).await {
+            if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 let Some(job) = losses::settle(&state, job, name, true).await else {
                     continue;
                 };
@@ -549,7 +549,7 @@ async fn supervise_job(
         state.requeue(job).await;
         return;
     }
-    let why = if session_dead || !dispatch.sent {
+    let (why, lost) = if session_dead || !dispatch.sent {
         // Neither a dead session nor a failure before the worker saw the
         // assignment is a build verdict: requeue so this worker (by dedupe
         // key) or another one picks it up.
@@ -560,10 +560,10 @@ async fn supervise_job(
                 state.requeue(job).await;
                 return;
             }
-            Err(why) => why,
+            Err(why) => (why, true),
         }
     } else {
-        err
+        (err, false)
     };
     // The session may still be up and hold a half-staged or running
     // build for this id. Cancel frees that slot.
@@ -575,7 +575,10 @@ async fn supervise_job(
         }),
     )
     .await;
-    give_up(&state, &job, why).await;
+    if let Some(job) = give_up(&state, job, why, lost).await {
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+    }
 }
 
 #[cfg(test)]
