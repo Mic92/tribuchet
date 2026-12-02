@@ -5,8 +5,14 @@ package tribuchet.v1;
 // Worker-facing service. Workers dial the hub and keep a long-lived
 // bidirectional stream open (NAT-friendly; the hub never dials workers).
 service WorkerHub {
-  // Single bidi stream multiplexing registration, heartbeats, build
-  // assignment, path negotiation, chunk transfer, logs and results.
+  // A worker's control: registration, heartbeats, assignments, cancels,
+  // Needs, logs, results and acks. Opened first, on a connection of its
+  // own, so that no chunk is ever queued ahead of it.
+  rpc Control(stream WorkerMessage) returns (stream HubMessage);
+  // The same worker's bulk, on a second connection: chunks, manifests and
+  // tmp dirs. Its first message is a Register carrying only the session
+  // of the worker's open Control. A Register without one (a worker
+  // predating Control) is refused.
   rpc Session(stream WorkerMessage) returns (stream HubMessage);
 }
 
@@ -19,7 +25,8 @@ message WorkerMessage {
     // Output chunks answering the hub's Need, then one eof.
     ChunkFrame chunk = 5;
     // Worker-side admission: how many more assignments the worker
-    // accepts right now. Level-triggered: each one replaces the last.
+    // accepts right now. Level-triggered: each one replaces the last,
+    // less the assignments sent that it had not seen yet.
     RequestJob request_job = 6;
     // Answer to a BuildAssignment whose dedupe_key matches a build the
     // worker already runs (or has finished but not delivered): the hub
@@ -30,15 +37,51 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // The build is staged and its run starts: sent before its builder
+    // is spawned. A Resumed stands for it on a resume.
+    Started started = 9;
   }
+}
+
+// A run: one assignment of a build to a worker, numbered by the hub
+// after every run an earlier hub process numbered (epoch). Unset from
+// peers predating it.
+message RunId {
+  uint64 epoch = 1;
+  uint64 seq = 2;
+}
+
+// A run a worker holds and was not told to drop: staging, started, or
+// finished with its exit code.
+message HeldRun {
+  RunId run = 1;
+  string dedupe_key = 2;
+  bool started = 3;
+  optional int32 exit_code = 4;
 }
 
 message Resumed {
   string build_id = 1;
+  // The run has finished: what follows is its result.
+  bool finished = 2;
+  // The run the worker holds, which the assignment's run stands for.
+  RunId run = 3;
+}
+
+message Started {
+  string build_id = 1;
+  RunId run = 2;
 }
 
 message RequestJob {
   uint32 capacity = 1;
+  // Assignments this session had received when the worker counted
+  // `capacity`. The hub takes off the ones it sent since. Unset by
+  // workers predating the field.
+  optional uint64 assignments = 2;
+  // Build slots with no build in them, without the one lookahead that
+  // `capacity` adds. Unset by workers predating the field.
+  optional uint32 free_slots = 3;
 }
 
 message HubMessage {
@@ -121,6 +164,19 @@ message Register {
   // Advisory capacity, summed across workers to size the max-jobs of
   // the generated nix.conf fragment. Not the RequestJob dispatch path.
   uint32 max_jobs = 4;
+  // What the worker's builds share: its CPUs (affinity and quota), and
+  // bytes of memory (MemTotal, or a container's lower memory limit).
+  // Unset where the worker cannot tell, and by workers older than the
+  // fields. Logged at registration. The hub weighs the cores where
+  // it places a build; nothing weighs the memory yet.
+  optional uint32 cores = 5;
+  optional uint64 build_memory = 6;
+  // Random, chosen by the worker per session: names its Control to its
+  // Session.
+  bytes session = 7;
+  // Every run it holds, and those it found gone as it started.
+  repeated HeldRun held = 8;
+  repeated RunId lost = 9;
 }
 
 message Heartbeat {
@@ -128,6 +184,12 @@ message Heartbeat {
   double load1 = 2;
   // Current Register.resumable_keys. Keys not listed are no longer held.
   repeated string resumable_keys = 3;
+  // Current Register.max_jobs: reachable build agents change. Unset by
+  // workers predating the field.
+  optional uint32 max_jobs = 4;
+  // Current Register.held and Register.lost.
+  repeated HeldRun held = 7;
+  repeated RunId lost = 8;
 }
 
 message BuildAssignment {
@@ -147,6 +209,7 @@ message BuildAssignment {
   repeated Manifest inputs = 11;
   repeated string required_features = 12;
   bool local_networking = 13;
+  RunId run = 17;
 }
 
 message TmpDirArchive {
@@ -191,6 +254,7 @@ message BuildResult {
   repeated Manifest extras = 5; // with info
   // What the build used on the worker; all 0 when unknown.
   BuildUsage usage = 6;
+  RunId run = 7;
 }
 
 message BuildUsage {
@@ -246,6 +310,10 @@ message BuildRequest {
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
+  // A producer's (builder-rpc-v0): 16 random bytes per attach process,
+  // kept across its reconnects. Part of the build: another client's goal
+  // never joins this one's run.
+  bytes attach_id = 16;
 }
 
 message AttachEvent {
