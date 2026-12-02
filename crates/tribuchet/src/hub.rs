@@ -301,6 +301,7 @@ async fn route_loop(
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.beat(worker, keys.clone());
             state.held.lock().unwrap().insert(worker, keys);
+            state.shadow.lost(&h.lost);
             let changed = h.max_jobs.is_some_and(|jobs| {
                 let mut caps = state.worker_caps.lock().unwrap();
                 caps.get_mut(&worker)
@@ -521,7 +522,8 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatch = Dispatch::default();
-    let res = run_job(&state, &job, &out_tx, worker.0, in_rx, sess, &mut dispatch).await;
+    let to = (&out_tx, worker.1.as_str(), worker.0);
+    let res = run_job(&state, &job, to, in_rx, sess, &mut dispatch).await;
     router.unregister(&job.id);
     if !dispatch.sent {
         // The worker will never count an assignment that was not sent.

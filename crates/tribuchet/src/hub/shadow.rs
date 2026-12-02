@@ -5,7 +5,7 @@
 //! in it turns it off for the hub process. Not fed: a session's end (the core
 //! needs no Down), and a heartbeat's held runs (absent may be an assignment
 //! in flight; present adds nothing the run's own messages and Register do
-//! not). A Register's lost runs are fed.
+//! not). Its lost runs are fed, as a Register's are.
 
 use std::collections::HashMap;
 use std::mem;
@@ -20,7 +20,8 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
-use super::semantics::{self as sem, Command, Event, Hub, Outcome, Phase};
+use super::semantics::{self as sem, Answer, Command, Event, Hub, Outcome, Phase};
+use super::state::Job;
 use crate::proto::{AttachEvent, HeldRun, RunId, SystemCaps};
 
 mod hooks;
@@ -144,6 +145,11 @@ fn id(point: &str, run: Option<&RunId>) -> Option<(u64, u64)> {
         tracing::warn!(target: "tribuchet::shadow", point, "shadow unmappable: no run id");
     }
     run.map(|r| (r.epoch, r.seq))
+}
+
+/// What the hub answers `n` of `job`'s clients.
+fn answers(job: &Job, a: Answer, n: usize) -> Vec<(sem::Key, Answer)> {
+    key(&job.key).map_or(vec![], |k| vec![(k, a); n.min(1)])
 }
 
 /// Whether a worker of `caps` serves `system` with `features` (WorkerCaps::serves).
@@ -287,6 +293,18 @@ impl Mirror {
             self.link(run, *r);
         }
         self.runs.get(&run).copied()
+    }
+
+    /// Feed the event `ev` makes of the hub's `run`, where it answers `today`.
+    fn on_run(
+        &mut self,
+        point: &str,
+        run: Option<(u64, u64)>,
+        today: &[(u32, Answer)],
+        ev: impl FnOnce(sem::Run) -> Event,
+    ) {
+        let ev = run.and_then(|r| self.bind(point, r)).map(ev);
+        self.feed(point, today, ev.into_iter().collect());
     }
 
     /// Runs a worker lost: past staging, so it had started them, though the

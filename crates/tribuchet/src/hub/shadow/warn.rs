@@ -22,6 +22,14 @@ impl Shadow {
         lost
     }
 
+    /// Whether a run of `k` answers its build, if a build of it waits.
+    pub(in crate::hub) fn live(&self, k: &str) -> Option<bool> {
+        let mut live = None;
+        let of = |m: &Mirror, k| m.hub.builds.get(&k).map(|b| b.live.is_some());
+        self.with(|m| live = key(k).and_then(|k| of(m, k)));
+        live
+    }
+
     /// Whether its lock is held.
     pub(in crate::hub) fn busy(&self) -> bool {
         self.0.try_lock().is_err()

@@ -221,7 +221,7 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
     let (bulk, _bulk_rx) = mpsc::channel(8);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
     let mut dispatch = Dispatch::default();
-    let run = run_job(&state, &job, &out_tx, 1, in_rx, sess, &mut dispatch);
+    let run = run_job(&state, &job, (&out_tx, "w", 1), in_rx, sess, &mut dispatch);
     // Pinned here and not dropped below: the staging has not ended.
     tokio::pin!(run);
     let ended = timeout(Duration::from_secs(3), &mut run).await;

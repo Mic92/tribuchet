@@ -4,6 +4,8 @@ pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
+#[cfg(test)]
+mod shadow_tests;
 mod staging;
 #[cfg(test)]
 mod usage_tests;
@@ -43,14 +45,14 @@ pub(super) async fn send(
         .map_err(|_| err_msg("worker connection lost"))
 }
 
-/// Drive one dispatched build to its verdict on worker session `session`.
-/// A failed build is not an `Err`. `dispatch` gets what the worker said
-/// of the build's run, which settles a loss of the session (hub/losses.rs).
+/// Drive one dispatched build to its verdict on the worker the hub knows
+/// as `worker`, in session `session`. A failed build is not an `Err`.
+/// `dispatch` gets what the worker said of the build's run, which settles
+/// a loss of the session (hub/losses.rs).
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
-    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-    session: u64,
+    (out_tx, worker, session): (&mpsc::Sender<Result<HubMessage, Status>>, &str, u64),
     mut in_rx: Inbox,
     sess: Arc<WorkerSession>,
     dispatch: &mut Dispatch,
@@ -58,6 +60,8 @@ pub(super) async fn run_job(
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
+    let run = state.runs.next();
+    state.shadow.assigned(&run, &job.key, worker);
     dispatch.sent = true;
     send(
         out_tx,
@@ -77,7 +81,7 @@ pub(super) async fn run_job(
             local_networking: req.local_networking,
             timeout_secs: req.timeout_secs,
             max_silent_secs: req.max_silent_secs,
-            run: Some(state.runs.next()),
+            run: Some(run),
         }),
     )
     .await?;
@@ -100,6 +104,7 @@ pub(super) async fn run_job(
             _ = abandon_check.tick() => {
                 if resumed_after.is_some_and(|n| state.unlisted(session, &job.key, n)) {
                     tracing::warn!(id = job.id, "the worker no longer lists the build it resumed");
+                    state.shadow.gone("unlisted", Some(&run));
                     return Err(Error::Unlisted);
                 }
                 if cancel_sent {
@@ -111,6 +116,7 @@ pub(super) async fn run_job(
                     > CANCEL_GRACE
                 {
                     tracing::info!(id = job.id, "no attach client left; cancelling build");
+                    state.shadow.abort("clientless give-up", Some(&run));
                     job.unlist();
                     send(
                         out_tx,
@@ -131,6 +137,7 @@ pub(super) async fn run_job(
             // restart). Its result arrives like any other. Its run may
             // go on whatever happens to this session.
             worker_message::Msg::Resumed(r) => {
+                state.shadow.resumed(Some(&run), r.run.as_ref(), &job.key);
                 let run = if r.finished {
                     Run::Finished
                 } else {
@@ -140,14 +147,18 @@ pub(super) async fn run_job(
                 resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
             }
-            worker_message::Msg::Started(_) => {
+            worker_message::Msg::Started(s) => {
                 dispatch.reached = dispatch.reached.max(Run::Started);
                 staging.summarize();
+                state.shadow.started(s.run.as_ref());
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
             worker_message::Msg::Need(n) => {
+                if !dispatch.staged {
+                    state.shadow.need(Some(&run));
+                }
                 dispatch.staged = true;
                 staging.handle_need(n, &sess.bulk.0).await?;
             }
@@ -168,6 +179,10 @@ pub(super) async fn run_job(
                     let of = &Of::new(job);
                     state.record.result(&state.used, req, res.exit_code, u, of);
                 }
+                let waiting = usize::from(job.replay.has_subscribers().await);
+                state
+                    .shadow
+                    .result(job, res.run.as_ref(), res.exit_code, waiting);
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
@@ -176,6 +191,8 @@ pub(super) async fn run_job(
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
+                let waiting = usize::from(job.replay.has_subscribers().await);
+                state.shadow.fetched(job, res.run.as_ref(), waiting);
                 finish_relay(state, out_tx, &job.replay, job).await;
                 return Ok(());
             }
