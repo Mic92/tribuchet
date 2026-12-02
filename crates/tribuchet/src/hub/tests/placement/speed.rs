@@ -370,3 +370,19 @@ async fn a_build_the_worker_held_teaches_no_speed() {
 async fn a_build_dispatched_beside_others_teaches_no_speed() {
     assert_eq!(m_runs(false, false, true).await, None);
 }
+
+/// How full a worker is counts its memory too: of two as fast and as
+/// full by cores, the one whose memory its builds fill more is later.
+#[tokio::test]
+async fn a_worker_fuller_by_memory_finishes_later() {
+    let state = hub();
+    run(&state.used, "lib-1", "w", 100_000);
+    run(&state.used, "lib-2", "other", 200_000);
+    run(&state.used, "z-1", "w", 5000);
+    let gib = 1 << 30;
+    let fuller = holding(&state, 1, (Some(8), Some(16 * gib)), &[(0, 12 * gib)]);
+    let emptier = holding(&state, 1, (Some(8), Some(16 * gib)), &[]);
+    let _client = queue_named(&state, 0, "lib-3").await;
+    assert!(take(&state, &fuller).await.is_none(), "kept by the fuller");
+    assert!(woken(&emptier), "left and not woken");
+}

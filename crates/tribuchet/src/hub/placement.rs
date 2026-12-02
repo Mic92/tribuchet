@@ -1,9 +1,10 @@
 //! Which session a queued build is left to: one with a build slot
 //! free takes it before a worker with every slot busy stages it ahead,
-//! and of those with a free slot the one where it would finish first
-//! by its name's runs and the workers' speeds; where those are not
-//! known, the one whose builds, by the cores and the memory builds of
-//! their names used, weigh least on its cores or on its memory,
+//! and of those with a free slot the one where it would finish first:
+//! its seconds by its name's runs and the worker's speed, times one
+//! plus how full the worker would be; where those are not known, the
+//! least full. Full is what its builds, by the cores and the memory
+//! builds of their names used, weigh on its cores or on its memory,
 //! whichever they fill more. A short build goes to the slowest workers
 //! it fits on. A session whose worker declared a running-time limit
 //! takes only builds it has the memory for (DESIGN.md, Scale & state).
@@ -183,11 +184,11 @@ impl Kept {
 }
 
 /// How long a build of `unit` seconds at factor 1 takes on a worker
-/// of factor `speed` with `load` milli-cores on its cores: its
-/// seconds there, times one plus how full that makes the worker.
-fn finish(unit: f64, speed: f64, (load, cores): (u64, u32)) -> f64 {
-    let load = f64::from(u32::try_from(load).unwrap_or(u32::MAX));
-    unit / speed * (1.0 + load / (1000.0 * f64::from(cores)))
+/// of factor `speed` it would fill to `used` of `size` (Scan::keeps'
+/// `full`): its seconds there, times one plus that fullness.
+#[allow(clippy::cast_precision_loss)]
+fn finish(unit: f64, speed: f64, (used, size): (u64, u64)) -> f64 {
+    unit / speed * (1.0 + used as f64 / size as f64)
 }
 
 /// One session's look at the queue. A session whose slots are all busy
@@ -328,7 +329,8 @@ impl<'a> Scan<'a> {
                             .then(fuller(milli(a_load), milli(b_load)))
                     }
                     (Some(unit), Some(a_speed), Some(b_speed)) => {
-                        finish(unit, a_speed, a_load).total_cmp(&finish(unit, b_speed, b_load))
+                        let (a_full, b_full) = (full(a, a_cores), full(b, b_cores));
+                        finish(unit, a_speed, a_full).total_cmp(&finish(unit, b_speed, b_full))
                     }
                     _ => fuller(full(a, a_cores), full(b, b_cores)),
                 }
