@@ -26,7 +26,7 @@ use crate::worker::caps::requires_uid_range;
 use crate::worker::caps::requires_uid_range;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
-use crate::worker::{WorkerCtx, agents, sandbox};
+use crate::worker::{WorkerCtx, agents, frozen, sandbox};
 
 impl ActiveBuild {
     /// Lease a per-uid agent and run the build there. The agent
@@ -186,7 +186,8 @@ impl ActiveBuild {
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: unix_now() + timeout.as_secs(),
+            deadline_unix: unix_now() + limit(timeout, a.timeout_secs).as_secs(),
+            max_silent_secs: a.max_silent_secs,
             agent_socket: socket.to_path_buf(),
         };
         if let Err(e) = resume.persist(&self.dir) {
@@ -252,14 +253,22 @@ pub(in crate::worker) fn supervise_agent(
     build: agents::AgentBuild,
 ) -> FinishedBuild {
     let log_path = dir.join("build.log");
+    let mut tracking = frozen::track(st);
+    let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
     let waiter = thread::spawn(move || build.wait_exit());
     let mut aborted: Option<String> = None;
+    let mut silence = Silence::default();
     while !waiter.is_finished() {
         if aborted.is_none() {
-            let timed_out = (unix_now() >= st.deadline_unix).then(|| "build timed out".to_string());
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
+            let frozen = tracking.frozen();
+            let timed_out = past_deadline(st.deadline_unix, unix_now(), frozen)
+                .then(|| "build timed out".to_string());
+            let silent = silence.observe(&log_path, Instant::now(), frozen);
+            let silent = (!max_silent.is_zero() && silent > max_silent)
+                .then(|| format!("build produced no output for {}s", max_silent.as_secs()));
+            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out, silent) {
                 aborted = Some(r);
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
@@ -298,8 +307,8 @@ pub(in crate::worker) fn supervise_agent(
         // Finish makes the outputs (at their real store paths on
         // macOS, under the sandbox root on Linux) readable for
         // packing.
-        let remaining = Duration::from_secs(st.deadline_unix.saturating_sub(unix_now()));
-        let deadline = Instant::now() + remaining.max(Duration::from_mins(10));
+        let remaining = packing_time(st.deadline_unix, unix_now(), tracking.frozen());
+        let deadline = Instant::now() + remaining;
         let packed = agents::finish(socket, &st.build_id)
             .map_err(err_ctx("finishing the build on its agent"))
             .and_then(|()| {
@@ -326,5 +335,141 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+    }
+}
+
+/// A build's limit: the lesser of the worker's own and the one its client
+/// asked for (Nix's, through attach and the hub); a 0 leaves the other.
+fn limit(own: Duration, asked: u64) -> Duration {
+    let asked = Duration::from_secs(asked);
+    if own.is_zero() || (!asked.is_zero() && asked < own) {
+        asked
+    } else {
+        own
+    }
+}
+
+/// The time a build that exited cleanly has to pack its outputs: what is
+/// left of its timeout, the deadline moved on by its frozen time as for the
+/// timeout itself, and at least 10 minutes.
+fn packing_time(deadline_unix: u64, now_unix: u64, frozen: Duration) -> Duration {
+    let deadline_unix = deadline_unix.saturating_add(frozen.as_secs());
+    Duration::from_secs(deadline_unix.saturating_sub(now_unix)).max(Duration::from_mins(10))
+}
+
+/// Whether a build has run out its timeout: `deadline_unix` is its start
+/// plus the timeout by the wall clock, and only running time counts
+/// toward it, so the time it spent frozen moves the deadline on. Both are
+/// whole seconds, so a build may end up to a second early.
+fn past_deadline(deadline_unix: u64, now_unix: u64, frozen: Duration) -> bool {
+    now_unix >= deadline_unix.saturating_add(frozen.as_secs())
+}
+
+/// A build's silence, for max-silent-time: the running time since its log
+/// last grew, the time it was frozen left out. It starts at the first
+/// look, so a silence restarts once per worker restart (an adopted build's
+/// earlier freezes cannot be told from its silence). Read each supervision
+/// tick, so to 200 ms.
+#[derive(Default)]
+struct Silence {
+    /// The log's size at the last look.
+    seen: u64,
+    /// When it last grew, and the build's frozen time then.
+    output: Option<(Instant, Duration)>,
+}
+
+impl Silence {
+    /// The silence at `now`, `frozen` being the build's frozen time then.
+    fn observe(&mut self, log: &Path, now: Instant, frozen: Duration) -> Duration {
+        let Ok(meta) = fs::metadata(log) else {
+            return Duration::ZERO;
+        };
+        if self.output.is_none() || meta.len() != self.seen {
+            self.output = Some((now, frozen));
+        }
+        self.seen = meta.len();
+        let (at, then) = self.output.unwrap_or((now, frozen));
+        now.saturating_duration_since(at)
+            .saturating_sub(frozen.saturating_sub(then))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    use super::*;
+
+    /// Silence is the running time since the log last grew, from the first
+    /// look: time frozen does not add to it, and a log last written before
+    /// that look (an adopted build's) starts it then. The looks are on a
+    /// paused clock, moved on by hand.
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_running_time_since_the_log_last_grew() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("build.log");
+        fs::write(&log, "started\n").unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let secs = Duration::from_secs;
+        let mut s = Silence::default();
+        let mut was = 0;
+        for (t, frozen, append, silent, what) in [
+            (0, 0, "", 0, "a log written before the first look"),
+            (5, 0, "", 5, "silent since the first look"),
+            (10, 3, "", 7, "frozen time added to it"),
+            (11, 3, "\n", 0, "output did not end it"),
+            (13, 4, "", 1, "silent since the output"),
+        ] {
+            tokio::time::advance(secs(t - was)).await;
+            was = t;
+            let mut f = fs::File::options().append(true).open(&log).unwrap();
+            f.write_all(append.as_bytes()).unwrap();
+            let now = tokio::time::Instant::now().into_std();
+            assert_eq!(s.observe(&log, now, secs(frozen)), secs(silent), "{what}");
+        }
+    }
+
+    /// A build that exits at its deadline after an hour frozen still has
+    /// that hour to pack its outputs; one never frozen has 10 minutes.
+    #[test]
+    fn a_frozen_build_keeps_its_frozen_time_to_pack() {
+        let secs = Duration::from_secs;
+        let pack = |now, frozen| packing_time(1100, now, secs(frozen));
+        assert_eq!(pack(1100, 3600), secs(3600), "frozen an hour");
+        assert_eq!(pack(1100, 0), secs(600), "never frozen");
+        assert_eq!(pack(4000, 3600), secs(700), "frozen, later");
+    }
+
+    /// A build's limit is the lesser of the worker's own and its client's;
+    /// a 0 leaves the other, as from a client or hub predating the fields.
+    #[test]
+    fn a_build_is_limited_by_the_lesser_of_the_workers_and_its_clients() {
+        for (own, asked, lesser) in [
+            (600, 0, 600),
+            (600, 60, 60),
+            (60, 600, 60),
+            (0, 60, 60),
+            (0, 0, 0),
+        ] {
+            let secs = Duration::from_secs;
+            assert_eq!(limit(secs(own), asked), secs(lesser), "{own} {asked}");
+        }
+    }
+
+    /// 100 s of timeout from 1000: a build never frozen has run it out at
+    /// 1100; one frozen 30 s of it (or a part of a second more), at 1130.
+    #[test]
+    fn frozen_time_moves_the_deadline_on() {
+        assert!(!past_deadline(1100, 1099, Duration::ZERO));
+        assert!(past_deadline(1100, 1100, Duration::ZERO));
+        assert!(!past_deadline(1100, 1129, Duration::from_secs(30)));
+        assert!(past_deadline(1100, 1130, Duration::from_secs(30)));
+        assert!(past_deadline(1100, 1130, Duration::from_millis(30_001)));
     }
 }
