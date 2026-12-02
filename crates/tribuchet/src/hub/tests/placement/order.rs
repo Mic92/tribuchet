@@ -83,6 +83,23 @@ fn what_follows_a_name_is_what_followed_its_latest_run() {
     assert_eq!(follows(&used, "lib-1"), 5, "the longest of all time");
 }
 
+/// A run its worker's kernel OOM-killed did not finish, though it
+/// exited 0: it teaches nothing of what follows; one that finished does.
+#[test]
+fn an_oom_killed_run_teaches_nothing_of_what_follows() {
+    let used = Used::default();
+    ran(&used, "lib-1", 1, &[]);
+    ran(&used, "app-1", 30, &["lib-1"]);
+    assert_eq!(follows(&used, "lib-1"), 30, "a finished run taught nothing");
+    ran(&used, "lib-1", 1, &[]);
+    let killed = BuildUsage {
+        oom_killed: true,
+        ..took(600)
+    };
+    used.learn(&request("tool-1", &["lib-1"]), &killed);
+    assert_eq!(follows(&used, "lib-1"), 30, "an OOM-killed run taught it");
+}
+
 /// Names stand for many builds, so two can each be in a closure of
 /// the other. A chain that would come back to a name counts the build
 /// alone: what follows each stays the other's time, round after round.

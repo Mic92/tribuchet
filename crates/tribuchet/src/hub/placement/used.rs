@@ -62,10 +62,13 @@ impl Used {
         let (Some(key), Some(milli)) = (key(req), milli) else {
             return;
         };
-        let outputs = req.outputs.values().cloned().collect();
-        let mut follows = self.follows.lock().unwrap();
-        follows.learn(&key, usage.wall_ms, outputs, &req.input_paths);
-        drop(follows);
+        // One its worker's kernel OOM-killed did not finish, though it
+        // exited 0: it teaches nothing of what follows.
+        if !usage.oom_killed {
+            let outputs = req.outputs.values().cloned().collect();
+            let mut follows = self.follows.lock().unwrap();
+            follows.learn(&key, usage.wall_ms, outputs, &req.input_paths);
+        }
         let mut cores = self.cores.lock().unwrap();
         let runs = cores.entry(key).or_default();
         if runs.len() == WINDOW {
