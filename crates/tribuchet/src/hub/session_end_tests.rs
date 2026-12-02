@@ -45,10 +45,11 @@ async fn connect(state: &Arc<HubState>, name: &str, system: &str) -> Worker {
     };
     let (out_tx, out_rx) = mpsc::channel(1);
     let (in_tx, in_rx) = mpsc::channel(1);
+    let ((bulk_tx, bulk_out), (bulk_in, bulk_rx)) = (mpsc::channel(1), mpsc::channel(1));
     let state = state.clone();
     let session = tokio::spawn(async move {
-        worker_loop(state, register, out_tx, in_rx).await;
-        drop(out_rx);
+        worker_loop(state, register, (out_tx, in_rx), (bulk_tx, bulk_rx)).await;
+        drop((out_rx, bulk_out, bulk_in));
     });
     // The session registers before its first wait.
     yield_now().await;

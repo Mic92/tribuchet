@@ -8,7 +8,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::state::{WorkerCaps, write_atomic};
+use super::state::WorkerCaps;
+use crate::fsutil::write_atomic;
 
 /// System -> the features a worker honors for it.
 type Systems = BTreeMap<String, BTreeSet<String>>;

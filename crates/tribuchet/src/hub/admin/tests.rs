@@ -10,10 +10,11 @@ use tonic::Code;
 use super::*;
 use crate::config::NixConfig;
 use crate::errors::chain;
-use crate::hub::CapsGuard;
 use crate::hub::known::Known;
+use crate::hub::placement::Room;
 use crate::hub::serve::local_services;
 use crate::hub::state::{Job, Replay, WorkerCaps};
+use crate::hub::{CapsGuard, Router};
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 /// A hub past its startup grace, which awaits a departed worker 30 s,
@@ -39,7 +40,8 @@ fn register(state: &Arc<HubState>, name: &str) -> CapsGuard {
         systems: [("x86_64-linux".to_owned(), [].into())].into(),
         max_jobs: 1,
     };
-    CapsGuard::new(state.clone(), caps)
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    CapsGuard::new(state.clone(), caps, room)
 }
 
 /// The hub's answer to decommissioning `name`.
@@ -103,6 +105,8 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
         replay: replay.clone(),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
+        loss: None,
         queued_at: Instant::now(),
     };
     state.queue.lock().await.push_back(job);
