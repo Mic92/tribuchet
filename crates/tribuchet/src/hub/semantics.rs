@@ -14,7 +14,7 @@ pub type Worker = u32;
 pub type Run = u32;
 pub type Sys = u32;
 
-/// U3 (open): answer `Built` once the hub holds the outputs (L2c), or at once.
+/// Open: answer `Built` once the hub holds the outputs (L2c), or at once.
 pub const COMMIT_THEN_STREAM: bool = true;
 
 /// A run's own outcome: the only source of `Give` (§1).
@@ -99,7 +99,7 @@ pub enum Event {
     Abort {
         run: Run,
     },
-    /// The operator retires `worker` (U4); suspecting it is the policy's.
+    /// The operator retires `worker`; suspecting it is the policy's.
     /// The hub has no such command yet.
     #[cfg(test)]
     Decommission {
