@@ -16,8 +16,8 @@ const HELD: &str = "re-adopting build from its agent";
 const ADOPTED: &str = "adopted running build";
 const NOTE: &str = "does not answer; waiting for it";
 
-/// How long the test waits for a helper to be caught (integration's), and
-/// so how long the catcher tries.
+/// How long the test waits for a helper to be caught (the 180 s the test
+/// already waited), and so how long the catcher tries.
 const CAUGHT: u64 = 180;
 
 /// Stops (SIGSTOP) the agent's userns helper doing `$1` as soon as it runs,
