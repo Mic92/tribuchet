@@ -44,7 +44,7 @@ mod build_timeout_tests;
 
 use crate::errors::{Result, chain};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Room, Used, hand_over, wake_all};
 use record::{Dispatched, Of};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -120,27 +120,32 @@ impl Drop for CapsGuard {
 #[derive(Default, Clone)]
 struct Router {
     builds: Arc<Mutex<HashMap<String, Routed>>>,
+    /// The key of the build its session took and does not route yet.
+    taking: Arc<Mutex<Option<String>>>,
     closed: Arc<AtomicBool>,
 }
 
 /// A build a session routes: its channel, and the milli-cores and
 /// the bytes it was taken to use when the session took it, and when
-/// it is expected to end (its dispatch and expected seconds).
+/// it is expected to end (its dispatch and expected seconds), and the
+/// key it is known by (Used::key).
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
     bytes: u64,
     ends: Option<Instant>,
+    key: Option<String>,
 }
 
 impl Router {
     /// Route a build taken to use `weight` and `bytes`, expected to run
-    /// `secs` from now.
+    /// `secs` from now, known by `key`: the session's take of it ends.
     fn register(
         &self,
         build_id: &str,
         (weight, bytes): (u64, u64),
         secs: Option<f64>,
+        key: Option<String>,
     ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let ends = secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
@@ -150,8 +155,10 @@ impl Router {
             weight,
             bytes,
             ends,
+            key,
         };
         builds.insert(build_id.to_string(), routed);
+        self.taking.lock().unwrap().take();
         rx
     }
 
@@ -424,7 +431,7 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
-        let expected = state.used.expected(&job.req);
+        let (expected, k) = (state.used.expected(&job.req), Used::key(&job.req));
         let dispatched = {
             let a = admission.lock().unwrap();
             Dispatched {
@@ -446,7 +453,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), expected.secs);
+        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), expected.secs, k);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

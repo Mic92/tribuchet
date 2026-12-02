@@ -31,7 +31,7 @@ pub(super) struct Room {
     admission: Arc<Mutex<Admission>>,
     caps: WorkerCaps,
     /// Holds the builds the session runs or is being sent.
-    router: Router,
+    pub(super) router: Router,
     /// What its worker registered, where that is a number of cores.
     cores: Option<u32>,
     /// And the bytes its builds may use: 0 is full by memory.
@@ -178,6 +178,8 @@ pub(super) struct Scan<'a> {
     used: &'a Used,
     /// Empty unless the asking session tells its idle slots.
     seats: Vec<Seat>,
+    /// The keys of the builds sessions with a limit take or route.
+    held: HashSet<String>,
     now: Instant,
     /// Seats kept by this scan, by index, for the builds that waited AGE.
     kept: HashMap<usize, Kept>,
@@ -214,11 +216,19 @@ impl<'a> Scan<'a> {
                 }
             }
         }
+        let mut held = HashSet::new();
+        let limited = |id: &u64| limits.get(id).is_some_and(Option::is_some);
+        for room in rooms.iter().filter_map(|(id, r)| limited(id).then_some(r)) {
+            let builds = room.router.builds.lock().unwrap();
+            held.extend(builds.values().filter_map(|b| b.key.clone()));
+            held.extend(room.router.taking.lock().unwrap().clone());
+        }
         let kept = HashMap::new();
         Self {
             own,
             used,
             seats,
+            held,
             now,
             kept,
         }
@@ -234,6 +244,11 @@ impl<'a> Scan<'a> {
     pub(super) fn keeps(&mut self, job: &Job) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
+        }
+        // A key with no measured success goes one build at a time.
+        let key = Used::key(&job.req).filter(|_| !self.used.ran(&job.req));
+        if key.is_some_and(|k| self.held.contains(&k)) {
+            return false;
         }
         let more = self.used.expect(&job.req);
         let bytes = self.used.peak(&job.req);

@@ -298,15 +298,27 @@ impl HubState {
                 let pos = queue.iter().position(|j| {
                     caps.serves(&j.req.system, &j.features) && !elsewhere(j) && scan.keeps(j)
                 })?;
-                queue.remove(pos)?
+                let job = queue.remove(pos)?;
+                // Its key's hold begins here, under the queue's lock, until
+                // the session routes it (Router::register).
+                self.taking(worker, Used::key(&job.req));
+                job
             };
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
                 return Some(job);
             }
+            self.taking(worker, None);
             tracing::info!(id = job.id, "dropping queued build: no client attached");
             self.finish(&job).await;
+        }
+    }
+
+    /// The key of the build session `worker` is taking (Scan::keeps).
+    fn taking(&self, worker: u64, key: Option<String>) {
+        if let Some(room) = self.rooms.lock().unwrap().get(&worker) {
+            *room.router.taking.lock().unwrap() = key;
         }
     }
 

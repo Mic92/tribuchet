@@ -2,6 +2,7 @@ use super::*;
 
 mod admits;
 mod censored;
+mod hold;
 mod levels;
 mod memory;
 mod record;

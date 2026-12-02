@@ -198,6 +198,13 @@ EASY (Mu'alem and Feitelson, 2001): it takes a later build only as a
 backfill, one expected to end by then or to fit beside the kept build.
 A worker is kept as a scan of the queue reaches the build, so only the
 builds behind it in the queue's order are held to backfill there.
+A build whose key (its system and name less versions, `Used::key`) has
+no run that succeeded with its usage measured (`Used::ran`) waits while
+a limited worker takes or routes another build of its key: the key's
+builds go one at a time until one succeeds, each taken with what the
+run before it taught, and each wait ends with that run, by its limit.
+The hold begins at the take, under the queue's lock, not at the
+dispatch after it.
 
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
