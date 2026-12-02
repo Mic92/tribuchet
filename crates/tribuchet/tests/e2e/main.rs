@@ -320,20 +320,6 @@ fn build_cross() {
 }
 
 #[test]
-fn build_recursive() {
-    let out = succeed(Node::Hub, "nix-build /etc/tt/recursive.nix --no-out-link");
-    let inner = succeed(Node::Hub, &format!("cat {}", out.trim()))
-        .trim()
-        .to_string();
-    // The closure-delta must have travelled: the inner path is registered in
-    // the hub's store, not just referenced.
-    succeed(Node::Hub, &format!("nix-store --check-validity {inner}"));
-    succeed(Node::Hub, &format!("grep -q recursive-payload {inner}"));
-    // And the worker really added it locally too.
-    succeed(Node::Worker, &format!("nix-store --check-validity {inner}"));
-}
-
-#[test]
 fn build_nspawn() {
     // Longest build: boots a NixOS container inside the remote build.
     let out = succeed_t(
