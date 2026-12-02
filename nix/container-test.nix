@@ -80,6 +80,8 @@
               "--network=host"
               "--add-host=hub:${nodes.hub.networking.primaryIPAddress}"
               "--cgroupns=private"
+              # below the VM's memory: the worker reports it, not MemTotal
+              "--memory=2147483648"
               "--security-opt=seccomp=${seccompProfile}"
               # a masked /proc breaks proc mounts in the build's namespaces
               "--security-opt=unmask=ALL"
@@ -111,6 +113,12 @@
         worker.succeed("systemctl start podman-worker")
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
+        )
+
+    with subtest("the worker reports its cores and the container's memory limit"):
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=1'")
+        hub.succeed(
+            "journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'build_memory=2147483648'"
         )
 
     with subtest("agents run under their own uids"):

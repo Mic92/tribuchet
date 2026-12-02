@@ -25,6 +25,10 @@ pub enum Error {
     },
     #[error("{0}")]
     Msg(String),
+    /// The worker's heartbeat no longer lists a build it resumed: it no
+    /// longer has it. A loss, as of a dead session.
+    #[error("the worker no longer holds the build")]
+    Unlisted,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
