@@ -234,7 +234,7 @@ async fn the_decider_never_holds_the_queue_across_a_replay_wait() {
     let busy = tokio::time::timeout(Duration::ZERO, replay.has_subscribers()).await;
     assert!(busy.is_err(), "publish holds the replay's lock");
     let decider = state.clone();
-    let deciding = tokio::spawn(async move { decider.waiting_queued().await.len() });
+    let deciding = tokio::spawn(async move { decider.waiting_queued().await.0.len() });
     for _ in 0..3 {
         tokio::task::yield_now().await;
     }

@@ -101,6 +101,7 @@ pub(super) async fn hand_over(rooms: &Rooms, room: &Room, publish: impl Future<O
 /// A session as one scan counts it: its idle slots and what its
 /// builds weigh in milli-cores and in bytes, with the builds this
 /// scan left it.
+#[derive(Clone)]
 struct Seat {
     id: u64,
     room: Arc<Room>,
@@ -114,6 +115,8 @@ struct Seat {
     holds: bool,
     /// Each routed build's expected end and bytes.
     ends: Vec<(Option<Instant>, u64)>,
+    /// Each routed build's id and bytes.
+    ids: Vec<(String, u64)>,
 }
 
 impl Seat {
@@ -125,6 +128,18 @@ impl Seat {
         let fits = |m: u64| self.bytes.saturating_add(bytes) <= m;
         let alone = |m: u64| !self.holds && largest.is_none_or(|l| m >= l);
         !self.limited || self.room.memory.is_none_or(|m| fits(m) || alone(m))
+    }
+
+    /// The seat with its routed builds in `open` given up (the clientless
+    /// rule's): their bytes off, and empty if they were all it routed.
+    fn freed(&self, open: &HashSet<String>) -> Self {
+        let given_up = |(id, _): &&(String, u64)| open.contains(id);
+        let off = (self.ids.iter().filter(given_up)).map(|(_, b)| *b);
+        Self {
+            bytes: self.bytes.saturating_sub(off.fold(0, u64::saturating_add)),
+            holds: !self.ids.iter().all(|b| given_up(&b)),
+            ..self.clone()
+        }
     }
 
     /// When it is expected to have room for `bytes`, from `now`: as its
@@ -237,6 +252,7 @@ impl<'a> Scan<'a> {
                         limited: limits.get(id).is_some_and(Option::is_some),
                         holds: !builds.is_empty(),
                         ends: builds.values().map(|b| (b.ends, b.bytes)).collect(),
+                        ids: builds.iter().map(|(id, b)| (id.clone(), b.bytes)).collect(),
                     });
                 }
             }
@@ -352,5 +368,13 @@ impl<'a> Scan<'a> {
         let (bytes, largest) = (self.used.peak(&job.req), self.largest(job));
         let seat = self.seats.iter().find(|s| s.id == id);
         !self.held_for_key(job) && seat.is_none_or(|s| s.admits(bytes, largest))
+    }
+
+    /// Whether session `at` would admit `job` were its builds in `open`
+    /// given up (Seat::freed). Not one held for its key.
+    pub(super) fn wants_memory(&self, job: &Job, at: u64, open: &HashSet<String>) -> bool {
+        let (bytes, largest) = (self.used.peak(&job.req), self.largest(job));
+        let seat = self.seats.iter().find(|s| s.id == at);
+        seat.is_some_and(|s| s.freed(open).admits(bytes, largest)) && !self.held_for_key(job)
     }
 }
