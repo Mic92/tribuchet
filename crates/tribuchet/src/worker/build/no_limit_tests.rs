@@ -18,6 +18,13 @@ fn a_build_with_no_limit_never_runs_out_its_time() {
     assert_eq!(packing_time(none, u64::MAX), None, "packing");
 }
 
+/// A worker limit of zero seconds sets no deadline, as no limit does.
+#[test]
+fn a_zero_limit_sets_no_deadline() {
+    let zero = deadline_at(1000, Some(Duration::ZERO), 0);
+    assert_eq!(zero, None, "a deadline from a zero limit");
+}
+
 /// With a limit of an hour a build started at 1000 runs out its time
 /// past 4600; packing its outputs may take what is left of the hour, ten
 /// minutes at least.
