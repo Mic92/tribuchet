@@ -182,6 +182,23 @@ the record stays the fold of what the hub learned. Alert on
 `tribuchet_hub_record_uncommitted_rows`: rows wait in memory while
 commits fail.
 
+A worker that declared a running-time limit (`build-timeout-secs`,
+sent at registration) admits a build for its memory only
+(`Seat::admits`): the bytes its builds are taken to use and this one's
+fit the memory it reported, or it holds nothing and is the largest of
+the limited workers serving the build, so a build larger than every
+worker waits for that one and is not failed for its size. A build that
+neither a session with an idle slot nor the asking one admits stays
+queued; every run on a limited worker ends by its limit, so the wait
+ends with them. A worker that reported no memory admits any; one that
+declared no limit takes as before. Once a build has waited `AGE` (3000 s, not measured here), the
+limited worker serving it with room for it soonest, by its builds'
+expected ends (dispatch plus expected seconds), is kept for it as in
+EASY (Mu'alem and Feitelson, 2001): it takes a later build only as a
+backfill, one expected to end by then or to fit beside the kept build.
+A worker is kept as a scan of the queue reaches the build, so only the
+builds behind it in the queue's order are held to backfill there.
+
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 

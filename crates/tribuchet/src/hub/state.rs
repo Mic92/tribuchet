@@ -285,7 +285,9 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
+                let limits = self.build_timeouts.lock().unwrap();
+                let (own, now) = (held.get(&worker), Instant::now());
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &limits, now);
                 let all = self.worker_caps.lock().unwrap();
                 // A key is left to a holder that may be handed the job.
                 let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));

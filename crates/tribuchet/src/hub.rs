@@ -124,22 +124,34 @@ struct Router {
 }
 
 /// A build a session routes: its channel, and the milli-cores and
-/// the bytes it was taken to use when the session took it.
+/// the bytes it was taken to use when the session took it, and when
+/// it is expected to end (its dispatch and expected seconds).
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
     bytes: u64,
+    ends: Option<Instant>,
 }
 
 impl Router {
+    /// Route a build taken to use `weight` and `bytes`, expected to run
+    /// `secs` from now.
     fn register(
         &self,
         build_id: &str,
         (weight, bytes): (u64, u64),
+        secs: Option<f64>,
     ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
+        let ends = secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
         let mut builds = self.builds.lock().unwrap();
-        builds.insert(build_id.to_string(), Routed { tx, weight, bytes });
+        let routed = Routed {
+            tx,
+            weight,
+            bytes,
+            ends,
+        };
+        builds.insert(build_id.to_string(), routed);
         rx
     }
 
@@ -434,7 +446,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, (expected.milli, expected.bytes));
+        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), expected.secs);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
