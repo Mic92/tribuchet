@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::testlog;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -172,6 +173,38 @@ async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
         (2, 1),
         "declined, waiting"
     );
+}
+
+/// The number after `client=` in a log line.
+fn client_in(line: &str) -> u32 {
+    let n = line.split("client=").nth(1).expect("no client=");
+    let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
+}
+
+/// Each client of a build is logged with its number and the build's key
+/// as it is queued or joins, and with the same number as it leaves.
+#[tokio::test]
+async fn each_client_is_logged_with_its_number_as_it_comes_and_leaves() {
+    testlog::capture();
+    let svc = hub(&[&worker(&[])]);
+    let first = svc.admit(base_request(), Vec::new()).await.unwrap();
+    let queued = testlog::line("queueing build");
+    let key = dedupe_key(&base_request(), b"");
+    assert!(queued.contains(&key), "{queued}");
+    let second = svc.admit(base_request(), Vec::new()).await.unwrap();
+    let joined = testlog::line("deduplicating build submission");
+    let (one, two) = (client_in(&queued), client_in(&joined));
+    assert_ne!(one, two, "{queued}\n{joined}");
+    drop(first);
+    let left = testlog::line("client left");
+    assert_eq!(client_in(&left), one, "{left}");
+    assert!(left.contains(&format!("key={}", &key[..8])), "{left}");
+    testlog::capture(); // Only the lines from here on.
+    drop(second);
+    assert_eq!(testlog::count("client left"), 1, "the client that joined");
+    let left = testlog::line("client left");
+    assert_eq!(client_in(&left), two, "{left}");
 }
 
 /// With a worker that applies limits, the submission is queued for such

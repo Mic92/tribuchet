@@ -42,9 +42,9 @@ mod placement;
 mod record;
 mod relay;
 mod runs;
-#[cfg(test)]
 mod semantics;
 mod serve;
+mod shadow;
 mod state;
 mod submit;
 #[cfg(test)]
@@ -419,6 +419,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    state.shadow.register(&register);
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
