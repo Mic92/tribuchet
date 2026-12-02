@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -63,6 +63,8 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "agent/darwin.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+mod rpc;
 mod rusage;
 #[cfg(any(target_os = "macos", test))]
 mod sampler;
@@ -292,7 +294,7 @@ fn handle_start(
     let log_w = fs::File::from(fds.next().ok_or_else(|| msg("missing log fd"))?);
     // The lock is held until the build is registered: a losing
     // concurrent Start gets Busy without ever spawning anything.
-    let (build_dir, exit, pid) = {
+    let (build_dir, exit, pid, rpc) = {
         let mut current = agent.current.lock().unwrap();
         if current.is_some() {
             return Ok(framing::send_error(conn, ERROR_BUSY)?);
@@ -314,6 +316,11 @@ fn handle_start(
         fs::create_dir(&scratch_root).map_err(io_ctx("creating", &scratch_root))?;
         platform::stage_tmp_dir(&agent.confinement, &scratch_root, &build_dir, tmp_pack)
             .map_err(err_ctx("staging the tmp dir"))?;
+        // A producer's socket, before its builder could connect.
+        let rpc = (req.rpc_socket.as_deref())
+            .map(|name| platform::rpc_listener(&agent.confinement, &build_dir, name))
+            .transpose()
+            .map_err(err_ctx("creating the producer's socket"))?;
 
         let (child, sandbox_root) =
             platform::spawn_builder(&agent.confinement, &req, &scratch_root, &build_dir, &log_w)?;
@@ -335,7 +342,7 @@ fn handle_start(
             outputs: req.outputs,
             exit: exit.clone(),
         });
-        (build_dir, exit, pid)
+        (build_dir, exit, pid, rpc)
     };
     tracing::info!(id = req.build_id, pid, "builder started");
     framing::send_reply(
@@ -343,9 +350,12 @@ fn handle_start(
         reply::Reply::Start(StartReply {
             pid,
             scratch_dir: build_dir.to_string_lossy().into_owned(),
+            rpc_listener: rpc.is_some(),
         }),
-        &[],
+        rpc.as_ref().map(AsRawFd::as_raw_fd).as_slice(),
     )?;
+    // The worker holds the listener now; the agent keeps no copy.
+    drop(rpc);
     notify_exit(conn, &exit)
 }
 

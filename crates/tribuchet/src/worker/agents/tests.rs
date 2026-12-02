@@ -55,6 +55,7 @@ pub(in crate::worker) fn start_request(
         profile: String::new(),
         sandbox_json: None,
         outputs,
+        rpc_socket: None,
         memory_max_bytes: None,
     }
 }

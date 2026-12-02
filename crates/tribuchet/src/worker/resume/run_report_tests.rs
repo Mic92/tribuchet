@@ -152,6 +152,7 @@ fn a_started_build_keeps_its_run_in_its_state() {
         let started = reply::Reply::Start(StartReply {
             pid: 1,
             scratch_dir: String::new(),
+            rpc_listener: false,
         });
         framing::send_reply(&conn, started, &[]).unwrap();
         let exit = reply::Reply::Exit(ExitNotice {

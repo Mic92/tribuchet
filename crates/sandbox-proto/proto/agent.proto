@@ -57,6 +57,10 @@ message StartRequest {
   repeated string outputs = 8;
   // memory.max for the build's cgroup. Unlimited when unset.
   optional uint64 memory_max_bytes = 9;
+  // A producer's (builder-rpc-v0): the basename of the socket its builder
+  // reaches as NIX_REMOTE, in the build's tmp dir. The agent makes it a
+  // listening socket and hands it over with StartReply.
+  optional string rpc_socket = 10;
 }
 
 // Attached fd 0 is a read handle on the build's log file.
@@ -64,6 +68,9 @@ message StartReply {
   int32 pid = 1;
   // The agent-owned scratch dir the build runs in (its cwd).
   string scratch_dir = 2;
+  // Then the last attached fd is the listener of StartRequest.rpc_socket.
+  // The agent keeps no copy.
+  bool rpc_listener = 3;
 }
 
 // Sent on the Start/Adopt connection when the builder exits.
