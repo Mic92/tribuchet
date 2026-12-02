@@ -268,6 +268,17 @@ fn build_fod() {
         "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9999'",
         30,
     );
+    // A service on every address of the worker: the worker reaches it by
+    // each of its own addresses, the sandbox must not.
+    succeed(
+        Node::Worker,
+        "systemd-run --unit=ownsrv python3 -m http.server 9998 --bind ::",
+    );
+    wait_until_succeeds(
+        Node::Worker,
+        "for a in $(hostname -I); do (exec 3<>/dev/tcp/$a/9998) || exit 1; done",
+        30,
+    );
 
     // A second hub listener on a port the worker's fod-network policy
     // denies; reachable from the worker's host netns, not the sandbox.
@@ -283,6 +294,13 @@ fn build_fod() {
 
     // 1) fetch via the hub's IP, isolated from the worker's loopback socket
     build_grep("/etc/tt/fod.nix", "hello-fod");
+    // 1a) --check runs it at another path, not told fixed-output: without
+    // network its output mismatches its hash, and its log says why.
+    let err = fail(Node::Hub, "nix-build /etc/tt/fod.nix --check 2>&1");
+    assert!(
+        err.contains("not at a path it derives from the outputHash"),
+        "{err}"
+    );
 
     // 1b) fod-network policy: denied port unreachable, allowed port works
     build_grep("/etc/tt/fod-policy.nix", "hello-fod");
