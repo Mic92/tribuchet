@@ -28,8 +28,9 @@ and owns transfer, scheduling and execution itself.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
-  kill in-flight builds. A build is cancelled when its `nix build`
-  goes away.
+  kill in-flight builds. A build whose `nix build` goes away is
+  cancelled once another build waits for its slot; a client that asks
+  again before that joins it.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.
