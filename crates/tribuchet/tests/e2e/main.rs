@@ -22,6 +22,7 @@
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -65,8 +66,8 @@ fn build_remote() {
 fn build_shared() {
     // Two runtime-added paths the worker lacks, the referrer embedding the
     // reference's path so Nix records the edge; several builds depend on both,
-    // dispatched at once. Per-worker staging serialization must import each
-    // closure in isolation instead of racing on the daemon path lock.
+    // dispatched at once. One build fetches and imports each path while the
+    // others wait on its claim, instead of racing on the daemon path lock.
     succeed(Node::Hub, "head -c 4000000 /dev/urandom > /root/ref");
     let refp = succeed(Node::Hub, "nix-store --add /root/ref")
         .trim()
@@ -360,6 +361,9 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
 
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
