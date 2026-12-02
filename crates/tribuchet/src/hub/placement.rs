@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// How long a build waits for memory before a worker is kept for it
-/// (Scan::keeps). Integration's value, not measured here.
+/// (Scan::keeps). Not measured here.
 pub(super) const AGE: Duration = Duration::from_mins(50);
 /// The seconds at factor 1 under which a build is short: it is left
 /// to the slowest workers it fits on, which keeps the faster ones'
