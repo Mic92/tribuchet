@@ -84,6 +84,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         max_jobs: 2,
         cores: None,
         build_memory: None,
+        build_timeout_secs: None,
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
@@ -304,7 +305,13 @@ async fn heartbeat_updates_the_advertised_capacity() {
         max_jobs: 2,
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
-    let room = Room::new(admission.clone(), caps.clone(), &Router::default(), None, None);
+    let room = Room::new(
+        admission.clone(),
+        caps.clone(),
+        &Router::default(),
+        None,
+        None,
+    );
     let guard = CapsGuard::new(state.clone(), caps, room);
     let id = guard.id;
     let (tx, rx) = mpsc::channel(4);

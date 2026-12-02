@@ -263,7 +263,9 @@ pub(super) struct ResumeState {
     /// oldest build leads; absent from a state persisted before it, 0.
     #[serde(default)]
     pub(super) started_unix: u64,
-    pub(super) deadline_unix: u64,
+    /// When the build runs out its time; none where the worker set no
+    /// limit.
+    pub(super) deadline_unix: Option<u64>,
     /// The client's max-silent-time (BuildAssignment's); absent from a
     /// state persisted before it, 0.
     #[serde(default)]
@@ -472,7 +474,7 @@ mod tests {
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
             started_unix: 5,
-            deadline_unix: 7,
+            deadline_unix: Some(7),
             max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
         };
@@ -483,7 +485,8 @@ mod tests {
         };
         assert_eq!(back.build_id, "b1");
         assert_eq!(back.agent_socket, st.agent_socket);
-        assert_eq!(back.deadline_unix, 7);
+        assert_eq!(back.deadline_unix, Some(7));
+        assert!(json.contains(r#""deadline_unix":7,"#), "{json}");
         assert_eq!(back.max_silent_secs, 60);
         assert_eq!(back.started_unix, 5);
         // A state persisted before the field existed is one without it.

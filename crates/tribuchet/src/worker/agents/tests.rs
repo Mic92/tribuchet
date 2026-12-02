@@ -275,7 +275,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
         pid: build.pid,
         spec: sandbox::SandboxSpec::default(),
         started_unix: unix_now(),
-        deadline_unix: unix_now() + 1,
+        deadline_unix: Some(unix_now() + 1),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
@@ -283,9 +283,10 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     // Whether the arbiter had the build and its handle at some point
     // of its supervision; the clock only ends a watch nothing ended.
     let done = AtomicBool::new(false);
+    let until = st.deadline_unix.unwrap() + 600;
     let (fin, tracked) = thread::scope(|s| {
         let watch = s.spawn(|| {
-            while !done.load(Ordering::Relaxed) && unix_now() < st.deadline_unix + 600 {
+            while !done.load(Ordering::Relaxed) && unix_now() < until {
                 if ctx.arbiter.tracks(&st.dedupe_key) == Some(true) {
                     return true;
                 }
@@ -301,7 +302,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     assert_eq!(ctx.arbiter.tracks(&st.dedupe_key), None);
     assert_eq!(fin.error, "build timed out");
     assert!(
-        unix_now() > st.deadline_unix,
+        Some(unix_now()) > st.deadline_unix,
         "ended within its deadline's second"
     );
 }
