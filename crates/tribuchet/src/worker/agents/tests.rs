@@ -302,3 +302,78 @@ fn seatbelt_profile_confines_the_builder() -> Result<()> {
     cleanup(&socket, build_id)?;
     Ok(())
 }
+
+/// An agent whose build exits with `exit` a second after its Kill is
+/// answered, as a builder that takes a moment to die.
+fn spawn_agent_exiting_after_kill(socket: &Path, exit: ExitNotice) {
+    let listener = sockpath::bind(socket).unwrap();
+    thread::spawn(move || {
+        let mut lease = None;
+        for conn in listener.incoming().flatten() {
+            let Ok((call, _)) = framing::recv_call(&conn) else {
+                continue;
+            };
+            let reply = match call {
+                call::Call::Start(_) => reply::Reply::Start(StartReply::default()),
+                _ => reply::Reply::Empty(Empty {}),
+            };
+            let _ = framing::send_reply(&conn, reply, &[]);
+            match call {
+                call::Call::Start(_) => lease = Some(conn),
+                call::Call::Kill(_) => {
+                    let lease = lease.take();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_secs(1));
+                        if let Some(lease) = lease {
+                            let _ = framing::send_reply(&lease, reply::Reply::Exit(exit), &[]);
+                        }
+                    });
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+/// A killed build whose builder exits within AGENT_ANSWER of the kill
+/// still reports what it used, such as an out-of-memory kill.
+#[test]
+fn a_killed_build_that_exits_keeps_its_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("dying.sock");
+    spawn_agent_exiting_after_kill(
+        &socket,
+        ExitNotice {
+            exit_code: 137,
+            peak_memory_bytes: 1 << 30,
+            oom_killed: true,
+            ..ExitNotice::default()
+        },
+    );
+    let pack = fs::File::create(dir.path().join("pack")).unwrap();
+    let log = fs::File::create(dir.path().join("build.log")).unwrap();
+    let req = start_request("b1", "true".into(), vec![]);
+    let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    // Its deadline has passed: it is killed at once.
+    let st: ResumeState = serde_json::from_value(serde_json::json!({
+        "dedupe_key": "key-b1",
+        "build_id": "b1",
+        "pid": build.pid,
+        "spec": sandbox::SandboxSpec::default(),
+        "deadline_unix": 0,
+        "agent_socket": &socket,
+    }))
+    .unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let build_dir = dir.path().to_path_buf();
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(supervise_agent(&ctx, &st, build_dir, &socket, build));
+    });
+    let fin = finished
+        .recv_timeout(Duration::from_secs(30))
+        .expect("still waits on a killed builder after 30 s");
+    assert_eq!(fin.error, "build timed out");
+    let used = (fin.usage.peak_memory_bytes, fin.usage.oom_killed);
+    assert_eq!(used, (1 << 30, true), "the killed build's usage was lost");
+}
