@@ -1,4 +1,4 @@
-//! The hub's semantic core (SEMANTICS-7), pure: `step(hub, event) -> commands`.
+//! The hub's semantic core, pure: `step(hub, event) -> commands`.
 //!
 //! The farm refines local building: a client gets `Give o` only with the
 //! outcome of one run of its key (L1, L5), `Defer` only if its Nix can build
@@ -17,7 +17,7 @@ pub type Sys = u32;
 /// Open: answer `Built` once the hub holds the outputs (L2c), or at once.
 pub const COMMIT_THEN_STREAM: bool = true;
 
-/// A run's own outcome: the only source of `Give` (§1).
+/// A run's own outcome: the only source of `Give` (L1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
     Built,
@@ -53,7 +53,7 @@ pub enum Event {
         client: Client,
     },
     /// A worker (re)connects and lists every run it holds and was not told
-    /// to drop, so the farm's own cancel is never taken for a loss (§7).
+    /// to drop, so the farm's own cancel is never taken for a loss.
     Register {
         worker: Worker,
         serves: BTreeSet<Sys>,
@@ -95,7 +95,7 @@ pub enum Event {
     Suspect {
         worker: Worker,
     },
-    /// Policy: the farm ends `run` itself, a known cause (§7).
+    /// Policy: the farm ends `run` itself, a known cause.
     Abort {
         run: Run,
     },
@@ -373,7 +373,7 @@ pub fn step(hub: &mut Hub, ev: Event) -> Vec<Command> {
         Event::Adopt { key, run } => hub.adopt(key, run, &mut out),
         Event::Defer { key, client } => hub.defer(key, client, &mut out),
         // Only to clients whose Nix cannot build the key: one that can is
-        // deferred first (§2, policy order).
+        // deferred first (policy order).
         Event::Refuse { key } => {
             if let Some(b) = hub.builds.get(&key)
                 && !hub.workers.values().any(|s| s.contains(&b.sys))
@@ -383,7 +383,7 @@ pub fn step(hub: &mut Hub, ev: Event) -> Vec<Command> {
             }
         }
         // A Refuse by another static fact, in the same policy order; the
-        // farm ends its live run itself, a known cause (§7).
+        // farm ends its live run itself, a known cause.
         Event::Cannot { key } => {
             if let Some(b) = hub.builds.get(&key)
                 && !b.clients.values().any(|&can_local| can_local)

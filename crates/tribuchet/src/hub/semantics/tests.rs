@@ -1,4 +1,4 @@
-//! The laws of SEMANTICS-7 after every step of random histories. The world
+//! The laws of the semantic core after every step of random histories. The world
 //! holds the truth (each run's key and outcome, the workers the farm knows);
 //! the hub sees only events, and policy choices are random (L4).
 
@@ -179,7 +179,7 @@ impl World {
             let refuse = answer == Answer::Refuse;
             assert!(
                 !refuse || can_local == Some(false),
-                "§2: Refuse only to ¬canLocal"
+                "Refuse only to ¬canLocal"
             );
         }
         match answer {
