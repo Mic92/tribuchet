@@ -46,7 +46,7 @@ pub(super) async fn run_job(
     dispatched: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
-    let mut staging = Staging::new(state, job, &sess);
+    let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
     *dispatched = true;
     send(

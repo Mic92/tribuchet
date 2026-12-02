@@ -202,6 +202,7 @@ fn frame_for(cache: &ChunkCache, chunk: &Chunk) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunkio::Bulk;
 
     #[tokio::test]
     async fn serve_cached_skips_repack_and_reports_leftovers() {
@@ -212,7 +213,7 @@ mod tests {
         cache.admit(a, &compress(b"hello", 3).unwrap()).unwrap();
 
         let (tx, mut rx) = mpsc::channel(8);
-        let sess = WorkerSession::new();
+        let sess = WorkerSession::new(Bulk(tx.clone()));
 
         let todo: HashSet<Hash> = [a, b].into();
         let rest = serve_cached(&cache, "b1", todo.clone(), &tx, &sess)

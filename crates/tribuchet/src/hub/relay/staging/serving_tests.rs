@@ -110,7 +110,7 @@ fn end(frames: &[(String, bool)], id: &str) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_small_need_does_not_wait_for_a_large_one() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let sess = WorkerSession::new();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let big_job = job_with_id("0000000000000000000000000000000a");
     let small_job = job_with_id("0000000000000000000000000000000b");
     let mut big = staged(
@@ -147,7 +147,10 @@ async fn a_small_need_does_not_wait_for_a_large_one() {
 async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
     let path = "/nix/store/00000000000000000000000000000000-x";
     let mut staging = staged(&state, &job, &sess, path, 0..5).await;
     let (out_tx, mut out_rx) = mpsc::channel(1);
@@ -174,7 +177,10 @@ async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
 async fn a_need_that_fails_is_not_in_the_sums() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
     let path = "/nix/store/00000000000000000000000000000000-x";
     let mut staging = staged(&state, &job, &sess, path, 0..5).await;
     let (out_tx, out_rx) = mpsc::channel(1);
@@ -210,7 +216,9 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
     let route = route_loop(worker_rx, router, Arc::default(), state.clone(), 1);
     tokio::spawn(route);
     let (out_tx, _out_rx) = mpsc::channel(8);
-    let sess = Arc::new(WorkerSession::new());
+    // run_job sends the staging's traffic on the session's bulk: held open.
+    let (bulk, _bulk_rx) = mpsc::channel(8);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
     let mut dispatched = false;
     let run = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched);
     // Pinned here and not dropped below: the staging has not ended.
@@ -227,7 +235,10 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
 fn a_staging_that_logged_at_the_start_logs_nothing_as_it_ends() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
     let mut staging = Staging::new(&state, &job, &sess);
     staging.summarize();
     testlog::line("needs served");
@@ -287,7 +298,7 @@ const CHUNKS: u8 = 16;
 #[tokio::test(start_paused = true)]
 async fn a_late_manifest_does_not_wait_for_the_needs_in_service() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let sess = WorkerSession::new();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let jobs: Vec<Job> = (0..=NEEDS)
         .map(|i| job_with_id(&format!("{i:032x}")))
         .collect();

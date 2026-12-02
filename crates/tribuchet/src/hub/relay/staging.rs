@@ -90,6 +90,8 @@ pub(super) struct Staging<'a> {
     chunks: usize,
     summed: bool,
     first_need: bool,
+    /// Whether the build's tmp dir goes with its first Need.
+    tmp_dir: bool,
 }
 
 impl Drop for Staging<'_> {
@@ -115,7 +117,14 @@ impl<'a> Staging<'a> {
             chunks: 0,
             summed: false,
             first_need: true,
+            tmp_dir: false,
         }
+    }
+
+    /// The staging of a build whose tmp dir goes with its first Need.
+    pub(super) fn with_tmp_dir(mut self) -> Self {
+        self.tmp_dir = true;
+        self
     }
 
     /// Log what the Needs were served so far, the first time it is asked.
@@ -248,11 +257,14 @@ impl<'a> Staging<'a> {
                 missing = n.paths.len(),
                 "input path negotiation done"
             );
-            // The build's bulk goes on the session's other connection once
-            // the worker has answered its assignment, its tmp dir first:
-            // none of it can overtake the assignment then.
+        }
+        // The build's bulk goes on the channel run_job hands it, the
+        // session's other connection, once the worker has answered its
+        // assignment, its tmp dir first: none of it can overtake the
+        // assignment then.
+        if first && self.tmp_dir {
             let job = self.job;
-            stream_tmp_dir(&job.id, &job.tmp_dir_pack, &self.sess.bulk.0).await?;
+            stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
         }
         // A path asked for again (deferred to another build's import
         // that failed) gets its manifest re-sent.

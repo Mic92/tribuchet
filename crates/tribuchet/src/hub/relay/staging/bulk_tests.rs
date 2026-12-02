@@ -7,15 +7,16 @@ use zstd::bulk::compress;
 use super::tests::{info, test_job};
 use super::*;
 
-/// The chunk frames that answer a Need, and their eof, take the
-/// session's bulk channel and not the channel of everything else.
+/// The chunk frames that answer a Need, and their eof, take the channel
+/// the staging is handed (run_job hands it the session's bulk), the one
+/// its reader reads; none goes to a channel no one reads.
 #[tokio::test]
-async fn a_needs_frames_take_the_bulk_channel() {
+async fn a_needs_frames_reach_the_channel_it_is_handed() {
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
-    let (bulk, mut bulk_rx) = mpsc::channel(8);
-    let sess = WorkerSession::new(chunkio::Bulk(bulk));
-    let mut staging = Staging::new(&state, &job, &sess);
+    let (unread, mut unread_rx) = mpsc::channel(8);
+    let sess = WorkerSession::new(chunkio::Bulk(unread));
+    let mut staging = Staging::new(&state, &job, &sess).with_tmp_dir();
     let hash: Hash = [1; 32];
     let frame = compress(b"hello", 3).unwrap();
     state.chunks.admit(hash, &frame).unwrap();
@@ -23,15 +24,15 @@ async fn a_needs_frames_take_the_bulk_channel() {
     let recipe = Arc::new(vec![(hash, 5)]);
     staging.sent.push(Arc::new((info(path, &[]), recipe)));
 
-    let (out_tx, mut out_rx) = mpsc::channel(8);
+    let (bulk, mut bulk_rx) = mpsc::channel(8);
     let need = Need {
         build_id: job.id.clone(),
         hashes: hash.to_vec(),
         ..Default::default()
     };
-    staging.handle_need(need, &out_tx).await.unwrap();
+    staging.handle_need(need, &bulk).await.unwrap();
     while staging.busy() {
-        staging.progress(&out_tx).await.unwrap();
+        staging.progress(&bulk).await.unwrap();
     }
 
     let mut frames = Vec::new();
@@ -44,5 +45,8 @@ async fn a_needs_frames_take_the_bulk_channel() {
         }
     }
     assert_eq!(frames, [(hash.to_vec(), false), (Vec::new(), true)]);
-    assert!(out_rx.try_recv().is_err(), "a frame took the channel");
+    assert!(
+        unread_rx.try_recv().is_err(),
+        "a frame took an unread channel"
+    );
 }
