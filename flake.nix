@@ -146,6 +146,14 @@
             }
           );
 
+          nixos-test-held = pkgs.testers.runNixOSTest (
+            import ./nix/test.nix {
+              tribuchet = self.packages.x86_64-linux.default;
+              nixosModule = self.nixosModules.default;
+              phase = "held";
+            }
+          );
+
           nixos-test-container = pkgs.testers.runNixOSTest (
             import ./nix/container-test.nix {
               tribuchet = self.packages.x86_64-linux.default;
