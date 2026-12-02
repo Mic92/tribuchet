@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// How long a build waits for memory before a worker is kept for it
-/// (Scan::keeps). Integration's value, not measured here.
+/// (Scan::keeps). Not measured here.
 pub(super) const AGE: Duration = Duration::from_mins(50);
 
 /// What a scan by another session reads of one worker session.
