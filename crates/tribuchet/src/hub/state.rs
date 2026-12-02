@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::losses::Loss;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -22,6 +23,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/listed.rs"]
+mod listed;
 #[path = "state/replay.rs"]
 mod replay;
 
@@ -51,11 +54,15 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Losses of a started run (hub/losses.rs): capped so a crash-looping
+    /// build cannot bounce forever.
     pub(super) attempts: u32,
+    /// Losses in transport (hub/losses.rs), with a cap of their own.
+    pub(super) transport_losses: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
+    /// The loss the next dispatch settles (hub/losses.rs).
+    pub(super) loss: Option<Loss>,
 }
 
 impl Job {
@@ -94,6 +101,8 @@ pub(super) struct HubState {
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker id -> heartbeats it sent, and the keys the last one listed
+    pub(super) listed: StdMutex<HashMap<u64, (u64, HashSet<String>)>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -184,6 +193,7 @@ impl HubState {
             started_at: Instant::now(),
             departed: StdMutex::default(),
             held: StdMutex::default(),
+            listed: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
@@ -305,7 +315,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -400,7 +409,9 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 
