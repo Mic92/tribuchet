@@ -16,7 +16,9 @@ use tokio::sync::mpsc;
 
 use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
 use crate::errors::chain;
-use crate::errors::{Result, err_ctx, err_msg};
+#[cfg(target_os = "macos")]
+use crate::errors::err_msg;
+use crate::errors::{Result, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
@@ -48,13 +50,7 @@ impl ActiveBuild {
         if self.reuse_outputs {
             return Ok(self.finish_reused());
         }
-        let socket =
-            self.ctx.agents.acquire().ok_or_else(|| {
-                err_msg("no free build agent (max-jobs exceeds the agent count?)")
-            })?;
-        let result = self.execute_on_agent(&socket, out_tx, timeout);
-        self.ctx.agents.release(socket);
-        result
+        self.execute_on_agent(out_tx, timeout)
     }
 
     /// Pack existing outputs without running a builder. Agent cleanup
@@ -86,7 +82,6 @@ impl ActiveBuild {
 
     fn execute_on_agent(
         &self,
-        socket: &Path,
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Duration,
     ) -> Result<FinishedBuild> {
@@ -143,12 +138,13 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let build = agents::AgentBuild::start(
-            socket,
+        let (socket, build) = self.ctx.agents.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
+            || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
+            || self.tell_waiting(),
         )?;
         drop(log_w);
         tracing::info!(
@@ -190,15 +186,22 @@ impl ActiveBuild {
             started_unix,
             deadline_unix: started_unix + limit(timeout, a.timeout_secs).as_secs(),
             max_silent_secs: a.max_silent_secs,
-            agent_socket: socket.to_path_buf(),
+            agent_socket: socket.clone(),
         };
         if let Err(e) = resume.persist(&self.dir) {
             tracing::warn!(id = a.build_id, "persisting resume state: {}", chain(&e));
         }
-        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), socket, build);
+        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), &socket, build);
         log_done.store(true, Ordering::Relaxed);
         let _ = tailer.join();
+        self.ctx.agents.release(socket);
         Ok(fin)
+    }
+
+    /// No agent is free or reachable: say so.
+    fn tell_waiting(&self) {
+        let a = &self.assignment;
+        tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
@@ -260,7 +263,14 @@ pub(in crate::worker) fn supervise_agent(
     let max_silent = limit(ctx.max_silent_time, st.max_silent_secs);
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
-    let waiter = thread::spawn(move || build.wait_exit());
+    let build = Arc::new(build);
+    let waiter = thread::spawn({
+        let build = build.clone();
+        move || build.wait_exit()
+    });
+    // Set at the kill: from then the builder has AGENT_ANSWER to exit,
+    // or the worker stops waiting and the build fails.
+    let mut killed: Option<Instant> = None;
     let mut aborted: Option<String> = None;
     let mut silence = Silence::default();
     while !waiter.is_finished() {
@@ -280,7 +290,15 @@ pub(in crate::worker) fn supervise_agent(
                         chain(&e)
                     );
                 }
+                killed = Some(Instant::now());
             }
+        } else if killed.is_some_and(|at| at.elapsed() >= agents::AGENT_ANSWER) {
+            tracing::warn!(
+                id = st.build_id,
+                "the builder did not exit after its kill; the build fails"
+            );
+            build.close();
+            killed = None;
         }
         thread::sleep(Duration::from_millis(200));
     }
