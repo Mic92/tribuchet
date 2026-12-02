@@ -66,6 +66,7 @@ message HeldRun {
 
 message ResultGone {
   string build_id = 1;
+  RunId run = 2;
 }
 
 message Resumed {

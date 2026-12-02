@@ -46,7 +46,10 @@ async fn answer(ctx: &Arc<WorkerCtx>, hashes: &[u8]) -> Option<worker_message::M
 
 fn gone() -> worker_message::Msg {
     let build_id = "b".to_owned();
-    worker_message::Msg::ResultGone(ResultGone { build_id })
+    worker_message::Msg::ResultGone(ResultGone {
+        build_id,
+        run: None,
+    })
 }
 
 /// A Need for a build the worker has no result of is answered: the
@@ -71,6 +74,20 @@ async fn a_result_that_cannot_be_served_is_dropped_and_answered_result_gone() {
     assert!(!dir.exists(), "its build dir is left");
 }
 
+/// ResultGone names the run of the result it drops: the hub tells by
+/// it which run ended.
+#[tokio::test]
+async fn result_gone_names_the_run_it_held() {
+    let state = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
+    hold_result(&ctx, state.path());
+    let run = Some(RunId { epoch: 1, seq: 2 });
+    ctx.resumable.lock().unwrap().get_mut("k").unwrap().run = run;
+    let build_id = "b".to_owned();
+    let gone = worker_message::Msg::ResultGone(ResultGone { build_id, run });
+    assert_eq!(answer(&ctx, &HASH).await, Some(gone));
+}
+
 /// A result whose chunks could not be sent because the session closed
 /// can still be served: it stays for the next session.
 #[test]
@@ -82,7 +99,8 @@ fn a_result_stays_when_its_session_closed() {
     let fin = ctx.resumable.lock().unwrap()["k"].finished.clone().unwrap();
     let (tx, rx) = mpsc::channel(8);
     drop(rx);
-    answer_need(&ctx, Some(("k".into(), fin)), "b".into(), &HASH, (&tx, &tx));
+    let held = Some(("k".into(), fin, None));
+    answer_need(&ctx, held, "b".into(), &HASH, (&tx, &tx));
     assert!(ctx.resumable.lock().unwrap().contains_key("k"), "dropped");
     assert!(dir.exists(), "its build dir is gone");
 }

@@ -97,7 +97,10 @@ async fn assigned(s: &mut Session) -> String {
 /// is sent. The result the worker reported names `chunks` output
 /// chunks. The build was requeued `attempts` times already.
 async fn outcome(attempts: u32, chunks: usize) -> (String, u64, u64) {
-    let gone = |build_id| worker_message::Msg::ResultGone(ResultGone { build_id });
+    let gone = |build_id| {
+        let run = None;
+        worker_message::Msg::ResultGone(ResultGone { build_id, run })
+    };
     outcome_of(attempts, chunks, gone).await
 }
 
@@ -199,10 +202,55 @@ async fn a_failed_build_where_a_chunk_is_due_still_fails_the_build() {
     assert_eq!(ended, (error, 0, 1));
 }
 
+/// A worker may say its run's result is gone before any result of the
+/// run: the run is lost there too, and the build is requeued, not
+/// failed as by an unexpected message.
+#[tokio::test(start_paused = true)]
+async fn a_build_whose_result_is_gone_before_its_result_is_requeued() {
+    let replay = Arc::new(Replay::default());
+    let mut client = replay.subscribe_as(false).await;
+    let mut j = job(0, replay);
+    let out = format!("/nix/store/{}-out", "0".repeat(32));
+    j.req.outputs = [("out".to_owned(), out)].into();
+    let mut s = session(vec![j], &["k0"]).await;
+    let build_id = assigned(&mut s).await;
+    let started = worker_message::Msg::Started(Started {
+        build_id: build_id.clone(),
+        run: None,
+    });
+    let run = None;
+    let gone = worker_message::Msg::ResultGone(ResultGone { build_id, run });
+    for msg in [started, gone] {
+        let msg = WorkerMessage { msg: Some(msg) };
+        s.to_hub.send(msg).await.unwrap();
+    }
+    let settled = async {
+        loop {
+            let Some(Ok(event)) = client.recv().await else {
+                break "the client's stream ended".to_owned();
+            };
+            match event.event {
+                Some(attach_event::Event::OutputRestart(_)) => break "requeued".to_owned(),
+                Some(attach_event::Event::Error(e)) => break e,
+                _ => {}
+            }
+        }
+    };
+    // Less than WORKER_SILENCE_TIMEOUT: the session is alive throughout.
+    let end = tokio::time::timeout(Duration::from_secs(60), settled).await;
+    let metrics = &s.state.metrics;
+    let ended = (
+        end.unwrap_or_else(|_| "no answer".to_owned()),
+        metrics.requeued.load(Ordering::Relaxed),
+        metrics.failed.load(Ordering::Relaxed),
+    );
+    assert_eq!(ended, ("requeued".to_owned(), 1, 0));
+}
+
 /// ResultGone belongs to the build it names.
 #[test]
 fn a_result_gone_is_routed_to_its_build() {
-    let build_id = "b".to_owned();
-    let gone = worker_message::Msg::ResultGone(ResultGone { build_id });
+    let (build_id, run) = ("b".to_owned(), None);
+    let gone = worker_message::Msg::ResultGone(ResultGone { build_id, run });
     assert_eq!(msg_build_id(&gone), Some("b"));
 }
