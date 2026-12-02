@@ -257,7 +257,7 @@ fn start_run<T>(
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
     let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
     start_run(&build.assignment.build_id, out_tx, run)

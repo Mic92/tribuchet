@@ -115,7 +115,7 @@ async fn a_session_opens_its_control_then_its_session_named_alike() {
     let opts = format!("hub = \"http://{addr}\"\nauth = \"tailscale\"");
     let opts: WorkerConfig = toml::from_str(&opts).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
     let opened = async {
         tokio::select! {
             r = session(&opts, &ctx) => panic!("the session ended: {r:?}"),

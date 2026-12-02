@@ -16,7 +16,7 @@ fn is_started(m: Option<&WorkerMessage>) -> bool {
 #[test]
 fn a_run_says_started() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
     let assignment = BuildAssignment {
         build_id: "b1".into(),
         ..Default::default()
@@ -24,7 +24,7 @@ fn a_run_says_started() {
     let (wake, _woken) = mpsc::unbounded_channel();
     let build = ActiveBuild::new(assignment, ctx, wake).unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(1);
-    execute_to_finished(&build, &out_tx, Duration::ZERO);
+    execute_to_finished(&build, &out_tx, None);
     let first = out_rx.try_recv().ok();
     assert!(is_started(first.as_ref()), "{first:?}");
 }

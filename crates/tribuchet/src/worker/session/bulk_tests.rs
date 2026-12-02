@@ -118,7 +118,7 @@ fn is_chunk(m: &WorkerMessage) -> bool {
 #[tokio::test]
 async fn output_chunks_take_the_bulk_channel() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     let hashes = finished(&ctx, dir.path());
     let held = ctx.resumable.lock().unwrap()["k"].finished.clone().unwrap();
     let (to_worker, from_hub) = mpsc::channel(64);
@@ -129,8 +129,8 @@ async fn output_chunks_take_the_bulk_channel() {
     let (bulk, mut bulk_rx) = mpsc::channel(64);
     let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
-    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
-    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), None);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait);
     let hub = async {
         let need = Need {
             build_id: "held".into(),
@@ -199,7 +199,7 @@ async fn sent_by_builds(
 #[tokio::test]
 async fn a_resumed_builds_log_and_result_take_the_control() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     finished(&ctx, dir.path());
     fs::write(dir.path().join("build.log"), "log").unwrap();
     let (to_worker, from_hub) = mpsc::channel(64);
@@ -210,8 +210,8 @@ async fn a_resumed_builds_log_and_result_take_the_control() {
     let (bulk, mut bulk_rx) = mpsc::channel(64);
     let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
-    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
-    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), None);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait);
     let hub = async {
         let again = BuildAssignment {
             build_id: "again".into(),
@@ -246,13 +246,13 @@ fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
 #[tokio::test]
 async fn a_launched_builds_result_takes_the_control() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (_bulk, mut bulk_rx) = mpsc::channel(64);
     let env = LaunchEnv {
         ctx: &ctx,
         out_tx: &out_tx,
-        build_timeout: Duration::ZERO,
+        build_timeout: None,
     };
     let mut active = HashMap::new();
     let mut ready = VecDeque::new();
@@ -284,7 +284,7 @@ async fn a_launched_builds_result_takes_the_control() {
 #[tokio::test]
 async fn a_chunk_request_it_cannot_serve_fails_on_the_control() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     finished(&ctx, dir.path());
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (bulk, mut bulk_rx) = mpsc::channel(64);
@@ -303,7 +303,7 @@ async fn a_chunk_request_it_cannot_serve_fails_on_the_control() {
 #[tokio::test]
 async fn an_assignment_for_a_build_not_held_keeps_no_room() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(1);
     let mut active = HashMap::new();
     let wake = mpsc::unbounded_channel().0;
@@ -321,7 +321,7 @@ async fn an_assignment_for_a_build_not_held_keeps_no_room() {
 #[tokio::test(start_paused = true)]
 async fn a_silent_hub_ends_the_session() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     let (_to_worker, from_hub) = mpsc::channel(1);
     let mut inbound = hub_stream(from_hub).await;
     let (_to_bulk, from_bulk) = mpsc::channel(1);
@@ -330,8 +330,8 @@ async fn a_silent_hub_ends_the_session() {
     let (bulk, _bulk_rx) = mpsc::channel(64);
     let bulk = chunkio::Bulk(bulk);
     let mut active = HashMap::new();
-    let (streams, wait) = ((&mut inbound, &mut bulk_in), Duration::ZERO);
-    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let (streams, wait) = ((&mut inbound, &mut bulk_in), None);
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, wait);
     let ended = tokio::time::timeout(2 * chunkio::SILENCE_TIMEOUT, session).await;
     let silent = matches!(&ended, Ok(Err(e)) if e.to_string().contains("sent nothing"));
     assert!(silent, "the session lived on: {ended:?}");
