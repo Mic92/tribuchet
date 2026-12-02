@@ -26,6 +26,7 @@ fn a_silent_agent_does_not_stop_adoption() {
     let st = ResumeState {
         dedupe_key: "key-b1".into(),
         build_id: "b1".into(),
+        run: None,
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
         deadline_unix: None,

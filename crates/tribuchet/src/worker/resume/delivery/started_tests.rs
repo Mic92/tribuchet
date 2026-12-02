@@ -35,7 +35,7 @@ fn a_run_says_started() {
 #[test]
 fn started_is_sent_before_the_run() {
     let (out_tx, mut out_rx) = mpsc::channel(1);
-    let seen = start_run("b1", &out_tx, || out_rx.try_recv().ok());
+    let seen = start_run(("b1", None), &out_tx, || out_rx.try_recv().ok());
     assert!(is_started(seen.as_ref()), "{seen:?}");
 }
 
@@ -44,7 +44,36 @@ fn started_is_sent_before_the_run() {
 fn the_run_happens_when_the_session_is_gone() {
     let (out_tx, out_rx) = mpsc::channel(1);
     drop(out_rx);
-    assert!(start_run("b1", &out_tx, || true));
+    assert!(start_run(("b1", None), &out_tx, || true));
+}
+
+/// A run's Started and its result name the run the hub numbered.
+#[test]
+fn a_run_and_its_result_name_their_run() {
+    let run = Some(RunId { epoch: 5, seq: 6 });
+    let (out_tx, mut out_rx) = mpsc::channel(2);
+    start_run(("b1", run), &out_tx, || ());
+    let fin = FinishedBuild {
+        exit_code: 0,
+        usage: Usage::default(),
+        error: String::new(),
+        outputs: vec![],
+        extras: vec![],
+        dir: PathBuf::new(),
+        finished_at: Instant::now(),
+    };
+    deliver(&fin, ("b1", run), &out_tx).unwrap();
+    let named = |m: Option<WorkerMessage>| match m.and_then(|m| m.msg) {
+        Some(worker_message::Msg::Started(s)) => s.run,
+        Some(worker_message::Msg::Result(r)) => r.run,
+        _ => None,
+    };
+    assert_eq!(named(out_rx.try_recv().ok()), run, "the run Started names");
+    assert_eq!(
+        named(out_rx.try_recv().ok()),
+        run,
+        "the run the result names"
+    );
 }
 
 /// A build assigned again by key is adopted, saying whether its run has

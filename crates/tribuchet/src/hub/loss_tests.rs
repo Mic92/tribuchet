@@ -142,13 +142,15 @@ async fn requeues(
 fn started() -> worker_message::Msg {
     worker_message::Msg::Started(Started {
         build_id: "j1".into(),
+        run: None,
     })
 }
 
-fn resumed() -> worker_message::Msg {
+fn resumed(finished: bool) -> worker_message::Msg {
     worker_message::Msg::Resumed(Resumed {
         build_id: "j1".into(),
-        finished: false,
+        finished,
+        run: None,
     })
 }
 
@@ -188,7 +190,7 @@ async fn losses_after_started_decline_a_build_at_the_attempt_cap() {
 async fn losses_after_resumed_count_in_transport() {
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(
-        requeues(|_| Some(resumed()), true).await,
+        requeues(|_| Some(resumed(false)), true).await,
         (MAX_TRANSPORT_LOSSES, Some(declined))
     );
 }
@@ -362,10 +364,6 @@ enum Said {
 const OUT: &str = "/nix/store/00000000000000000000000000000000-o";
 
 fn said(said: Said) -> Vec<worker_message::Msg> {
-    let resumed = |finished| {
-        let build_id = "j1".into();
-        worker_message::Msg::Resumed(Resumed { build_id, finished })
-    };
     let need = Need {
         build_id: "j1".into(),
         ..Default::default()
@@ -548,8 +546,7 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     tokio::spawn(supervised);
     // A heartbeat from before the Resumed tells nothing of the build.
     to_hub.send(heartbeat(&[])).await.unwrap();
-    let build_id = "j1".into();
-    let msg = Some(worker_message::Msg::Resumed(Resumed { build_id, finished }));
+    let msg = Some(resumed(finished));
     to_hub.send(WorkerMessage { msg }).await.unwrap();
     let requeued = || state.metrics.requeued.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(10)).await;

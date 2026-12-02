@@ -51,14 +51,26 @@ message RunId {
   uint64 seq = 2;
 }
 
+// A run a worker holds and was not told to drop: staging, started, or
+// finished with its exit code.
+message HeldRun {
+  RunId run = 1;
+  string dedupe_key = 2;
+  bool started = 3;
+  optional int32 exit_code = 4;
+}
+
 message Resumed {
   string build_id = 1;
   // The run has finished: what follows is its result.
   bool finished = 2;
+  // The run the worker holds, which the assignment's run stands for.
+  RunId run = 3;
 }
 
 message Started {
   string build_id = 1;
+  RunId run = 2;
 }
 
 message RequestJob {
@@ -162,6 +174,9 @@ message Register {
   // Random, chosen by the worker per session: names its Control to its
   // Session.
   bytes session = 7;
+  // Every run it holds, and those it found gone as it started.
+  repeated HeldRun held = 8;
+  repeated RunId lost = 9;
 }
 
 message Heartbeat {
@@ -172,6 +187,9 @@ message Heartbeat {
   // Current Register.max_jobs: reachable build agents change. Unset by
   // workers predating the field.
   optional uint32 max_jobs = 4;
+  // Current Register.held and Register.lost.
+  repeated HeldRun held = 7;
+  repeated RunId lost = 8;
 }
 
 message BuildAssignment {
@@ -236,6 +254,7 @@ message BuildResult {
   repeated Manifest extras = 5; // with info
   // What the build used on the worker; all 0 when unknown.
   BuildUsage usage = 6;
+  RunId run = 7;
 }
 
 message BuildUsage {

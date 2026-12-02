@@ -25,6 +25,7 @@ fn running_build(root: &Path, socket: &Path, id: &str) -> Result<mpsc::Receiver<
     let st = ResumeState {
         dedupe_key: format!("key-{id}"),
         build_id: id.into(),
+        run: None,
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
         deadline_unix: Some(u64::MAX),

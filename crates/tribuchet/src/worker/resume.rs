@@ -5,7 +5,9 @@
 mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]
-mod held_tests;
+pub(super) mod held_tests;
+#[cfg(test)]
+mod run_report_tests;
 #[cfg(test)]
 mod silent_adopt_tests;
 
@@ -22,6 +24,8 @@ use super::build::supervise_agent;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox, unix_now};
 use crate::errors::chain;
 use crate::fsutil::io_ctx;
+use crate::proto::RunId;
+use delivery::{drop_held, fail_cancelled};
 
 pub(super) use delivery::{
     FinishedBuild, OutChunk, PackedExtra, PackedOutput, ResumableBuild, Usage, ack_delivery,
@@ -49,6 +53,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             Ok(BuildState::Finished {
                 dedupe_key,
                 build_id,
+                run,
                 exit_code,
                 usage,
                 error,
@@ -65,7 +70,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     dir: dir.clone(),
                     finished_at: Instant::now(),
                 };
-                ResumableBuild::insert(ctx, dedupe_key, build_id, dir, Some(fin));
+                ResumableBuild::insert_run(ctx, dedupe_key, (build_id, run), dir, Some(fin));
                 continue;
             }
             Err(_) => {
@@ -89,6 +94,11 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     );
                     let Some(deadline) = st.deadline_unix.filter(|_| agents::silent(&e)) else {
                         ctx.agents.release(socket);
+                        // Its agent answered without it: lost. One that
+                        // does not answer may have it still.
+                        if !agents::unreachable(&e) {
+                            ctx.lost.lock().unwrap().extend(st.run);
+                        }
                         remove_build_dir(&dir);
                         continue;
                     };
@@ -100,10 +110,10 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         // generation's daemon connection; without new ones a GC could
         // delete inputs under the still-running build.
         let gc_roots = re_root_inputs(&st.spec).await;
-        ResumableBuild::insert(
+        ResumableBuild::insert_run(
             ctx,
             st.dedupe_key.clone(),
-            st.build_id.clone(),
+            (st.build_id.clone(), st.run),
             dir.clone(),
             None,
         );
@@ -127,33 +137,54 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             drop(slot);
             match fin {
                 Ok(fin) => record_finished(&ctx, &key, fin),
-                Err(_) if drop_unassigned(&ctx, &key, &dir) => {}
-                Err(error) => record_finished(&ctx, &key, failed(dir, error)),
+                Err(e) => ended_without(&ctx, &st, dir, e),
             }
         });
     }
 }
 
+/// The wait for the agent of the held build `st` ended without its run:
+/// with `error`, the agent having `answered` that it no longer has it, or
+/// silent up to the deadline.
+fn ended_without(ctx: &Arc<WorkerCtx>, st: &ResumeState, dir: PathBuf, why: (String, bool)) {
+    let ((error, answered), key) = (why, &st.dedupe_key);
+    // A run the hub cancelled gets that verdict, once.
+    let told = fail_cancelled(ctx, key);
+    if answered || told {
+        // Its agent answered without it at last: lost, unless the hub had
+        // it dropped (a known cause). No result.
+        if !told {
+            ctx.lost.lock().unwrap().extend(st.run);
+        }
+        drop_held(ctx, key, &dir);
+    } else if !drop_unassigned(ctx, key, &dir) {
+        record_finished(ctx, key, failed(dir, error));
+    }
+}
+
 /// Ask the agent of the held build `st` once more and wait for its
 /// answer until `deadline` (a second at least: a socket takes no bound
-/// of zero). Err is what the build fails with: the agent no longer has
-/// it, or it was silent up to the deadline. A silent agent is set
-/// aside, so the rescan that reaches it cleans the build up.
+/// of zero). Err is what the build fails with, and whether the agent
+/// answered: it no longer has it, or it was silent up to the deadline.
+/// A silent agent is set aside, so the rescan that reaches it cleans the
+/// build up.
 fn wait_for_agent(
     ctx: &WorkerCtx,
     st: &ResumeState,
     deadline: u64,
-) -> Result<agents::AgentBuild, String> {
+) -> Result<agents::AgentBuild, (String, bool)> {
     let left = Duration::from_secs(deadline.saturating_sub(unix_now()).max(1));
     match agents::AgentBuild::adopt_within(&st.agent_socket, &st.build_id, left) {
         Ok((build, _)) => Ok(build),
         Err(e) if agents::silent(&e) => {
             ctx.agents.mark_down(&st.agent_socket);
-            Err("build timed out while its agent did not answer".into())
+            let why = "build timed out while its agent did not answer";
+            Err((why.into(), false))
         }
         Err(e) => {
             ctx.agents.release(st.agent_socket.clone());
-            Err(format!("the build's agent no longer has it: {}", chain(&e)))
+            let why = format!("the build's agent no longer has it: {}", chain(&e));
+            Err((why, !agents::unreachable(&e)))
         }
     }
 }
@@ -308,6 +339,9 @@ pub(super) enum BuildState {
     Finished {
         dedupe_key: String,
         build_id: String,
+        /// Absent from a state persisted before it.
+        #[serde(default)]
+        run: Option<RunId>,
         exit_code: i32,
         #[serde(default)]
         usage: Usage,
@@ -325,6 +359,9 @@ pub(super) struct ResumeState {
     pub(super) dedupe_key: String,
     /// Original assignment id: names the cgroup and the log file.
     pub(super) build_id: String,
+    /// The run; absent from a state persisted before it.
+    #[serde(default)]
+    pub(super) run: Option<RunId>,
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
@@ -474,12 +511,15 @@ mod tests {
     fn a_finished_state_written_before_usage_existed_still_loads() {
         let old = r#"{"phase":"finished","dedupe_key":"k","build_id":"b","exit_code":0,"error":"","outputs":[]}"#;
         let Ok(BuildState::Finished {
-            usage, exit_code, ..
+            usage,
+            exit_code,
+            run,
+            ..
         }) = serde_json::from_str(old)
         else {
             panic!("old finished state did not load");
         };
-        assert_eq!((exit_code, usage), (0, Usage::default()));
+        assert_eq!((exit_code, usage, run), (0, Usage::default(), None));
     }
 
     #[test]
@@ -493,6 +533,7 @@ mod tests {
         let st = BuildState::Finished {
             dedupe_key: "k".into(),
             build_id: "b".into(),
+            run: Some(RunId { epoch: 1, seq: 2 }),
             exit_code: 1,
             usage: u,
             error: String::new(),
@@ -500,10 +541,10 @@ mod tests {
             extras: vec![],
         };
         let json = serde_json::to_string(&st).unwrap();
-        let Ok(BuildState::Finished { usage, .. }) = serde_json::from_str(&json) else {
+        let Ok(BuildState::Finished { usage, run, .. }) = serde_json::from_str(&json) else {
             panic!("finished state did not round trip");
         };
-        assert_eq!(usage, u);
+        assert_eq!((usage, run), (u, Some(RunId { epoch: 1, seq: 2 })));
     }
 
     /// persist() serializes through a borrowing mirror of BuildState.
@@ -513,6 +554,7 @@ mod tests {
         let st = ResumeState {
             dedupe_key: "k".into(),
             build_id: "b1".into(),
+            run: Some(RunId { epoch: 3, seq: 4 }),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
             deadline_unix: Some(7),
@@ -523,7 +565,7 @@ mod tests {
         let BuildState::Running(back) = serde_json::from_str(&json).unwrap() else {
             panic!("expected Running");
         };
-        assert_eq!(back.build_id, "b1");
+        assert_eq!((back.build_id.as_str(), back.run), ("b1", st.run));
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, Some(7));
         assert!(json.contains(r#""deadline_unix":7,"#), "{json}");

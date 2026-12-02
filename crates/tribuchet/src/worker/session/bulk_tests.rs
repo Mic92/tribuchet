@@ -229,12 +229,16 @@ async fn a_resumed_builds_log_and_result_take_the_control() {
     }
 }
 
+/// The run each staged build is.
+const RUN: Option<RunId> = Some(RunId { epoch: 1, seq: 1 });
+
 /// A build staged for its launch; with no agent to run it, its thread
 /// reports a failure at once.
 fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
     let a = BuildAssignment {
         build_id: id.into(),
         dedupe_key: id.into(),
+        run: RUN,
         ..Default::default()
     };
     ActiveBuild::new(a, ctx.clone(), mpsc::unbounded_channel().0).unwrap()
@@ -290,6 +294,34 @@ async fn a_launched_builds_result_takes_the_control() {
         (both, vec![]),
         "(the Control, the Session)"
     );
+    // Each launch keeps its run for the result and state.json.
+    let map = ctx.resumable.lock().unwrap();
+    let runs = ["granted", "staged"].map(|k| map[k].run);
+    assert_eq!(runs, [RUN; 2], "the runs the launches keep");
+}
+
+/// A build whose staging fails is failed with its run.
+#[tokio::test]
+async fn an_aborted_builds_result_names_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let env = LaunchEnv {
+        ctx: &ctx,
+        out_tx: &out_tx,
+        build_timeout: None,
+        assignments: AtomicU64::default(),
+    };
+    let mut active = HashMap::new();
+    active.insert("staged".to_string(), staged(&ctx, "staged"));
+    let failed = Err(err_msg("staging failed"));
+    let mut ready = VecDeque::new();
+    let aborted = advance_staging(&mut active, &mut ready, "staged", failed, &env);
+    aborted.await.unwrap();
+    let Some(worker_message::Msg::Result(r)) = out_rx.try_recv().unwrap().msg else {
+        panic!("no result first");
+    };
+    assert_eq!(r.run, RUN, "the aborted build's run");
 }
 
 /// A chunk request the worker cannot serve is answered with a failed

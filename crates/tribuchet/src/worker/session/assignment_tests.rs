@@ -141,8 +141,8 @@ async fn a_declaration_counts_the_assignments_received() {
 }
 
 /// An assignment for a build the worker holds under its key is
-/// resumed, not staged. It is counted like any other: the hub
-/// counts it as sent.
+/// resumed, not staged, its Resumed naming the run held. It is counted
+/// like any other: the hub counts it as sent.
 async fn resumed_is_counted(finished: bool) {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
@@ -155,7 +155,9 @@ async fn resumed_is_counted(finished: bool) {
         dir: dir.path().into(),
         finished_at: Instant::now(),
     });
-    ResumableBuild::insert(&ctx, "k".into(), String::new(), dir.path().into(), finished);
+    let held = Some(RunId { epoch: 1, seq: 1 });
+    let ids = (String::new(), held);
+    ResumableBuild::insert_run(&ctx, "k".into(), ids, dir.path().into(), finished);
     let (to_worker, from_hub) = mpsc::channel(64);
     let mut inbound = hub_stream(from_hub).await;
     let (_to_bulk, from_bulk) = mpsc::channel(1);
@@ -173,8 +175,12 @@ async fn resumed_is_counted(finished: bool) {
     let by_key = HubMessage { msg: Some(by_key) };
     let counted = async {
         to_worker.send(Ok(by_key)).await.unwrap();
-        let resumed = |m| matches!(m, worker_message::Msg::Resumed(_)).then_some(());
-        next(&mut out_rx, resumed).await;
+        let resumed = |m| match m {
+            worker_message::Msg::Resumed(r) => Some(r.run),
+            _ => None,
+        };
+        let run = next(&mut out_rx, resumed).await;
+        assert_eq!(run, held, "the run Resumed names");
         let declared = next(&mut out_rx, |m| match m {
             worker_message::Msg::RequestJob(r) => Some(r.assignments),
             _ => None,

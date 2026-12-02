@@ -180,6 +180,7 @@ impl ActiveBuild {
         let resume = ResumeState {
             dedupe_key: a.dedupe_key.clone(),
             build_id: a.build_id.clone(),
+            run: a.run,
             pid: build.pid,
             spec,
             deadline_unix: deadline_at(unix_now(), timeout),
