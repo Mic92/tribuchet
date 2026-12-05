@@ -229,13 +229,21 @@ def gh_api(path: str) -> Any | None:
     """GET the GitHub REST API via ``gh``; ``None`` on transient errors so
     poll-loop callers treat them as "not yet". ``gh`` carries its own CA
     bundle, which the macOS runner's Python lacks."""
-    r = subprocess.run(
-        ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        r = subprocess.run(
+            ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as e:
+        # stderr is bytes here even with text=True
+        err = e.stderr.decode(errors="replace") if e.stderr else ""
+        print(f"gh api {path}: timed out {err.strip()}", file=sys.stderr, flush=True)
+        return None
     if r.returncode != 0:
+        print(f"gh api {path}: {r.stderr.strip()}", file=sys.stderr, flush=True)
         return None
     try:
         return json.loads(r.stdout)
