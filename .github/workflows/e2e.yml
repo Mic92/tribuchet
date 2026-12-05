@@ -154,6 +154,16 @@ jobs:
           # contain '_' (x86_64-linux), so use the sanitised slug.
           hostname: tw-${{ matrix.slug }}-${{ github.run_id }}
 
+      # The action points macOS at MagicDNS (100.100.100.100) as its only
+      # resolver. tailscaled then has no upstream left to forward to, so
+      # every public name (api.github.com, the caches) fails to resolve.
+      # The worker reaches the hub by IP and needs no MagicDNS.
+      - name: restore the runner's resolver
+        if: runner.os == 'macOS'
+        run: |
+          sudo networksetup -setdnsservers Ethernet empty
+          sudo networksetup -setsearchdomains Ethernet empty
+
       # nixbot's cache push lands shortly after buildbot succeeds.
       - run: python3 .github/scripts/e2e/run.py wait-buildbot "$E2E_SHA"
 
