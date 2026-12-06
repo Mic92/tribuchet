@@ -25,8 +25,17 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
+#[cfg(all(test, target_os = "linux"))]
+use std::sync::{Mutex, TryLockError};
+#[cfg(all(test, target_os = "linux"))]
+use std::thread;
+#[cfg(all(test, target_os = "linux"))]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
+use rustix::fs::{Mode, OFlags, open};
+#[cfg(target_os = "linux")]
+use rustix::io::{Errno, write};
 #[cfg(target_os = "linux")]
 use rustix::pipe::{PipeFlags, pipe_with};
 
@@ -250,6 +259,7 @@ fn build_command(spec: &SandboxSpec) -> Result<(Command, Option<OwnedFd>), Error
     // Own process group, so orphaned builder children can be killed
     // after the builder exits.
     CommandExt::process_group(&mut cmd, 0);
+    unprotect_from_oom(&mut cmd);
     // The derivation env must not reach the pre-sandbox setup stage
     // (worker binary, worker host credentials): LD_PRELOAD would run
     // client code outside the sandbox. With the spec on stdin the env
@@ -267,6 +277,60 @@ fn build_command(spec: &SandboxSpec) -> Result<(Command, Option<OwnedFd>), Error
     }
     cmd.stdin(Stdio::null());
     Ok((cmd, None))
+}
+
+/// Start a build at oom_score_adj 0: the agent unit runs at -1000, which
+/// its children inherit along with that floor. Written while the child
+/// still holds the agent's CAP_SYS_RESOURCE, 0 resets the floor as well,
+/// so the build cannot lower its score again. An agent without the
+/// capability leaves the floor as it is. EACCES means the floor is
+/// already above 0: nothing to undo.
+#[cfg(target_os = "linux")]
+pub fn unprotect_from_oom(cmd: &mut Command) {
+    // SAFETY: open, write and close are async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            let fd = open(
+                c"/proc/self/oom_score_adj",
+                OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            match write(&fd, b"0") {
+                Ok(_) | Err(Errno::ACCESS) => Ok(()),
+                Err(e) => Err(e.into()),
+            }
+        });
+    }
+}
+
+/// Run `f` while this process is at OOM score 1000; returns the score
+/// read after `f` with its result. Any process may raise its score and
+/// write an earlier one back. One caller at a time; a second one fails
+/// after ten minutes, so no test waits for ever on an `f` of another.
+#[cfg(all(test, target_os = "linux"))]
+pub fn at_oom_score_1000<T>(f: impl FnOnce() -> T) -> (String, T) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let asked = Instant::now();
+    let _one = loop {
+        match ONE.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                assert!(
+                    asked.elapsed() < Duration::from_mins(10),
+                    "the score stays raised"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // held either way: a poisoned lock still carries its guard
+            held => break held,
+        }
+    };
+    let own = "/proc/self/oom_score_adj";
+    let before = fs::read_to_string(own).unwrap();
+    fs::write(own, "1000").unwrap();
+    let out = f();
+    let after = fs::read_to_string(own).unwrap();
+    fs::write(own, before).unwrap();
+    (after.trim().to_owned(), out)
 }
 
 /// Spawn the sandboxed build with stdout/stderr on `log`. The build

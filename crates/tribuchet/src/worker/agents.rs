@@ -286,10 +286,16 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
+    #[cfg(target_os = "linux")]
+    use std::sync::mpsc;
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
     use std::{env, thread};
 
     use crate::tmpdir::pack_zstd_dir;
     use crate::worker::agent;
+    #[cfg(target_os = "linux")]
+    use crate::worker::sandbox::at_oom_score_1000;
 
     /// A dev-mode agent (self-bound socket, same uid) plus a staged
     /// tmp dir pack for it, shared by the tests below.
@@ -379,6 +385,44 @@ mod tests {
         assert!(!output.exists());
         assert!(!build.scratch_dir.exists());
         Ok(())
+    }
+
+    /// A build does not keep its agent's OOM score: started by an agent
+    /// at 1000, the builder runs at 0, and the agent is still at 1000
+    /// after the start. The agent is a thread of this process, whose
+    /// score is raised around the start. Where the kernel refuses 0 (a
+    /// floor above 0, which only a privileged process sets), the builder
+    /// must start all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_build_does_not_keep_its_agents_oom_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+        let req = start_request(
+            "00000000000000000000000000000002",
+            "read -r adj </proc/self/oom_score_adj; echo adj=$adj; \
+             [ \"$adj\" = 0 ] || ! (echo 0 >/proc/self/oom_score_adj) 2>/dev/null"
+                .into(),
+            vec![],
+        );
+        let log_path = dir.path().join("build.log");
+        let log_w = fs::File::create(&log_path).unwrap();
+        let pack = fs::File::open(&pack_path).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            // unwrapped only once the earlier score is written back
+            let (own, build) = at_oom_score_1000(|| {
+                AgentBuild::start(&socket, &req, &pack, &log_w).map_err(|e| e.to_string())
+            });
+            let _ = tx.send((own, build.unwrap().wait_exit().unwrap().exit_code));
+        });
+        // bounds the Start reply and the exit notice together
+        let (own, code) = rx
+            .recv_timeout(Duration::from_mins(10))
+            .expect("no answer from the agent");
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(code, 0, "the build kept its agent's score: {log}");
+        assert_eq!(own, "1000", "the agent gave up its own score");
     }
 
     /// The generated seatbelt profile, applied by a real agent: the
