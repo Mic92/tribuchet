@@ -22,6 +22,7 @@
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
 mod harness;
+mod syscalls;
 
 use std::time::Instant;
 

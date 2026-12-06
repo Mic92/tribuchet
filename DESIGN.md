@@ -89,7 +89,10 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   tmp dir is bind-mounted at `tmpDirInSandbox`, minimal `/dev` (nodes,
   `/dev/shm` tmpfs, devpts), fresh `/proc`, loopback brought up, stub
   `/etc/passwd`, then `pivot_root` + detach of the old root. The uid is
-  remapped via the user namespace (no separate build uid yet). When the
+  remapped via the user namespace (no separate build uid yet). Last,
+  before the builder execs, Nix's seccomp filter is loaded (`setupSeccomp`
+  in Nix 2.35: EPERM for setuid/setgid mode changes, ENOTSUP for extended
+  attributes; needs libseccomp 2.5.5 or newer). When the
   worker's cgroup is delegated (systemd `Delegate=yes`), each build runs
   in its own cgroup with an optional `memory.max`, torn
   down via `cgroup.kill`. `--sandbox-bin-sh` binds a static shell at
