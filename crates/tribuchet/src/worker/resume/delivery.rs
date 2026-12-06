@@ -215,7 +215,7 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
 
 /// Persist for redelivery by a replacement worker; the rename
 /// atomically supersedes the running state.
-fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
+pub(in crate::worker) fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
     let state = BuildState::Finished {
         dedupe_key: key.to_string(),
         build_id: build_id.to_string(),
