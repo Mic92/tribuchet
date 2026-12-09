@@ -15,12 +15,13 @@
 //!   sends no second assignment (DD8a) and answers 222; the client's Nix
 //!   rebuilds it itself, without a duplicate submission, and its build
 //!   exits 0.
+//! - Step 9b (OQ1, decided (c)): a producer whose client's Nix cannot
+//!   build it itself is refused by attach before anything is submitted.
 //! - DD1b: a fixed-output producer. The probe first: the hub's own Nix,
 //!   stock, builds one itself, sandboxed (no external builder); then the
 //!   same through Tribuchet, which must answer as stock Nix did.
 //!
-//! Not here: a client that cannot build a producer itself (step 9b, a
-//! later change), a build.json's drvPath (no released Nix writes it), and
+//! Not here: a build.json's drvPath (no released Nix writes it), and
 //! the network feature a fixed-output build's dispatch would name (not in
 //! this tree's hub).
 
@@ -326,6 +327,37 @@ fn step9() {
     }
 }
 
+fn step9b() {
+    // Requires a feature the hub's Nix lacks (its system-features keep
+    // NixOS' defaults, big-parallel among them): its build.json says
+    // canBuildLocally false.
+    let refused = run(
+        Node::Hub,
+        "nix-build /etc/tt/producer.nix --argstr name p9b --arg features '[\"tt-elsewhere\"]' \
+         --no-out-link 2>&1",
+    );
+    println!(
+        "[dyndrv] step 9b: exit {}\n{}",
+        refused.code,
+        refused.combined()
+    );
+    assert_ne!(refused.code, 0, "the producer was built");
+    assert_eq!(can_build_locally("p9b"), "false", "step 9b's client");
+    assert!(
+        refused
+            .combined()
+            .contains("refuses a dynamic-derivation producer"),
+        "{}",
+        refused.combined()
+    );
+    let queued = count(Node::Hub, HUB, "queueing build.*p9b");
+    assert_eq!(queued, 0, "the refused producer reached the hub");
+    assert!(
+        dispatches("p9b").is_empty(),
+        "the refused producer was dispatched"
+    );
+}
+
 /// The NAR hash of the object a fixed-output producer named `name`
 /// submits (producer.nix names it `name`-object).
 fn submitted_hash(name: &str) -> String {
@@ -400,5 +432,6 @@ fn producers_through_tribuchet() {
     succeed(Node::Worker, "systemctl stop tribuchet-worker");
     step1();
     step9();
+    step9b();
     d1b();
 }
