@@ -277,18 +277,26 @@ async fn a_tie_stays_with_the_asker() {
     assert!(take(&state, &x).await.is_some(), "left to an equal");
 }
 
-/// A worker that registered no cores, or none it can count, gives the
-/// hub nothing to weigh it by: where it could take the build with an
-/// idle slot, the asker keeps it, as before.
+/// A worker that registered no cores is weighed by its max_jobs (2
+/// here), one that registered 0 by one core, and neither stops the
+/// weighing of the others.
 #[tokio::test]
-async fn nothing_is_weighed_where_a_free_session_reported_no_cores() {
-    for unknown in [None, Some(0)] {
-        let state = hub();
-        let a = sized(&state, 1, Some(1), 1);
-        let (_x, _y) = (sized(&state, 1, unknown, 0), sized(&state, 1, Some(64), 0));
-        let _client = queue(&state, 0).await;
-        assert!(take(&state, &a).await.is_some(), "weighed, {unknown:?}");
-    }
+async fn a_worker_without_cores_is_weighed_by_its_max_jobs_at_least_one() {
+    // One build on 1 core, none on 2.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 1), sized(&state, 1, None, 0));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "weighing turned off");
+    // Two builds on 1 core, two on 2.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 2), sized(&state, 1, None, 2));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "not weighed by max_jobs");
+    // One build on 1 core, none on 0 counted as 1.
+    let state = hub();
+    let (a, _x) = (sized(&state, 1, Some(1), 1), sized(&state, 1, Some(0), 0));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "0 cores not counted as 1");
 }
 
 /// A session with every slot busy leaves a build to the session with
@@ -491,11 +499,11 @@ fn a_session_wants_builds_with_no_client_given_up_only_where_they_cost_it_one() 
     }
 }
 
-/// A seat wants nothing given up for a build it takes itself, nor where a
-/// free seat's cores are unknown and builds per core rank nothing. The
-/// asker takes the build in each case; build 2 has no client.
+/// A seat wants nothing given up for a build it takes itself, and a
+/// free seat without cores is weighed by its max_jobs, so the asker
+/// does not keep the build as an equal. Build 2 has no client.
 #[test]
-fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
+fn the_winner_wants_nothing_given_up_and_a_seat_without_cores_is_weighed() {
     let open: HashSet<String> = ["2".to_owned()].into();
     let j = job(9, Arc::new(Replay::default()));
     // The asker, 3 builds on 8 cores, one with no client, wins over 2 on 4.
@@ -505,11 +513,13 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     assert!(Scan::new(&state.rooms, a.id, None, &open).keeps(&j));
     assert!(a.room.take_wants().is_empty(), "the winner wants");
     assert!(b.room.take_wants().is_empty());
-    // A third session without cores: the asker keeps it as an equal.
+    // A third session without cores, weighed as 2 cores with no build:
+    // the asker, 2 builds on 4, is the fullest and does not keep it.
     let state = hub();
     let a = sized(&state, 1, Some(4), 2);
-    let b = sized(&state, 1, Some(8), 3);
+    let _b = sized(&state, 1, Some(8), 3);
     let _c = idle(&state, 1);
-    assert!(Scan::new(&state.rooms, a.id, None, &open).keeps(&j));
-    assert!(b.room.take_wants().is_empty(), "wanted unweighed");
+    let keeps = Scan::new(&state.rooms, a.id, None, &open).keeps(&j);
+    assert!(!keeps, "kept as an equal of a seat without cores");
+    assert!(a.room.take_wants().is_empty(), "the asker wants");
 }

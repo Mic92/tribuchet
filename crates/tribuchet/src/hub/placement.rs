@@ -22,8 +22,9 @@ pub(super) struct Room {
     caps: WorkerCaps,
     /// Holds the builds the session runs or is being sent.
     router: Router,
-    /// What its worker registered, where that is a number of cores.
-    cores: Option<u32>,
+    /// The cores its worker registered, else its max_jobs (a worker
+    /// predating the field), at least one.
+    cores: u32,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
     /// Stored, so that a wake sent while its loop is busy is not lost.
@@ -44,11 +45,12 @@ impl Room {
         router: &Router,
         cores: Option<u32>,
     ) -> Self {
+        let cores = cores.unwrap_or(caps.max_jobs).max(1);
         Self {
             admission,
             caps,
             router: router.clone(),
-            cores: cores.filter(|c| *c > 0),
+            cores,
             handing: AtomicBool::new(false),
             wake: Notify::new(),
             wants: Mutex::default(),
@@ -109,9 +111,8 @@ struct Seat {
 
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
-/// to one with fewer builds per core, where all with an idle slot
-/// registered their cores. One whose worker does not tell its idle
-/// slots keeps what it finds.
+/// to one with fewer builds per core. One whose worker does not tell
+/// its idle slots keeps what it finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -156,26 +157,17 @@ impl<'a> Scan<'a> {
             return true;
         }
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
-        let known = |s: &Seat| !free(s) || s.room.cores.is_some();
-        let weigh = self.seats.iter().all(known);
-        let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
-            (Some(a_cores), Some(b_cores)) if weigh => {
-                fuller((a.builds, a_cores), (b.builds, b_cores))
-            }
-            _ => cmp::Ordering::Equal,
-        };
+        let load = |s: &Seat| (s.builds, s.room.cores);
+        let order = |a: &Seat, b: &Seat| fuller(load(a), load(b));
         // Of equals the asker, then the first, which is the oldest.
         let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
         let least = seats.min_by(|(_, a), (_, b)| order(a, b).then(b.asks.cmp(&a.asks)));
         let least = least.map(|(i, _)| i);
         // A seat with an idle slot that would take the build were its
         // builds with no client given up, and does not, wants them given up.
-        let freed = |s: &Seat, win: &Seat| match (s.room.cores, win.room.cores) {
-            (Some(cores), Some(win_cores)) if weigh => {
-                let without = s.builds.saturating_sub(s.clientless);
-                fuller((without, cores), (win.builds, win_cores)).is_lt()
-            }
-            _ => false,
+        let freed = |s: &Seat, win: &Seat| {
+            let without = s.builds.saturating_sub(s.clientless);
+            fuller((without, s.room.cores), load(win)).is_lt()
         };
         if let Some(win) = least.map(|i| &self.seats[i]) {
             for (i, s) in self.seats.iter().enumerate().filter(|(_, s)| free(s)) {
