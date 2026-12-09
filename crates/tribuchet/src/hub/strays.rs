@@ -1,5 +1,7 @@
 //! Runs of builds the hub ended that their worker still lists as held.
 
+use std::collections::HashSet;
+
 use tokio::time::Instant;
 
 use super::relay::CANCEL_GRACE;
@@ -27,18 +29,24 @@ impl HubState {
         on.insert(job.key.clone(), run);
     }
 
+    /// The keys of the queued builds, which `strays` counts as wanted.
+    pub(super) async fn queued_keys(&self) -> HashSet<String> {
+        let queue = self.queue.lock().await;
+        queue.iter().map(|j| j.key.clone()).collect()
+    }
+
     /// Hands `send` a Cancel for each run session `worker` of worker
     /// `name` lists as held, of a build this hub dispatched there,
-    /// under whose key no build was listed at this session's listings
-    /// for over `CANCEL_GRACE` (`first`, the registration's, starts the
-    /// count anew): nothing else the hub sends ends such a run. A
-    /// build held from before a hub restart has no note. `send` says
-    /// whether it took the Cancel.
+    /// under whose key no build was wanted (`queued`, or listed for
+    /// dedupe) at this session's listings for over `CANCEL_GRACE`
+    /// (`first`, the registration's, starts the count anew): nothing
+    /// else the hub sends ends such a run. A build held from before a
+    /// hub restart has no note. `send` says whether it took the Cancel.
     pub(super) fn strays(
         &self,
         worker: u64,
         name: &str,
-        first: bool,
+        (first, queued): (bool, HashSet<String>),
         mut send: impl FnMut(CancelBuild) -> bool,
     ) {
         let inflight = self.inflight.lock().unwrap();
@@ -49,7 +57,7 @@ impl HubState {
         };
         let now = Instant::now();
         on.retain(|k, run| {
-            let wanted = inflight.by_key.contains_key(k);
+            let wanted = queued.contains(k) || inflight.by_key.contains_key(k);
             if wanted || first {
                 run.unwanted_since = None;
             }

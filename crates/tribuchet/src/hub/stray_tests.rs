@@ -380,3 +380,25 @@ async fn a_run_is_told_to_stop_once_and_a_cancel_with_no_room_is_tried_again() {
         "one Cancel was to come: at the first listing with room, and no other"
     );
 }
+
+/// A build queued under the key wants the run, as one listed for dedupe
+/// does: past the grace the run is still not told to stop.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_key_a_queued_build_wants_is_not_cancelled() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    state.ran("w", &job(Arc::default()));
+    let held = ["k1".to_owned()].into();
+    state.held.lock().unwrap().insert(0, held);
+    state.queue.lock().await.push_back(job(Arc::default()));
+    let mut sent = Vec::new();
+    state.strays(0, "w", (true, state.queued_keys().await), |c| {
+        sent.push(c.build_id);
+        true
+    });
+    sleep(CANCEL_GRACE + STEP).await;
+    state.strays(0, "w", (false, state.queued_keys().await), |c| {
+        sent.push(c.build_id);
+        true
+    });
+    assert_eq!(sent, NONE, "a run a queued build wants was told to stop");
+}

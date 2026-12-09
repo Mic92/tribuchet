@@ -154,14 +154,14 @@ async fn route_loop(
     // then each heartbeat) a run no build has wanted for over the grace is
     // told to stop. Never waits for room: a Cancel that finds none is
     // tried at the next listing.
-    let cancel_strays = |first| {
-        state.strays(worker, &name, first, |c| {
+    let cancel_strays = |at| {
+        state.strays(worker, &name, at, |c| {
             let cancel = hub_message::Msg::Cancel(c);
             let cancel = Ok(HubMessage { msg: Some(cancel) });
             out_tx.try_send(cancel).is_ok()
         });
     };
-    cancel_strays(true);
+    cancel_strays((true, state.queued_keys().await));
     loop {
         let m = match tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()).await {
             Err(_) => {
@@ -188,7 +188,7 @@ async fn route_loop(
             state.held.lock().unwrap().insert(worker, keys);
         }
         if matches!(m, worker_message::Msg::Heartbeat(_)) {
-            cancel_strays(false);
+            cancel_strays((false, state.queued_keys().await));
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
