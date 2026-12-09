@@ -406,7 +406,10 @@ mod tests {
     /// limits; a build without one is for any worker of its system.
     #[test]
     fn a_limit_requires_a_worker_that_applies_it() {
-        assert!(job_features(&base_request()).is_empty());
+        assert_eq!(
+            job_features(&base_request()),
+            [] as [std::string::String; 0]
+        );
         let mut req = base_request();
         req.timeout_secs = 600;
         assert_eq!(job_features(&req), [CLIENT_LIMITS]);
@@ -457,7 +460,10 @@ mod tests {
         let code = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
         assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
         let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
-        assert!(svc.state.queue.lock().await[0].features.is_empty());
+        assert_eq!(
+            svc.state.queue.lock().await[0].features,
+            [] as [std::string::String; 0]
+        );
     }
 
     /// canLocal is each client's: clients whose Nix can and cannot build a
