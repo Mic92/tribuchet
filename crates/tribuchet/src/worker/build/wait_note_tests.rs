@@ -9,7 +9,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::{ActiveBuild, WorkerCtx};
-use crate::errors::Result;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::worker::resume::ResumableBuild;
 
@@ -21,23 +20,20 @@ const WAIT_NOTE: &str =
 
 /// A staged build in its worker's registry for the session behind
 /// `out_tx`, as it is when its start begins.
-fn launched(
-    dir: &Path,
-    out_tx: &mpsc::Sender<WorkerMessage>,
-) -> Result<(Arc<WorkerCtx>, ActiveBuild)> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![])?;
+fn launched(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> (Arc<WorkerCtx>, ActiveBuild) {
+    let ctx = WorkerCtx::for_test(dir, 1, vec![]).expect("a test worker");
     let (wake, _) = mpsc::unbounded_channel();
     let a = BuildAssignment {
         build_id: ID.into(),
         dedupe_key: KEY.into(),
         ..BuildAssignment::default()
     };
-    let build = ActiveBuild::new(a, ctx.clone(), wake)?;
+    let build = ActiveBuild::new(a, ctx.clone(), wake).expect("a build");
     ResumableBuild::insert(&ctx, KEY.into(), ID.into(), build.dir.clone(), None);
     let mut map = ctx.resumable.lock().unwrap();
     map.get_mut(KEY).expect("just inserted").out_tx = Some(out_tx.clone());
     drop(map);
-    Ok((ctx, build))
+    (ctx, build)
 }
 
 /// Every message queued for a session so far: log chunks, each as
@@ -57,10 +53,10 @@ fn logged(rx: &mut mpsc::Receiver<WorkerMessage>) -> Vec<(String, String)> {
 /// build id it knows: an assignment that took the build over before
 /// its wait began replaced both.
 #[test]
-fn the_session_holding_the_build_is_told_under_its_build_id() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn the_session_holding_the_build_is_told_under_its_build_id() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
     let (tx, _rx) = mpsc::channel(4);
-    let (ctx, build) = launched(dir.path(), &tx)?;
+    let (ctx, build) = launched(dir.path(), &tx);
     let (later_tx, mut later_rx) = mpsc::channel(4);
     let mut map = ctx.resumable.lock().unwrap();
     let e = map.get_mut(KEY).expect("launched");
@@ -70,17 +66,16 @@ fn the_session_holding_the_build_is_told_under_its_build_id() -> Result<()> {
     build.tell_waiting();
     let told = [(LATER_ID.to_owned(), WAIT_NOTE.to_owned())];
     assert_eq!(logged(&mut later_rx), told);
-    Ok(())
 }
 
 /// A session whose queue is full is not waited for: the note is
 /// dropped and the call returns. A form that waits for room stands
 /// here with the registry locked; the 30 s end that form alone.
 #[test]
-fn a_full_session_is_not_waited_for() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn a_full_session_is_not_waited_for() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
     let (tx, _rx) = mpsc::channel(1);
-    let (_ctx, build) = launched(dir.path(), &tx)?;
+    let (_ctx, build) = launched(dir.path(), &tx);
     tx.try_send(WorkerMessage::default()).expect("one place");
     let (done, finished) = sync::mpsc::channel();
     thread::spawn(move || {
@@ -91,5 +86,4 @@ fn a_full_session_is_not_waited_for() -> Result<()> {
         finished.recv_timeout(Duration::from_secs(30)).is_ok(),
         "tell_waiting still waits for room in a full session after 30 s"
     );
-    Ok(())
 }
