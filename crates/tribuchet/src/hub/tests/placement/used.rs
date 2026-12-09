@@ -4,6 +4,7 @@ mod censored;
 mod levels;
 mod memory;
 mod record;
+mod sources;
 
 use crate::hub::placement::Used;
 use crate::hub::state::Inflight;

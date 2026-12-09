@@ -1,10 +1,13 @@
 //! The cores and the memory builds of a name used, as their workers
 //! measured them: what a queued or running build of that name is taken
-//! to weigh. A name with no run takes the longest dash-prefix of its
-//! stem with runs (of every stem that is or starts with it), then its
-//! class (its system, and whether it declares big-parallel), then a
-//! prior; a name whose runs all failed, the first of those with a
-//! success. A failed run bounds memory from below, and has no timing.
+//! to weigh. A build whose sources (sources.rs) have a run that
+//! succeeded takes their runs, those of its stem's builds that consumed
+//! the same content-addressed inputs. A name with no run takes the
+//! longest dash-prefix of its stem with runs (of every stem that is or
+//! starts with it), then its class (its system, and whether it declares
+//! big-parallel), then a prior; a name whose runs all failed, the first
+//! of those with a success. A failed run bounds memory from below, and
+//! has no timing.
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
@@ -31,6 +34,7 @@ const DECLARED: (u64, u64) = (17_800, 77 << 29);
 /// Where an expectation came from, most specific first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::hub) enum Level {
+    Source,
     Key,
     Prefix,
     Class,
@@ -40,6 +44,7 @@ pub(in crate::hub) enum Level {
 impl Level {
     pub(in crate::hub) fn name(self) -> &'static str {
         match self {
+            Self::Source => "source",
             Self::Key => "key",
             Self::Prefix => "prefix",
             Self::Class => "class",
@@ -160,6 +165,9 @@ impl Runs {
 
 #[derive(Default)]
 struct Tables {
+    /// "system/stem/sources" to the runs of the builds of that stem
+    /// that consumed those sources.
+    sources: HashMap<String, Runs>,
     /// "system/stem" to its runs.
     keys: HashMap<String, Runs>,
     /// "system/prefix" to the runs of every stem that is or starts
@@ -289,6 +297,18 @@ impl Used {
     /// below what its build needed; a kill counts. A build without a
     /// name teaches its class.
     pub(in crate::hub) fn result(&self, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
+        self.result_of(req, exit_code, usage, None);
+    }
+
+    /// `result`, of a build whose sources' digest is `sources`: its
+    /// sources' runs learn it too, as its name's do.
+    pub(in crate::hub) fn result_of(
+        &self,
+        req: &BuildRequest,
+        exit_code: i32,
+        usage: &BuildUsage,
+        sources: Option<&str>,
+    ) {
         let (oom, peak) = (usage.oom_killed, usage.peak_memory_bytes);
         if peak == 0 {
             return;
@@ -310,6 +330,10 @@ impl Used {
         let Some(stem) = name_of(req).map(stem) else {
             return;
         };
+        if let Some(s) = sources {
+            let at = format!("{system}/{stem}/{s}");
+            (t.sources.entry(at).or_default()).learn(run, WINDOW, true);
+        }
         (t.keys.entry(format!("{system}/{stem}")).or_default()).learn(run, WINDOW, true);
         for pre in iter::once(stem.as_str()).chain(prefixes(&stem)) {
             (t.prefixes.entry(format!("{system}/{pre}")).or_default()).learn(run, WINDOW, true);
@@ -322,13 +346,38 @@ impl Used {
     /// else its largest; a class's p90. Cores: the median of successes,
     /// else the class's, else the prior's. A name with no success takes
     /// the first kin with one, no lower than its own largest peak.
+    #[cfg(test)]
     pub(in crate::hub) fn expected(&self, req: &BuildRequest) -> Expected {
+        self.expected_of(req, None)
+    }
+
+    /// `expected`, of a build whose sources' digest is `sources`: where
+    /// a run of them succeeded with running time, their runs, as a
+    /// name's (level Source). Else as `expected`, no lower than their
+    /// largest peak: a run killed for memory bounds its build's need
+    /// from below, though the stem's runs since were smaller.
+    pub(in crate::hub) fn expected_of(
+        &self,
+        req: &BuildRequest,
+        sources: Option<&str>,
+    ) -> Expected {
         let t = self.tables.lock().unwrap();
         let system = &req.system;
         let class = t.classes.get(&format!("{system}/{}", declared(req)));
         let prior = if declared(req) { DECLARED } else { UNSEEN };
         let fallback = class.and_then(Runs::timing).map_or(prior.0, |c| c.0);
         let stem = name_of(req).map(stem);
+        let at = |(s, d)| t.sources.get(&format!("{system}/{s}/{d}"));
+        let sources = stem.as_deref().zip(sources).and_then(at);
+        if let Some((r, (milli, secs))) = sources.and_then(|r| Some((r, r.timing()?))) {
+            return Expected {
+                milli,
+                bytes: r.largest(false).unwrap_or(prior.1),
+                secs: Some(secs),
+                level: Level::Source,
+                oom: r.oom,
+            };
+        }
         let key = (stem.as_deref()).and_then(|s| t.keys.get(&format!("{system}/{s}")));
         let failed = key.filter(|r| !r.succeeded());
         let measured = |r: &&Runs| failed.is_none() || r.succeeded();
@@ -347,7 +396,8 @@ impl Used {
             _ => r.largest(false),
         });
         let bytes = peak.unwrap_or(prior.1);
-        let floor = failed.and_then(|r| r.largest(false));
+        let floors = [failed, sources].into_iter().flatten();
+        let floor = floors.filter_map(|r| r.largest(false)).max();
         Expected {
             milli: timing.map_or(fallback, |t| t.0),
             bytes: floor.map_or(bytes, |p| p.max(bytes)),
@@ -358,11 +408,13 @@ impl Used {
     }
 
     /// The bytes a build is taken to use (expected).
+    #[cfg(test)]
     pub(in crate::hub) fn peak(&self, req: &BuildRequest) -> u64 {
         self.expected(req).bytes
     }
 
     /// The milli-cores a build is taken to use (expected).
+    #[cfg(test)]
     pub(in crate::hub) fn expect(&self, req: &BuildRequest) -> u64 {
         self.expected(req).milli
     }

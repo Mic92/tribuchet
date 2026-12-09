@@ -395,7 +395,7 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
-        let expected = state.used.expected(&job.req);
+        let expected = state.used.expected_of(&job.req, job.sources.as_deref());
         let dispatched = {
             let a = admission.lock().unwrap();
             Dispatched {

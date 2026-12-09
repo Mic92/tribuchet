@@ -150,8 +150,8 @@ impl<'a> Scan<'a> {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
         }
-        let more = self.used.expect(&job.req);
-        let bytes = self.used.peak(&job.req);
+        let e = self.used.expected_of(&job.req, job.sources.as_deref());
+        let (more, bytes) = (e.milli, e.bytes);
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
         let known = |s: &Seat| !free(s) || s.room.cores.is_some();
         let weigh = self.seats.iter().all(known);
