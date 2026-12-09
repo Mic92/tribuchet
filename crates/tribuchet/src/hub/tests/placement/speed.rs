@@ -91,6 +91,55 @@ fn runs_shorter_than_a_second_are_not_compared() {
     assert!(used.speed("b").is_some(), "a mean of a second");
 }
 
+/// A worker's speed is its rate on a build's work, not its fixed cost
+/// per build: e, with more of that cost (90 ms where b has 40 ms), runs
+/// a 300 s build that b takes 420 s for. With twenty short runs to each
+/// long one, taught from every length, e would read about 0.46x b and
+/// the long build be expected sooner on b. The short runs teach
+/// nothing: e reads 1.4x b, and the long one sooner.
+#[test]
+fn a_short_build_teaches_no_speed() {
+    for short in [0, 20] {
+        let used = Used::default();
+        for _ in 0..300 {
+            for _ in 0..short {
+                run(&used, "obs-1", "e", 90);
+                run(&used, "obs-1", "b", 40);
+            }
+            run(&used, "long-1", "e", 300_000);
+            run(&used, "long-1", "b", 420_000);
+        }
+        let r = ratio(&used, "e", "b");
+        assert!((r / 1.4 - 1.0).abs() < 0.05, "{short}: e read {r}x b");
+        let unit = used.secs(&named("long-1")).expect("timed");
+        let on = |w| unit / used.speed(w).expect("compared");
+        let (e, b) = (on("e"), on("b"));
+        assert!(e < b, "{short}: the long build in {e} s on e, {b} s on b");
+    }
+}
+
+/// The cut is on a length two runs share, their mean, so noise selects
+/// neither: names near 1 s, a 1.4x b, each run off by e^-0.3, 1 or
+/// e^0.3 in all nine pairs, read a 1.4x b within 5 %. Cut by each run's
+/// own length, only a's noisily slow runs would be kept: about 1.2x.
+#[test]
+fn the_cut_selects_no_run_by_its_noise() {
+    let used = Used::default();
+    // 1.2 s / 1.4 and 1.2 s, each times e^-0.3, 1 and e^0.3, in ms.
+    let (a, b) = ([635, 857, 1157], [889, 1200, 1620]);
+    for round in 0..100 {
+        for (i, ma) in a.into_iter().enumerate() {
+            for (j, mb) in b.into_iter().enumerate() {
+                let name = format!("s{round}x{i}x{j}-1");
+                run(&used, &name, "a", ma);
+                run(&used, &name, "b", mb);
+            }
+        }
+    }
+    let r = ratio(&used, "a", "b");
+    assert!((r / 1.4 - 1.0).abs() < 0.05, "a read {r}x b, not 1.4x");
+}
+
 /// Many comparisons recover the ratio, and one run a thousand times
 /// as long then moves it by a bounded step.
 #[test]
