@@ -19,6 +19,7 @@ use tonic::Status;
 use super::metrics::Metrics;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
+use crate::errors::Error;
 use crate::errors::{Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
@@ -87,16 +88,7 @@ pub(super) async fn run_job(
                 continue;
             }
             () = given_up.cancelled(), if !cancel_sent => {
-                tracing::info!(id = job.id, "no attach client left; cancelling build");
-                job.unlist();
-                send(
-                    out_tx,
-                    hub_message::Msg::Cancel(CancelBuild {
-                        build_id: job.id.clone(),
-                        dedupe_key: job.key.clone(),
-                    }),
-                )
-                .await?;
+                give_up(out_tx, job).await.map_err(|e| *e)?;
                 cancel_sent = true;
                 continue;
             }
@@ -155,6 +147,24 @@ pub(super) async fn run_job(
             }
         }
     }
+}
+
+/// Unlist `job` and cancel it on its worker: no attach client is left.
+async fn give_up(
+    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    job: &Job,
+) -> Result<(), Box<Error>> {
+    tracing::info!(id = job.id, "no attach client left; cancelling build");
+    job.unlist();
+    send(
+        out_tx,
+        hub_message::Msg::Cancel(CancelBuild {
+            build_id: job.id.clone(),
+            dedupe_key: job.key.clone(),
+        }),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Log/error-safe name of a worker message variant. The messages embed

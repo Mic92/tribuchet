@@ -357,6 +357,26 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
+/// Note what worker session `worker_id` registered for later dispatches:
+/// its build time limit, the builds it holds and its admission.
+fn enrol(state: &HubState, worker_id: u64, register: &Register, adm: &Arc<Mutex<Admission>>) {
+    let limit = register.build_timeout_secs.map(Duration::from_secs);
+    state
+        .build_timeouts
+        .lock()
+        .unwrap()
+        .insert(worker_id, limit);
+    state
+        .held
+        .lock()
+        .unwrap()
+        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    // Read by the clientless decider: a session with a free slot takes
+    // a build it serves, which then waits for no other's slot.
+    let free = &state.clientless.free;
+    free.lock().unwrap().insert(worker_id, adm.clone());
+}
+
 async fn worker_loop(
     state: Arc<HubState>,
     register: Register,
@@ -382,21 +402,7 @@ async fn worker_loop(
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
-    let limit = register.build_timeout_secs.map(Duration::from_secs);
-    state
-        .build_timeouts
-        .lock()
-        .unwrap()
-        .insert(worker_id, limit);
-    state
-        .held
-        .lock()
-        .unwrap()
-        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
-    // Read by the clientless decider: a session with a free slot takes
-    // a build it serves, which then waits for no other's slot.
-    let free = &state.clientless.free;
-    free.lock().unwrap().insert(worker_id, admission.clone());
+    enrol(&state, worker_id, &register, &admission);
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -469,9 +475,8 @@ async fn worker_loop(
             router.clone(),
             out_tx.clone(),
             in_rx,
-            sess.clone(),
+            (sess.clone(), admission.clone()),
             (worker_id, resumed),
-            admission.clone(),
         ));
     }
     // Builds in flight fail through their closed router channels.
@@ -492,9 +497,8 @@ async fn supervise_job(
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
-    sess: Arc<WorkerSession>,
+    (sess, admission): (Arc<WorkerSession>, Arc<Mutex<Admission>>),
     session: (u64, bool),
-    admission: Arc<Mutex<Admission>>,
 ) {
     let _running = state.metrics.running(&job.req.system);
     let listed = state.list_dispatch(&job, session.0, session.1);
