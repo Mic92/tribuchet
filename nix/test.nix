@@ -4,13 +4,35 @@
 {
   tribuchet,
   nixosModule,
-  # "builds", "nspawn" or "lifecycle": independent derivations
-  # instead of one long serial run, and only nspawn seeds the ~900 MB
-  # container closure into the VM stores.
+  # "builds", "nspawn", "lifecycle", or one whose tests are
+  # crates/tribuchet/tests/e2e/PHASE.rs and whose additions to the nodes,
+  # if any, tests/phase-PHASE.nix: independent derivations instead of one
+  # long serial run, and only nspawn seeds the ~900 MB container closure
+  # into the VM stores.
   phase,
 }:
 { pkgs, lib, ... }:
 let
+  upstreamPhase = lib.elem phase [
+    "builds"
+    "nspawn"
+    "lifecycle"
+  ];
+  phaseNodes =
+    let
+      f = ./tests + "/phase-${phase}.nix";
+    in
+    if builtins.pathExists f then import f { inherit pkgs lib tribuchet; } else { };
+  # A phase whose filter matches no test fails before any VM boots,
+  # instead of passing with "0 passed".
+  listed = lib.optionalString (!upstreamPhase) ''
+    import subprocess
+    listed = subprocess.run(
+        ["${tribuchet.e2eTests}/bin/tribuchet-e2e", "${phase}::", "--list"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert ": test\n" in listed, "no e2e test matches ${phase}::"
+  '';
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
@@ -48,6 +70,7 @@ in
   nodes = {
     hub =
       {
+        config,
         pkgs,
         nodes,
         ...
@@ -56,6 +79,8 @@ in
         environment.systemPackages = [
           tribuchet
           pkgs.socat
+          # the lifecycle test reads the hub's build record
+          pkgs.sqlite
         ];
         networking.firewall.allowedTCPPorts = [
           7437
@@ -198,7 +223,10 @@ in
           }
         '';
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.hub or { })
+        ];
         services.tribuchet-hub = {
           enable = true;
           # keep the no-worker decline quick for the fallback subtest
@@ -216,6 +244,23 @@ in
         # started by the test script once certificates exist
         systemd.sockets.tribuchet-hub.wantedBy = lib.mkForce [ ];
         systemd.services.tribuchet-hub.wantedBy = lib.mkForce [ ];
+        # The module's attach, but keeping a copy of each build.json, so
+        # that the e2e tests read Nix's own canBuildLocally.
+        nix.settings.external-builders = lib.mkForce (
+          builtins.toJSON [
+            {
+              systems = config.services.tribuchet-hub.externalBuilders.systems;
+              program = pkgs.writeShellScript "tt-attach" ''
+                set -e
+                cp "$1" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
+                exec ${lib.getExe' tribuchet "tribuchet"} attach "$1" \
+                  --socket ${config.services.tribuchet-hub.socketPath}
+              '';
+              args = [ ];
+            }
+          ]
+        );
+        systemd.tmpfiles.rules = [ "d /var/lib/tt-buildjson 1777 root root -" ];
       };
 
     worker =
@@ -254,7 +299,10 @@ in
         virtualisation.cores = 2;
         virtualisation.additionalPaths = nspawnPaths;
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.worker or { })
+        ];
         services.tribuchet-worker = {
           enable = true;
           package = tribuchet;
@@ -285,6 +333,7 @@ in
   };
 
   testScript = ''
+    ${listed}
     start_all()
     hub.wait_for_unit("multi-user.target")
     worker.wait_for_unit("multi-user.target")
@@ -313,6 +362,8 @@ in
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
+        # the worker reports this VM's two cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=2'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(
@@ -354,6 +405,13 @@ in
     with subtest("NixOS container build"):
         subprocess.run(
             [e2e, "build_nspawn", "--nocapture"],
+            env=e2e_env, check=True,
+        )
+  ''
+  + lib.optionalString (!upstreamPhase) ''
+    with subtest("${phase}"):
+        subprocess.run(
+            [e2e, "${phase}::", "--nocapture", "--test-threads=1"],
             env=e2e_env, check=True,
         )
   ''

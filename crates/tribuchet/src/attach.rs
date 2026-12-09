@@ -6,9 +6,11 @@
 //! performs self-reference rewriting and registration afterwards).
 //! Exits with the builder's exit code.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::future;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Once;
@@ -16,8 +18,9 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
-use tonic::Code;
-use tonic::transport::{Endpoint, Uri};
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{Code, Streaming};
 use tower::service_fn;
 
 use crate::build_json::{BuildJson, flag, required_system_features};
@@ -25,16 +28,23 @@ use crate::chunkio;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
-    BuildMessage, BuildRequest, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar, TmpDirChunk,
-    attach_event, attach_hub_client::AttachHubClient, build_message,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE,
+    OutputNar, RelayStarted, TmpDirChunk, attach_event, attach_hub_client::AttachHubClient,
+    build_message, producer,
 };
 use crate::rt;
 use crate::tmpdir;
 
-pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
+pub fn run(build_json: &Path, socket: &Path, handoff: Option<&Path>) -> Result<()> {
     let build = BuildJson::load(build_json)?;
     let rt = rt::runtime("trib-attach").map_err(err_ctx("creating the tokio runtime"))?;
-    let code = rt.block_on(run_async(build, socket.to_owned(), build_json.to_owned()))?;
+    let handoff = handoff.map(Path::to_owned);
+    let code = rt.block_on(run_async(
+        build,
+        socket.to_owned(),
+        build_json.to_owned(),
+        handoff,
+    ))?;
     // Unix exposes only the low 8 bits of the exit status; never let a
     // nonzero code collapse to an observed 0.
     process::exit(if code != 0 && code.trailing_zeros() >= 8 {
@@ -50,7 +60,19 @@ pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
 const RECONNECT_ATTEMPTS: u32 = 30;
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) -> Result<i32> {
+/// What attach says of a producer whose client's Nix cannot build it
+/// itself: a lost run of it, once it reached the
+/// client, could only fail; so it never starts.
+pub(crate) const PRODUCER_REFUSED: &str = "tribuchet refuses a dynamic-derivation producer \
+    (builder-rpc-v0) that this Nix cannot build itself (build.json canBuildLocally: false): \
+    once its run reached this Nix, a lost run could only fail the build";
+
+async fn run_async(
+    build: BuildJson,
+    socket: PathBuf,
+    build_json_path: PathBuf,
+    handoff: Option<PathBuf>,
+) -> Result<i32> {
     if build
         .real_store_dir
         .as_deref()
@@ -62,9 +84,20 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let attrs = build.attrs();
     let fixed_output = build.network_allowed(attrs.as_ref());
     let required_features = required_system_features(&build.env, attrs.as_ref());
+    let ControlFlow::Continue(mut relay) = relay::of(&build, handoff).map_err(err_msg)? else {
+        tracing::info!("no handoff socket on this host; declining a producer so Nix builds it");
+        return Ok(DECLINE_EXIT_CODE);
+    };
+    // A producer's goal is this attach's: another never joins its run.
+    let attach_id = if producer(&required_features) {
+        relay::attach_id()
+    } else {
+        Vec::new()
+    };
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
-    tracing::info!(fixed_output, system = %build.system, "submitting build");
-    let req = BuildRequest {
+    let can_local = build.can_local(fixed_output);
+    tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
+    let mut req = BuildRequest {
         system: build.system,
         builder: build.builder,
         args: build.args,
@@ -76,6 +109,11 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         fixed_output,
         required_features,
         local_networking,
+        timeout_secs: build.timeout,
+        max_silent_secs: build.max_silent_time,
+        can_local,
+        attach_id,
+        relay_started: false,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.
@@ -84,23 +122,33 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         move || tmpdir::pack_zstd_dir(&dir)
     })
     .await??;
-    let expected_outputs: Vec<String> = req.outputs.values().cloned().collect();
+    // A producer's outputs are what it submits to Nix itself.
+    let expected_outputs: Vec<String> = match relay {
+        Some(_) => Vec::new(),
+        None => req.outputs.values().cloned().collect(),
+    };
     let top_tmp_dir = build_json_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_owned);
 
-    // The hub holds no durable state: when it restarts mid-build we
+    // The hub holds no durable state of a build (its build record is
+    // of results): when it restarts mid-build we
     // reconnect and resubmit the identical request. Its dedupe key
     // matches the build still running on the worker, which resumes
     // instead of building twice.
     let mut attempts = 0u32;
+    let mut written = HashSet::new();
     loop {
+        // Once the hub acknowledged it, every resubmission says so.
+        req.relay_started = relay.as_ref().is_some_and(|r| r.gate.acked());
         match attempt_build(
             &req,
             &tmp_dir_pack,
-            &socket,
+            connect(&socket).await,
             &expected_outputs,
             &top_tmp_dir,
+            &mut written,
+            relay.as_mut(),
         )
         .await?
         {
@@ -165,11 +213,13 @@ fn submission(req: &BuildRequest, tmp_dir_pack: &[u8]) -> Vec<BuildMessage> {
 async fn attempt_build(
     req: &BuildRequest,
     tmp_dir_pack: &[u8],
-    socket: &Path,
+    hub: Result<Channel>,
     expected_outputs: &[String],
     top_tmp_dir: &Path,
+    written: &mut HashSet<String>,
+    mut relay: Option<&mut relay::Relay>,
 ) -> Result<Outcome> {
-    let channel = match connect(socket).await {
+    let channel = match hub {
         Ok(c) => c,
         Err(e) => return Ok(Outcome::Retry(e)),
     };
@@ -182,10 +232,19 @@ async fn attempt_build(
     // not build failures.
     ready_marker()?;
 
-    let mut stream = match client
-        .build(tokio_stream::iter(submission(req, tmp_dir_pack)))
-        .await
-    {
+    // Kept open by a producer's attach, which sends RelayStarted on it
+    // later; any other's ends after the submission, as it always did.
+    let (tx, rx) = mpsc::channel(4);
+    let tx = relay.is_some().then_some(tx);
+    let requests = tokio_stream::StreamExt::chain(
+        tokio_stream::iter(submission(req, tmp_dir_pack)),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    );
+    let mut stream = match client.build(requests).await {
+        Ok(s) if limits_dropped(req, s.metadata()) => {
+            tracing::info!("hub does not take the build's limits; declining so Nix counts them");
+            return Ok(Outcome::Done(DECLINE_EXIT_CODE));
+        }
         Ok(s) => s.into_inner(),
         Err(e) if retryable(&e) => {
             return Ok(Outcome::Retry(err_ctx("submitting build")(e)));
@@ -197,9 +256,11 @@ async fn attempt_build(
     // BTreeSet dedupes events replayed across reconnects and gives
     // result.json a stable order.
     let mut added_paths: BTreeSet<String> = BTreeSet::new();
+    // RelayStarted sent for the splice waiting at the gate (next_event).
+    let mut told = false;
 
     loop {
-        let ev = match stream.message().await {
+        let ev = match next_event(&mut stream, relay.as_deref(), tx.as_ref(), &mut told).await {
             Ok(Some(ev)) => ev,
             // Stream ended or broke without a result: the hub went
             // away; clean up partial output trees and resubmit.
@@ -218,12 +279,19 @@ async fn attempt_build(
                 return Err(err_ctx("build event stream")(e));
             }
         };
+        if let (Some(relay), Some(event)) = (relay.as_mut(), &ev.event) {
+            // After a RelayReady, a splice still waiting asks again.
+            told &= !matches!(event, attach_event::Event::RelayReady(_));
+            relay.event(event).await;
+        }
         match ev.event {
             Some(attach_event::Event::Log(data)) => {
                 io::stderr().write_all(&data)?;
             }
             Some(attach_event::Event::Output(out)) => {
+                let path = out.store_path.clone();
                 handle_output_chunk(&mut unpackers, expected_outputs, out).await?;
+                written.insert(path);
             }
             Some(attach_event::Event::AddedPath(path)) => {
                 added_paths.insert(path);
@@ -243,6 +311,15 @@ async fn attempt_build(
                 if !unpackers.is_empty() {
                     return Err(err_msg("hub closed build with unfinished output transfers"));
                 }
+                if code == DECLINE_EXIT_CODE {
+                    // Nix now builds it itself, without clearing the
+                    // output paths first: some of its builders write in
+                    // place. Leave nothing there of ours.
+                    for path in written.drain() {
+                        remove_tree(Path::new(&path));
+                    }
+                    refuse_decline_over_output(expected_outputs)?;
+                }
                 if code == 0 && !added_paths.is_empty() {
                     write_result_json(top_tmp_dir, &added_paths)?;
                 }
@@ -252,7 +329,55 @@ async fn attempt_build(
                 cleanup_unpackers(&mut unpackers).await;
                 return Err(err_msg(format!("remote build failed: {e}")));
             }
-            None => {}
+            Some(attach_event::Event::RelayReady(_) | attach_event::Event::RelayStartedAck(_))
+            | None => {}
+        }
+    }
+}
+
+/// A patched Nix builds a declined build locally without first clearing
+/// its output paths, so a decline while one holds a tree attach did not
+/// write (and so did not remove) is a plain failure.
+fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
+    match expected.iter().find(|p| fs::symlink_metadata(p).is_ok()) {
+        Some(p) => Err(err_msg(format!("hub declined after {p} was unpacked"))),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod decline_tests;
+#[cfg(test)]
+mod limit_tests;
+
+/// The hub's next event on `stream`. Before it, once (`told`), while a
+/// splice of the run `relay` holds waits at the gate: RelayStarted naming
+/// that run, so the hub never takes a splice of a run gone for one of
+/// this run.
+async fn next_event(
+    stream: &mut Streaming<AttachEvent>,
+    relay: Option<&relay::Relay>,
+    tx: Option<&mpsc::Sender<BuildMessage>>,
+    told: &mut bool,
+) -> Result<Option<AttachEvent>, tonic::Status> {
+    loop {
+        let asked = async {
+            match relay {
+                Some(r) if !*told => r.gate.asked().await,
+                _ => future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = stream.message() => return m,
+            () = asked => {
+                *told = true;
+                let token = relay.and_then(relay::Relay::token);
+                if let (Some(tx), Some(handoff_token)) = (tx, token) {
+                    let started = RelayStarted { handoff_token };
+                    let msg = Some(build_message::Msg::RelayStarted(started));
+                    let _ = tx.send(BuildMessage { msg }).await;
+                }
+            }
         }
     }
 }
@@ -273,13 +398,24 @@ fn retryable(status: &tonic::Status) -> bool {
     )
 }
 
+/// Whether `req` carries a limit that the hub answering with `response`
+/// would drop: a hub that passes limits on says so (CLIENT_LIMITS), one
+/// predating them ignores the request's fields, and Nix has left them to us.
+fn limits_dropped(req: &BuildRequest, response: &MetadataMap) -> bool {
+    (req.timeout_secs > 0 || req.max_silent_secs > 0) && !response.contains_key(CLIENT_LIMITS)
+}
+
 /// Print Nix's \x02 ready marker exactly once, however many
-/// reconnect attempts the build takes.
+/// reconnect attempts the build takes. The word after it tells a Nix
+/// with nix/patches/external-builders-timeouts.patch to leave the build's
+/// timeouts to us; any other Nix reads the marker alone.
 fn ready_marker() -> Result<()> {
     static ONCE: Once = Once::new();
     let mut res = Ok(());
     ONCE.call_once(|| {
-        res = io::stderr().write_all(b"\x02\n").map_err(Into::into);
+        res = io::stderr()
+            .write_all(b"\x02timeouts\n")
+            .map_err(Into::into);
     });
     res
 }
@@ -346,7 +482,8 @@ fn write_result_json(top_tmp_dir: &Path, added: &BTreeSet<String>) -> Result<()>
 }
 
 /// Stop in-flight unpackers; partial trees stay at the output paths
-/// and are removed before the next unpack of the same path.
+/// and are removed before the next unpack of the same path, or by a
+/// decline.
 async fn cleanup_unpackers(unpackers: &mut HashMap<String, Unpacker>) {
     for (_, (tx, task)) in unpackers.drain() {
         drop(tx);
@@ -354,61 +491,7 @@ async fn cleanup_unpackers(unpackers: &mut HashMap<String, Unpacker>) {
     }
 }
 
+mod relay;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// zstd-compressed NAR of a single regular file, as the hub streams it.
-    fn zstd_nar_of_file(dir: &Path, body: &[u8]) -> Vec<u8> {
-        let src = dir.join("src");
-        fs::write(&src, body).unwrap();
-        let nar = nar::pack::to_vec(&src).unwrap();
-        zstd::encode_all(&nar[..], 3).unwrap()
-    }
-
-    async fn deliver(
-        unpackers: &mut HashMap<String, Unpacker>,
-        out: &str,
-        chunk: Vec<u8>,
-    ) -> Result<()> {
-        let expected = vec![out.to_owned()];
-        handle_output_chunk(
-            unpackers,
-            &expected,
-            OutputNar {
-                store_path: out.to_owned(),
-                zstd_nar_chunk: chunk,
-                eof: false,
-            },
-        )
-        .await?;
-        handle_output_chunk(
-            unpackers,
-            &expected,
-            OutputNar {
-                store_path: out.to_owned(),
-                zstd_nar_chunk: Vec::new(),
-                eof: true,
-            },
-        )
-        .await
-    }
-
-    /// Regression: a leftover tree at the output path (earlier attempt in
-    /// this process) must be replaced, not fail with EEXIST.
-    #[tokio::test]
-    async fn replaces_existing_output_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        let out_str = out.to_string_lossy().into_owned();
-        fs::create_dir(&out).unwrap();
-        fs::write(out.join("stale"), b"junk").unwrap();
-
-        let chunk = zstd_nar_of_file(dir.path(), b"fresh");
-        let mut unpackers = HashMap::default();
-        deliver(&mut unpackers, &out_str, chunk).await.unwrap();
-
-        assert!(unpackers.is_empty());
-        assert_eq!(fs::read(&out).unwrap(), b"fresh");
-    }
-}
+mod tests;

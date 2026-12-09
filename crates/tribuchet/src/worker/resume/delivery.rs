@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,11 +17,15 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, RunId, Started, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
-use crate::worker::{WorkerCtx, msg, remove_build_dir};
+use crate::worker::{CANCELLED, WorkerCtx, msg, remove_build_dir};
+
+#[cfg(test)]
+mod started_tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -63,6 +67,9 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
 pub(in crate::worker) struct ResumableBuild {
     /// From the latest assignment; result messages carry this id.
     pub(in crate::worker) build_id: String,
+    /// The run: the assignment it started for numbered it, and a later one
+    /// that adopts it stands for it. None if a hub predating run ids sent it.
+    pub(in crate::worker) run: Option<RunId>,
     /// Sender of the session that issued that assignment. Kept here,
     /// not captured by the build thread: the session alive when the
     /// build *finishes* may not be the one that assigned it. None for
@@ -77,14 +84,29 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// The hub cancelled the run (session::handle_cancel); a report no
+    /// longer lists it as held.
+    pub(in crate::worker) cancelled: bool,
 }
 
 impl ResumableBuild {
-    /// Register a build no session has assigned yet.
+    /// Register a build of no numbered run (a hub predating run ids).
+    #[cfg(test)]
     pub(in crate::worker) fn insert(
         ctx: &Arc<WorkerCtx>,
         key: String,
         build_id: String,
+        dir: PathBuf,
+        finished: Option<FinishedBuild>,
+    ) {
+        Self::insert_run(ctx, key, (build_id, None), dir, finished);
+    }
+
+    /// Register a build no session has assigned yet.
+    pub(in crate::worker) fn insert_run(
+        ctx: &Arc<WorkerCtx>,
+        key: String,
+        (build_id, run): (String, Option<RunId>),
         dir: PathBuf,
         finished: Option<FinishedBuild>,
     ) {
@@ -93,11 +115,13 @@ impl ResumableBuild {
             key,
             Self {
                 build_id,
+                run,
                 out_tx: None,
                 finished,
                 delivering: false,
                 dir,
                 log_tail: None,
+                cancelled: false,
             },
         );
     }
@@ -111,6 +135,9 @@ pub(in crate::worker) struct Usage {
     pub(in crate::worker) cpu_usec: u64,
     pub(in crate::worker) peak_memory_bytes: u64,
     pub(in crate::worker) oom_killed: bool,
+    /// Of wall_ms; a result persisted before it was kept has none.
+    #[serde(default)]
+    pub(in crate::worker) frozen_ms: u64,
 }
 
 impl From<sandbox_proto::agent::ExitNotice> for Usage {
@@ -120,6 +147,7 @@ impl From<sandbox_proto::agent::ExitNotice> for Usage {
             cpu_usec: n.cpu_usec,
             peak_memory_bytes: n.peak_memory_bytes,
             oom_killed: n.oom_killed,
+            frozen_ms: n.frozen_ms,
         }
     }
 }
@@ -131,6 +159,7 @@ impl From<Usage> for BuildUsage {
             cpu_usec: u.cpu_usec,
             peak_memory_bytes: u.peak_memory_bytes,
             oom_killed: u.oom_killed,
+            frozen_ms: u.frozen_ms,
         }
     }
 }
@@ -146,6 +175,8 @@ pub(in crate::worker) struct FinishedBuild {
     /// Build dir holding the chunk frames, removed after delivery.
     pub(in crate::worker) dir: PathBuf,
     pub(in crate::worker) finished_at: Instant,
+    /// A producer's run killed as its listener reached no attach.
+    pub(in crate::worker) handoff_expired: bool,
 }
 
 /// One NAR chunk as a zstd frame at `off..off+len` in a frames file.
@@ -200,7 +231,7 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
         let mut map = ctx.resumable.lock().unwrap();
         if let Some(e) = map.get_mut(key) {
             // build_id may have changed via a resume assignment meanwhile
-            persist_finished(key, &e.build_id, &fin);
+            persist_finished(key, (&e.build_id, e.run), &fin);
             e.finished = Some(Arc::new(fin));
         }
     }
@@ -215,15 +246,17 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
 
 /// Persist for redelivery by a replacement worker; the rename
 /// atomically supersedes the running state.
-fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
+fn persist_finished(key: &str, (build_id, run): (&str, Option<RunId>), fin: &FinishedBuild) {
     let state = BuildState::Finished {
         dedupe_key: key.to_string(),
         build_id: build_id.to_string(),
+        run,
         exit_code: fin.exit_code,
         usage: fin.usage,
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
         extras: fin.extras.clone(),
+        handoff_expired: fin.handoff_expired,
     };
     let tmp = fin.dir.join("state.json.tmp");
     if let Ok(json) = serde_json::to_vec(&state)
@@ -233,6 +266,62 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
     }
 }
 
+/// If the hub cancelled the held build keyed `key`, fail it to the hub
+/// under its build id, once: the hub's supervision of it ends. Whether
+/// the hub cancelled it.
+pub(super) fn fail_cancelled(ctx: &WorkerCtx, key: &str) -> bool {
+    let failed = {
+        let map = ctx.resumable.lock().unwrap();
+        let Some(e) = map.get(key).filter(|e| e.cancelled) else {
+            return false;
+        };
+        if !ctx.cancelled.lock().unwrap().remove(key) {
+            return true;
+        }
+        e.out_tx.clone().map(|tx| (tx, e.build_id.clone(), e.run))
+    };
+    tracing::info!(key, "the hub cancelled a build held for its agent");
+    if let Some((tx, build_id, run)) = failed {
+        let result = BuildResult {
+            build_id,
+            run,
+            exit_code: 1,
+            error: CANCELLED.into(),
+            ..Default::default()
+        };
+        // A session gone meanwhile needs no verdict.
+        let _ = tx.blocking_send(msg(worker_message::Msg::Result(result)));
+    }
+    true
+}
+
+/// A held build its agent answered without, or one the hub cancelled:
+/// entry and dir go, and its log tailer stops. No result is recorded.
+pub(super) fn drop_held(ctx: &WorkerCtx, key: &str, dir: &Path) {
+    let gone = ctx.resumable.lock().unwrap().remove(key);
+    ctx.cancelled.lock().unwrap().remove(key);
+    if let Some(t) = gone.and_then(|e| e.log_tail) {
+        t.stop();
+    }
+    remove_build_dir(dir);
+}
+
+/// Tell the hub a run of the build starts, then run it.
+fn start_run<T>(
+    (build_id, run_id): (&str, Option<RunId>),
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let started = Started {
+        build_id: build_id.into(),
+        run: run_id,
+    };
+    let started = msg(worker_message::Msg::Started(started));
+    // A session gone by now misses it; the build runs on.
+    drop(out_tx.blocking_send(started));
+    run()
+}
+
 /// Run a build to a FinishedBuild, whatever happens: errors and even
 /// panics become a failed result. Nothing else reports it -- the
 /// JoinHandle is dropped, so a leaked panic would leave the registry
@@ -240,9 +329,11 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
+    let a = &build.assignment;
+    start_run((&a.build_id, a.run), out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
@@ -255,6 +346,7 @@ pub(in crate::worker) fn execute_to_finished(
                 extras: vec![],
                 dir: build.dir.clone(),
                 finished_at: Instant::now(),
+                handoff_expired: false,
             }
         })
 }
@@ -263,12 +355,14 @@ pub(in crate::worker) fn execute_to_finished(
 /// NeedChunks. Blocking.
 fn deliver(
     fin: &FinishedBuild,
-    build_id: &str,
+    (build_id, run): (&str, Option<RunId>),
     out_tx: &mpsc::Sender<WorkerMessage>,
 ) -> Result<()> {
     out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
         build_id: build_id.into(),
+        run,
         exit_code: fin.exit_code,
+        handoff_expired: fin.handoff_expired,
         usage: Some(fin.usage.into()),
         extras: fin
             .extras
@@ -351,12 +445,13 @@ fn send_chunks(
     Ok(())
 }
 
-/// Serve a NeedChunks for a finished build on a blocking thread.
+/// Serve a NeedChunks for a finished build on a blocking thread. The
+/// chunks go on the session's `bulk`, a failure on its control.
 pub(in crate::worker) fn serve_chunks(
     ctx: &Arc<WorkerCtx>,
     build_id: String,
     hashes: &[u8],
-    out_tx: mpsc::Sender<WorkerMessage>,
+    (out_tx, bulk): (mpsc::Sender<WorkerMessage>, mpsc::Sender<WorkerMessage>),
 ) {
     // holding the Arc keeps the reaper off the build dir
     let fin = ctx
@@ -373,7 +468,7 @@ pub(in crate::worker) fn serve_chunks(
     let hashes = hashes.to_vec();
     tokio::task::spawn_blocking(move || {
         let res = parse_hashes(&hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &out_tx));
+            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &bulk));
         if let Err(e) = res {
             let err = chain(&e);
             tracing::warn!(id = build_id, "sending output chunks failed: {err}");
@@ -412,7 +507,7 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
 /// result; a failed or unacknowledged delivery is retried on the next
 /// assignment of the same key.
 pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
-    let (build_id, out_tx, fin, log_tail) = {
+    let ((build_id, run), out_tx, fin, log_tail) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
         if e.delivering {
@@ -422,13 +517,13 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
             return;
         };
         e.delivering = true;
-        (e.build_id.clone(), out_tx, fin, e.log_tail.take())
+        ((e.build_id.clone(), e.run), out_tx, fin, e.log_tail.take())
     };
     // Flush any log replay first so the result arrives after the log.
     if let Some(t) = log_tail {
         t.stop();
     }
-    let result = deliver(&fin, &build_id, &out_tx);
+    let result = deliver(&fin, (&build_id, run), &out_tx);
     let mut map = ctx.resumable.lock().unwrap();
     // The ack may already have removed the entry; nothing to update then.
     if let Some(entry) = map.get_mut(key) {
