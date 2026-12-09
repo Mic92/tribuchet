@@ -8,7 +8,7 @@ use tonic::{Request, Response, Status};
 
 use super::known::Forget;
 use super::state::HubState;
-use crate::errors::{Result, err_ctx};
+use crate::errors::{Error, Result, err_ctx};
 use crate::proto::hub_admin_client::HubAdminClient;
 use crate::proto::hub_admin_server::HubAdmin;
 use crate::proto::{DecommissionReply, DecommissionRequest};
@@ -58,7 +58,7 @@ impl HubAdmin for AdminSvc {
 mod tests;
 
 /// `tribuchet decommission`: ask the hub at `socket` to retire `worker`.
-pub fn decommission(socket: &Path, worker: &str) -> Result<()> {
+pub fn decommission(socket: &Path, worker: &str) -> Result<(), Box<Error>> {
     let rt = rt::runtime("trib-admin").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(async {
         let mut client = HubAdminClient::new(attach::connect(socket).await?);

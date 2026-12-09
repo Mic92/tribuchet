@@ -149,7 +149,9 @@ fn run() -> Result<(), Error> {
     let cli = Cli::parse();
     match cli.command {
         Command::Attach { build_json, socket } => attach::run(&build_json, &socket),
-        Command::Decommission { worker, socket } => hub::decommission(&socket, &worker),
+        Command::Decommission { worker, socket } => {
+            hub::decommission(&socket, &worker).map_err(|e| *e)
+        }
         Command::Hub { config } => {
             let cfg: config::HubConfig = config::load(&config)?;
             hub::run(cfg)
