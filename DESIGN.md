@@ -181,6 +181,14 @@ the record stays the fold of what the hub learned. Alert on
 `tribuchet_hub_record_uncommitted_rows`: rows wait in memory while
 commits fail.
 
+Each dispatch is logged with what the build is taken to use, where
+that expectation came from (its name's runs, a prefix's, its class's
+or the prior) and the count of OOM kills among those runs; nothing
+ranks by the last two. A dispatch whose worker's expected memory, this
+build counted, is more than the worker's memory, as for a build larger
+than every worker, is logged as such ("placed over predicted memory"),
+and its dispatch line carries the worker's expected load and size.
+
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
