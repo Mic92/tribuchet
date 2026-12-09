@@ -15,6 +15,7 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
@@ -26,7 +27,7 @@ mod inflight;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -79,6 +80,9 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
@@ -103,6 +107,9 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// `for_test`'s directory, removed with the state.
+    #[cfg(test)]
+    scratch: Option<tempfile::TempDir>,
 }
 
 #[derive(Clone)]
@@ -174,10 +181,11 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
@@ -188,6 +196,8 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            #[cfg(test)]
+            scratch: None,
         }
     }
 
@@ -376,16 +386,11 @@ impl HubState {
 }
 
 #[cfg(test)]
+mod scratch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    impl HubState {
-        pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
-            let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-            let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
-            Self::new(worker_grace, None, Arc::new(cache))
-        }
-    }
 
     fn queued(system: &str, replay: Arc<Replay>) -> Job {
         Job {
