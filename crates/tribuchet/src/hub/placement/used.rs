@@ -8,6 +8,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
+#[cfg(test)]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -254,6 +256,16 @@ impl Used {
     #[cfg(test)]
     pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {
         self.result(req, 0, usage);
+    }
+
+    /// Poisons the lock `path` takes, as a panic while holding it would.
+    #[cfg(test)]
+    pub(in crate::hub) fn poison(&self) {
+        let held = AssertUnwindSafe(|| {
+            let _held = self.follows.lock().unwrap();
+            panic!("poisoning the follows lock");
+        });
+        assert!(catch_unwind(held).is_err());
     }
 
     /// A run that succeeded and was delivered, as the hub takes it:

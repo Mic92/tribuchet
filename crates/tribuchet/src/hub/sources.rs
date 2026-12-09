@@ -11,17 +11,19 @@
 //! whose output the build writes (QueryValidDerivers), its references
 //! (its sources and input derivations), each input derivation's outputs
 //! (QueryDerivationOutputMap), and which of those it consumes, those in
-//! inputPaths, are content-addressed (their path info's `ca`).
+//! inputPaths, are content-addressed (their path info's `ca`). A lookup
+//! is asked on one of the hub's pooled connections as the build is
+//! submitted.
 
 use std::collections::HashSet;
 use std::path::Path;
 
 use harmonia_store_path::{StoreDir, StorePath};
-use harmonia_store_remote::{DaemonStore as _, PooledConnectionGuard};
+use harmonia_store_remote::{ConnectionPool, DaemonStore as _, PooledConnectionGuard};
 use sha2::{Digest, Sha256};
 
-use super::state::HubState;
-use crate::proto::{BuildRequest, BuildUsage};
+use super::relay::DAEMON_ANSWER as ANSWER;
+use crate::proto::BuildRequest;
 
 /// What the lookup asks of a store; None where it does not say.
 pub(in crate::hub) trait Store {
@@ -106,21 +108,29 @@ impl Store for Daemon {
     }
 }
 
-/// A run of `req` that succeeded and was delivered, measured as
-/// `usage`: learned by the digest of its sources from the hub's
-/// daemon, which it waits on as staging's queries do.
-pub(in crate::hub) async fn learn(state: &HubState, req: &BuildRequest, usage: &BuildUsage) {
-    let sources = of(state, req).await;
-    state.used.follow(req, usage, sources.as_deref());
-}
-
-/// `req`'s sources digest: None where it has none, or the daemon
-/// knows none or takes no connection; the run is then learned by its
-/// name alone.
-async fn of(state: &HubState, req: &BuildRequest) -> Option<String> {
-    let conn = state.daemon_pool.acquire().await;
-    let conn = conn.inspect_err(|e| tracing::warn!("no content-addressed inputs read: {e}"));
-    sources(&mut Daemon(conn.ok()?, StoreDir::default()), req).await
+/// `req`'s sources digest from the hub's daemon, as it is submitted:
+/// None where it has none, the daemon knows none, or no connection to
+/// it comes or it does not answer in ANSWER (those two said in the log).
+/// The digest only refines what is learned, so the build goes on without.
+pub(in crate::hub) async fn of(pool: &ConnectionPool, req: &BuildRequest) -> Option<String> {
+    let lookup = async {
+        let conn = match pool.acquire().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!("no content-addressed inputs read: connecting to the daemon: {e}");
+                return None;
+            }
+        };
+        sources(&mut Daemon(conn, StoreDir::default()), req).await
+    };
+    let found = tokio::time::timeout(ANSWER, lookup).await;
+    if found.is_err() {
+        tracing::warn!(
+            secs = ANSWER.as_secs(),
+            "no content-addressed inputs read: the daemon did not answer"
+        );
+    }
+    found.ok().flatten()
 }
 
 #[cfg(test)]

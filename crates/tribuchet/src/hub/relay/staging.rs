@@ -489,6 +489,7 @@ pub(super) mod tests {
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
             path: Duration::ZERO,
+            sources: None,
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,

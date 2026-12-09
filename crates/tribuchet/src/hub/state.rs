@@ -55,6 +55,9 @@ pub(super) struct Job {
     pub(super) features: Vec<String>,
     /// The running time learned to follow it, as it was first queued.
     pub(super) path: Duration,
+    /// The digest of the content-addressed inputs it consumes
+    /// (sources.rs), where the hub's daemon said as it was queued.
+    pub(super) sources: Option<String>,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
