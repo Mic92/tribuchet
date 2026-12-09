@@ -8,7 +8,6 @@ use sandbox_proto::framing;
 use tokio::runtime::Runtime;
 
 use super::sweep_orphaned_agent_builds;
-use crate::errors::Result;
 use crate::sockpath;
 use crate::worker::WorkerCtx;
 
@@ -18,10 +17,10 @@ use crate::worker::WorkerCtx;
 /// or not: here none is free, so two slots are held while the cleanup
 /// runs, one past max-jobs.
 #[test]
-fn an_orphans_cleanup_holds_a_slot_when_none_is_free() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn an_orphans_cleanup_holds_a_slot_when_none_is_free() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
     let sockets = vec![dir.path().join("1.sock"), dir.path().join("2.sock")];
-    let listener = sockpath::bind(&sockets[1])?;
+    let listener = sockpath::bind(&sockets[1]).expect("the stand-in agent's socket");
     // The stand-in agent owns a build nobody recorded. It answers
     // Status and keeps the cleanup's first call unanswered until `end`
     // is dropped; then it is gone, so the cleanup's calls fail and its
@@ -39,9 +38,9 @@ fn an_orphans_cleanup_holds_a_slot_when_none_is_free() -> Result<()> {
             break;
         }
     });
-    let ctx = WorkerCtx::for_test(dir.path(), 1, sockets.clone())?;
+    let ctx = WorkerCtx::for_test(dir.path(), 1, sockets.clone()).expect("a test worker");
     let _slot = ctx.try_slot().expect("a free slot");
-    let rt = Runtime::new()?;
+    let rt = Runtime::new().expect("a runtime");
     {
         let _rt = rt.enter();
         sweep_orphaned_agent_builds(&ctx, vec![sockets[1].clone()]);
@@ -49,5 +48,4 @@ fn an_orphans_cleanup_holds_a_slot_when_none_is_free() -> Result<()> {
     let held = *ctx.held.lock().unwrap();
     drop(end);
     assert_eq!(held, 2, "slots held by a build and an orphan's cleanup");
-    Ok(())
 }
