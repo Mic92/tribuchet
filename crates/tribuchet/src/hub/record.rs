@@ -54,6 +54,13 @@ const WIDE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER N
     peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL, build TEXT, key TEXT, \
     declared INTEGER, out_path TEXT, frozen_ms INTEGER)";
 const VERSION: i64 = 3;
+/// The table of builds' sources (hub/sources.rs), which a record of
+/// either version gains as it is taken: a row per result row of a build
+/// whose sources the hub's daemon gave, by that row's at_ms and build
+/// id, with their digest. The fold left-joins it where it is there.
+const SOURCE: &str = "CREATE TABLE IF NOT EXISTS source (at_ms INTEGER NOT NULL, \
+    id TEXT NOT NULL, sources TEXT NOT NULL)";
+const INSERT_SOURCE: &str = "INSERT INTO source (at_ms, id, sources) VALUES (?, ?, ?)";
 
 /// A row: the insert, naming its columns, and its values.
 struct Row {
@@ -183,13 +190,26 @@ fn fold(path: &Path) -> Result<Option<Folded>> {
     // Rows of version 2 do not say if they declared big-parallel or were
     // frozen, nor rows written before frozen time was: not.
     let wider = if wide {
-        "declared, coalesce(frozen_ms, 0)"
+        "r.declared, coalesce(r.frozen_ms, 0)"
     } else {
         "NULL, 0"
     };
+    let with_table: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'source'",
+        [],
+        |r| r.get(0),
+    )?;
+    let (sources, by_source) = if with_table > 0 {
+        (
+            "s.sources",
+            "LEFT JOIN source s ON s.at_ms = r.at_ms AND s.id = r.build",
+        )
+    } else {
+        ("NULL", "")
+    };
     let mut rows = conn.prepare(&format!(
-        "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, \
-         {wider} FROM result ORDER BY id"
+        "SELECT r.system, r.name, r.exit_code, r.wall_ms, r.cpu_usec, r.peak_memory_bytes, \
+         r.oom_killed, {wider}, {sources} FROM result r {by_source} ORDER BY r.id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -213,7 +233,8 @@ fn fold(path: &Path) -> Result<Option<Folded>> {
             oom_killed: r.get(6)?,
             frozen_ms: count(8)?,
         };
-        used.result(&req, r.get(2)?, &usage);
+        let sources: Option<String> = r.get(9)?;
+        used.result_of(&req, r.get(2)?, &usage, sources.as_deref());
     }
     Ok(Some(Folded { used, wide, read }))
 }
@@ -251,6 +272,7 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Folded)>> {
             format!("BEGIN; {tables} {DISPATCH_TABLE}; PRAGMA user_version = {VERSION}; COMMIT;");
         conn.execute_batch(&schema)?;
     }
+    conn.execute_batch(SOURCE)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))
@@ -361,8 +383,9 @@ impl Record {
     ) {
         let writer = self.writer.lock().unwrap();
         used.result_of(req, exit_code, usage, of.sources);
+        let at_ms = now_ms();
         let values = vec![
-            now_ms().into(),
+            at_ms.into(),
             req.system.clone().into(),
             name_of(req).unwrap_or_default().to_owned().into(),
             exit_code.into(),
@@ -377,6 +400,11 @@ impl Record {
             int(usage.frozen_ms),
         ];
         self.send(writer.as_ref(), INSERT_RESULT, values);
+        if let Some(sources) = of.sources {
+            let (id, sources) = (of.build.to_owned(), sources.to_owned());
+            let values = vec![at_ms.into(), id.into(), sources.into()];
+            self.send(writer.as_ref(), INSERT_SOURCE, values);
+        }
     }
 
     /// A dispatch of `req` to `worker`: its row is handed to the

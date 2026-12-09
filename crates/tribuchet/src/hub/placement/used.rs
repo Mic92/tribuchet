@@ -296,6 +296,7 @@ impl Used {
     /// or was OOM-killed teaches its peak alone, right-censored: a bound
     /// below what its build needed; a kill counts. A build without a
     /// name teaches its class.
+    #[cfg(test)]
     pub(in crate::hub) fn result(&self, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
         self.result_of(req, exit_code, usage, None);
     }
