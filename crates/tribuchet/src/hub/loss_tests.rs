@@ -515,8 +515,8 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     let in_rx = router.register(&j1.id);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (to_hub, rx) = mpsc::channel(8);
-    let routes = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);
-    tokio::spawn(routes);
+    let loop_task = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);
+    tokio::spawn(loop_task);
     let sess = Arc::new(WorkerSession::new());
     let session = (w1.id, "w1".to_owned());
     let supervised = supervise_job(state.clone(), j1, router, out_tx, in_rx, sess, session);
