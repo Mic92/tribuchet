@@ -12,12 +12,14 @@ pub(super) use staging::WorkerSession;
 pub(super) fn verify_set_for_test(
     reported: Vec<String>,
     requested: &BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<(), Box<Error>> {
     let manifests = reported.into_iter().map(|store_path| Manifest {
         store_path,
         ..Default::default()
     });
-    verify_set(manifests.collect(), requested).map(drop)
+    verify_set(manifests.collect(), requested)
+        .map(drop)
+        .map_err(Box::new)
 }
 #[cfg(test)]
 use std::collections::BTreeMap;
