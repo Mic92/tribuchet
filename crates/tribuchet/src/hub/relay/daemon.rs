@@ -41,7 +41,7 @@ use tokio::time::{Instant, interval, sleep, timeout};
 pub(in crate::hub) use evidence::Evidence;
 
 use super::CANCEL_GRACE;
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::hub::state::{HubState, Job, Wait};
 use crate::worker::unix_now;
 
@@ -265,7 +265,7 @@ impl<'a> DaemonWait<'a> {
         request: &str,
         what: &str,
     ) -> Result<()> {
-        let (failure, shown) = self.shown(failure, began, request).await?;
+        let (failure, shown) = self.shown(failure, began, request).await.map_err(|e| *e)?;
         let run = match &mut self.run {
             Some((f, r, n)) if *f == failure && r == request => {
                 *n += 1;
@@ -302,7 +302,7 @@ impl<'a> DaemonWait<'a> {
         failure: Failure,
         began: Instant,
         request: &str,
-    ) -> Result<(Failure, String)> {
+    ) -> Result<(Failure, String), Box<Error>> {
         let since = unix_now().saturating_sub(began.elapsed().as_secs());
         let evidence = &self.state.daemon_evidence;
         let shown = match failure {

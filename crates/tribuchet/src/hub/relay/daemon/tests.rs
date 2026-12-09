@@ -265,7 +265,7 @@ async fn an_old_refusal_does_not_fail_a_new_attempt() {
     assert!(busy.execute(|c| c.query_path_info(&path)).await.is_err());
     drop(busy);
     let next = timeout(Duration::from_secs(150), &mut connect).await;
-    let ended = next.map(|r| r.map(|_| ()));
+    let ended = next.map(|r| r.map(|_| ()).map_err(|e| e.to_string()));
     assert!(ended.is_err(), "OLD-REFUSAL the attempt ended: {ended:?}");
 }
 
