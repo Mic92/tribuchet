@@ -394,3 +394,24 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A client whose Nix does not say whether it can build a producer
+(build.json without `canBuildLocally`) is taken, once the producer's
+run reached it, for one that cannot (`producer::can_local`). Each
+client's answer is stored as it joins and is changed where the run
+reaches it: as the hub acknowledges RelayStarted, each client then
+waiting, and each that joins after, is taken as its Nix builds the key
+once reached (`Replay::reached_when`), and the semantic core is told
+(`Bound`, the client's canLocal now false). This is decided under the
+clients' lock: the acknowledgement records the run reached and
+switches each client's answer under it (the relay's lock inside, as a
+join takes them), and every close or decline reads the answers under
+it, so none reads the run reached with an answer not yet switched.
+Every answer the hub then decides reads that and declines no such
+client: a relayed loss and the hub's own verdict (an input missing,
+the hub's daemon failing) fail it, told why, and at the loss caps it is
+held as any client whose Nix cannot build the key. Before the first
+byte (a fresh admission, a loss before it) unsaid is taken as can, as
+for any build without network.
