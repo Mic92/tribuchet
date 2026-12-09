@@ -419,7 +419,7 @@ relaying one.
   transport (how the farm moved it, never counted against the build's
   attempts), and requeues the build, or gives it up past the transport
   cap.
-* Late join: a client joining a producer in flight (its attach
-  reconnecting) is replayed the latest fresh RelayReady and each
-  resume's after it, as published, none of a run a fresh start
-  replaced; every other event goes as published.
+* Late join: the hub replays to a client that joins a producer's
+  build in flight the latest fresh RelayReady and each resume's after
+  it, none of a run a fresh start replaced; every other event goes as
+  published.
