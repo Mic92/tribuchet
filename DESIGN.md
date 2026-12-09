@@ -349,7 +349,7 @@ measured as it stands.
   builds older than it. A leader that hangs while spinning on every
   CPU holds every younger parallel build on its worker frozen until
   a limit of its own ends it: its running-time timeout
-  (`build-timeout-secs`, 24 h by default, or its client's lesser one)
+  (`build-timeout-secs`, none by default, or its client's lesser one)
   or, where one is set, its max-silent-time if it writes no log or the
   worker's max-log-size if it writes too much (both off by default).
   The next oldest then leads. A build started later never leads over
