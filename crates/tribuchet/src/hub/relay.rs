@@ -16,6 +16,7 @@ use tonic::Status;
 
 use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
+use crate::errors::Error;
 use crate::errors::{Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
@@ -68,7 +69,8 @@ pub(super) async fn run_job(
             local_networking: req.local_networking,
         }),
     )
-    .await?;
+    .await
+    .map_err(|e| *e)?;
 
     stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
 
@@ -185,11 +187,11 @@ async fn send_assignment(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: &mut mpsc::Receiver<worker_message::Msg>,
     assignment: hub_message::Msg,
-) -> Result<()> {
+) -> Result<(), Box<Error>> {
     tokio::select! {
         biased;
-        r = send(out_tx, assignment) => r,
-        Err(e) = recv(in_rx) => Err(e),
+        r = send(out_tx, assignment) => r.map_err(Box::new),
+        Err(e) = recv(in_rx) => Err(Box::new(e)),
     }
 }
 
