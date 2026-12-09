@@ -159,7 +159,9 @@ async fn a_relayed_producer_lost_is_never_dispatched_again() {
 /// A hub restart: the attach resubmits carrying relay_started, which the
 /// new hub never saw acknowledged. No fresh take has the build; the worker
 /// holding its key (that of the submission before RelayStarted) resumes
-/// it. Positive control: without relay_started a fresh take has it.
+/// it: one assignment, and its session's end requeues it, a resume being
+/// no loss of the run. Positive control: without relay_started a fresh
+/// take has it.
 #[tokio::test(start_paused = true)]
 async fn a_relayed_producer_after_a_hub_restart_is_only_resumed() {
     let failed = Verdict::Failed(RELAYED_LOST.to_owned());
@@ -177,12 +179,27 @@ async fn a_relayed_producer_after_a_hub_restart_is_only_resumed() {
         assert_eq!(verdict(&mut events).await, Some(want), "{can_local:?}");
 
         let state = Arc::new(HubState::for_test(Duration::ZERO));
+        // Keeps the build servable once its worker's session ends.
+        let _keep = worker(&state);
         let back = worker(&state);
         let keys = HashSet::from([dedupe_key(&request(can_local), b"")]);
         state.held.lock().unwrap().insert(back.id, keys);
         let _client = submit_open(&state, resubmitted).await;
         let resumed = state.take_job_by_key(&serving_caps(), back.id).await;
-        assert!(resumed.is_some(), "{can_local:?}: not resumed by key");
+        let j = resumed.expect("not resumed by key");
+        let said = worker_message::Msg::Resumed(Resumed {
+            build_id: j.id.clone(),
+            finished: false,
+            run: None,
+        });
+        let sent = dispatch(&state, j, back, vec![said]).await;
+        let assigned = sent
+            .iter()
+            .filter(|m| matches!(m, hub_message::Msg::Assignment(_)))
+            .count();
+        assert_eq!(assigned, 1, "{can_local:?}: assignments sent");
+        let queued = state.queue.lock().await.len();
+        assert_eq!(queued, 1, "{can_local:?}: a resume is no loss of the run");
     }
     let state = Arc::new(HubState::for_test(Duration::ZERO));
     let w = worker(&state);
