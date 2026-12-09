@@ -367,6 +367,15 @@ measured as it stands.
 * The frozen builds' memory rule is a margin, not a bound: a frozen
   build keeps what it has, and a leader that grows faster than one
   200 ms sample can still fill a capped slice.
+* A producer's run killed because its listener's handoff expired is
+  recorded as its worker reports it: a `result` row with exit code 1
+  and its usage, like a builder's failure. Placement history learns
+  nothing from it (it learns no failure), and the loss is charged to
+  transport; but the record alone cannot tell it from a failure. The
+  hub's journal can: an expired run's `build usage` line is followed by
+  `dispatch lost, requeueing build: no attach fetched the producer's
+  listener in time` for the same id (past the transport cap, by the
+  build given up), a builder's failure by neither.
 * Dedupe attaches duplicates to the first attempt, so a transient
   failure propagates to all attached submitters (same as Buck2's RE
   dedupe behaviour).
@@ -394,3 +403,23 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`: its builder gets
+a socket to the client's store (`NIX_REMOTE`), through which it adds
+objects and submits its outputs while it runs. Attach relays no such
+socket to a worker: it declines a producer (222) before it connects to
+the hub, and Nix builds it itself. What follows is the hub's side of
+relaying one.
+
+* Handoff expiry: a worker reports `handoff_expired` for a producer's
+  run whose listener no attach fetched in time. The hub acknowledges
+  that result and settles it as a loss before the first byte, in
+  transport (how the farm moved it, never counted against the build's
+  attempts), and requeues the build, or gives it up past the transport
+  cap.
+* Late join: a client joining a producer in flight (its attach
+  reconnecting) is replayed the latest fresh RelayReady and each
+  resume's after it, as published, none of a run a fresh start
+  replaced; every other event goes as published.
