@@ -344,11 +344,12 @@ async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) ->
     let store_dir = StoreDir::default();
     let mut wait = DaemonWait::new(job);
     'attempt: loop {
-        let mut guard = wait.connect(&state.daemon_pool).await?;
+        let mut guard = wait.connect(&state.daemon_pool).await.map_err(|e| *e)?;
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
             let sp: StorePath = store_dir.parse(p)?;
-            let (failure, why) = match wait.ask(guard.execute(|c| c.query_path_info(&sp))).await? {
+            let asked = wait.ask(guard.execute(|c| c.query_path_info(&sp))).await;
+            let (failure, why) = match asked.map_err(|e| *e)? {
                 Ok(Some(info)) => {
                     out.push(path_info(p, &store_dir, info));
                     continue;
@@ -363,7 +364,7 @@ async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) ->
             // Its slot is free during the backoff.
             drop(guard);
             let what = format!("querying path info for {p}: {why}");
-            wait.failed(failure, p, &what).await?;
+            wait.failed(failure, p, &what).await.map_err(|e| *e)?;
             continue 'attempt;
         }
         return Ok(out);

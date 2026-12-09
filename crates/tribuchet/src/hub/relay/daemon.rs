@@ -27,7 +27,7 @@ use harmonia_store_remote::{
 use tokio::time::{Instant, interval, sleep, timeout};
 
 use super::CANCEL_GRACE;
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::hub::state::{Job, Wait};
 
 /// Backoff between attempts: the first retry comes a second after the
@@ -159,7 +159,7 @@ impl<'a> DaemonWait<'a> {
     pub(in crate::hub) async fn connect(
         &mut self,
         pool: &ConnectionPool,
-    ) -> Result<PooledConnectionGuard> {
+    ) -> Result<PooledConnectionGuard, Box<Error>> {
         loop {
             let acquire = pool.acquire();
             tokio::pin!(acquire);
@@ -188,7 +188,7 @@ impl<'a> DaemonWait<'a> {
     pub(in crate::hub) async fn ask<T>(
         &self,
         op: impl Future<Output = DaemonResult<T>>,
-    ) -> Result<Result<T, (Failure, String)>> {
+    ) -> Result<Result<T, (Failure, String)>, Box<Error>> {
         Ok(match self.heed(timeout(ANSWER, op)).await? {
             Ok(Ok(out)) => Ok(out),
             Ok(Err(e)) => Err((classify(&e), e.to_string())),
@@ -204,7 +204,7 @@ impl<'a> DaemonWait<'a> {
     /// as run_job does, the time counted across the wait's attempts and
     /// backoffs. Its error fails the build, which cancels it on a
     /// worker that has it (hub.rs supervise_job).
-    async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T> {
+    async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T, Box<Error>> {
         let abandoned = async {
             let mut check = interval(ABANDON_CHECK);
             loop {
@@ -220,7 +220,7 @@ impl<'a> DaemonWait<'a> {
         };
         tokio::select! {
             out = op => Ok(out),
-            () = abandoned => Err(err_msg("no attach client left; cancelling build")),
+            () = abandoned => Err(Box::new(err_msg("no attach client left; cancelling build"))),
         }
     }
 
@@ -233,7 +233,7 @@ impl<'a> DaemonWait<'a> {
         failure: Failure,
         request: &str,
         what: &str,
-    ) -> Result<()> {
+    ) -> Result<(), Box<Error>> {
         let run = match &mut self.run {
             Some((f, r, n)) if *f == failure && r == request => {
                 *n += 1;
@@ -245,7 +245,7 @@ impl<'a> DaemonWait<'a> {
             }
         };
         if let Some(why) = verdict(failure, run, what) {
-            return Err(err_msg(why));
+            return Err(Box::new(err_msg(why)));
         }
         self.failures += 1;
         self.tell(what).await;
