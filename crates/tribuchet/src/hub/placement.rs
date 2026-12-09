@@ -20,6 +20,7 @@ use std::task::Poll;
 
 use tokio::sync::Notify;
 
+use super::record::{Dispatched, cores};
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// What a scan by another session reads of one worker session.
@@ -66,6 +67,61 @@ impl Room {
 pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
     let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
     on(a, b_size).cmp(&on(b, a_size))
+}
+
+/// What session `to` taking `job`, taken to use `e`, finds: how many
+/// other sessions that serve it have an idle slot, its own load with
+/// it in milli-cores and bytes, its memory and its cores.
+pub(super) fn placed(
+    rooms: &Rooms,
+    to: u64,
+    job: &Job,
+    e: &Expected,
+) -> (u64, (u64, u64), Option<u64>, Option<u32>) {
+    let rooms = rooms.lock().unwrap();
+    let idle = |r: &Room| r.admission.lock().unwrap().idle().unwrap_or(0) > 0;
+    let serves = |r: &Room| r.caps.serves(&job.req.system, &job.features);
+    let others = rooms.iter().filter(|(id, _)| **id != to);
+    let others = others.filter(|(_, r)| idle(r) && serves(r)).count();
+    let elsewhere = u64::try_from(others).unwrap_or(u64::MAX);
+    let Some(room) = rooms.get(&to) else {
+        return (elsewhere, (e.milli, e.bytes), None, None);
+    };
+    let builds = room.router.builds.lock().unwrap();
+    let milli = builds.values().map(|b| b.weight);
+    let bytes = builds.values().map(|b| b.bytes);
+    let load = (
+        milli.fold(e.milli, u64::saturating_add),
+        bytes.fold(e.bytes, u64::saturating_add),
+    );
+    (elsewhere, load, room.memory, room.cores)
+}
+
+/// Log build `id`'s dispatch to `worker`: what it is taken to use and
+/// from which runs, how many other sessions that serve it have an idle
+/// slot, and the worker's size and load with it. A load of more memory
+/// than the worker has is said so: nothing holds a build back for it.
+pub(super) fn log_dispatch(id: &str, worker: &str, d: &Dispatched) {
+    let e = &d.expected;
+    let (load_milli, load_mem) = d.load;
+    tracing::info!(
+        id,
+        worker,
+        idle_elsewhere = d.idle_elsewhere,
+        learned = e.level.name(),
+        expect_mem = e.bytes,
+        expect_cores = cores(e.milli),
+        expect_secs = e.secs,
+        oom_runs = e.oom,
+        load_mem,
+        load_cores = cores(load_milli),
+        memory = d.memory,
+        cores = d.cores,
+        "dispatching build"
+    );
+    if let Some(memory) = d.memory.filter(|m| load_mem > *m) {
+        tracing::info!(id, worker, load_mem, memory, "placed over predicted memory");
+    }
 }
 
 /// Every session looks at the queue again.

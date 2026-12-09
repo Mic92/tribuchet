@@ -11,15 +11,20 @@ use crate::hub::testlog;
 use crate::proto::{BuildRequest, BuildResult, BuildUsage, worker_message};
 
 /// The line says how long the build was frozen, beside its wall time:
-/// the arbiter freezes builds, and the two differ by that much.
+/// the arbiter freezes builds, and the two differ by that much. It
+/// names the build's system.
 #[tokio::test]
 async fn the_usage_line_says_how_long_the_build_was_frozen() {
     testlog::capture();
     let state = HubState::for_test(Duration::ZERO);
+    let req = BuildRequest {
+        system: "x86_64-linux".into(),
+        ..Default::default()
+    };
     let job = Job {
         id: "j".into(),
         key: "k".into(),
-        req: BuildRequest::default(),
+        req,
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
         path: Duration::ZERO,
@@ -49,4 +54,5 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
     ran.unwrap();
     let line = testlog::line("build usage");
     assert!(line.contains(" frozen_ms=500"), "the usage line: {line}");
+    assert!(line.contains(" system=\"x86_64-linux\" "), "{line}");
 }

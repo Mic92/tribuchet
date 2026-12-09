@@ -130,6 +130,7 @@ pub(super) async fn run_job(
                     tracing::info!(
                         id = job.id,
                         key = job.key,
+                        system = job.req.system,
                         exit_code = res.exit_code,
                         wall_ms = u.wall_ms,
                         cpu_usec = u.cpu_usec,

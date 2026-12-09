@@ -216,10 +216,12 @@ async fn next<T>(
 
 /// m, a real session of 8 cores with two free slots, takes a build
 /// named `heavy-1.0`; its worker reports that it used 8 cores for a
-/// second and ended with `exit_code`, and the hub acknowledges it.
-/// With the build's client.
+/// second and ended with `exit_code`, and the hub acknowledges it; its
+/// worker registered `cores` and `build_memory`. With the build's
+/// client.
 async fn m_ran(
     state: &Arc<HubState>,
+    (cores, build_memory): (Option<u32>, Option<u64>),
     exit_code: i32,
 ) -> (
     mpsc::Sender<WorkerMessage>,
@@ -231,7 +233,8 @@ async fn m_ran(
             system: "x86_64-linux".into(),
             features: vec![],
         }],
-        cores: Some(8),
+        cores,
+        build_memory,
         ..Default::default()
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
@@ -281,8 +284,17 @@ async fn s_takes_after_a_run_ended_with(exit_code: i32) -> Option<Job> {
 
 /// The same in the hub `state`.
 async fn s_takes_in(state: &Arc<HubState>, exit_code: i32) -> Option<Job> {
+    s_takes_in_with(state, (Some(8), None), exit_code).await
+}
+
+/// The same, m's worker registering `cores` and `build_memory`.
+async fn s_takes_in_with(
+    state: &Arc<HubState>,
+    size: (Option<u32>, Option<u64>),
+    exit_code: i32,
+) -> Option<Job> {
     let state = state.clone();
-    let (to_hub, mut from_hub, _first) = m_ran(&state, exit_code).await;
+    let (to_hub, mut from_hub, _first) = m_ran(&state, size, exit_code).await;
     let assigned = |m: hub_message::Msg| match m {
         hub_message::Msg::Assignment(a) => Some(a.build_id),
         _ => None,
@@ -332,7 +344,7 @@ async fn a_run_is_acknowledged_before_the_daemon_is_asked() {
     let pool = harmonia_store_remote::PoolConfig::default();
     state.daemon_pool = harmonia_store_remote::ConnectionPool::new(&socket, pool);
     let state = Arc::new(state);
-    let (_to_hub, _from_hub, mut client) = m_ran(&state, 0).await;
+    let (_to_hub, _from_hub, mut client) = m_ran(&state, (Some(8), None), 0).await;
     loop {
         let event = timeout(QUIET, client.recv()).await;
         if event.expect("the build goes on").is_none() {
