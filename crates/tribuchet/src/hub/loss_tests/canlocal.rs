@@ -114,9 +114,9 @@ async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
     let router = Router::default();
     let in_rx = router.register(&job.id, 0);
     let (out_tx, _out_rx) = mpsc::channel(64);
-    let sess = session();
-    let (adm, worker) = (Arc::default(), (0, "w1".to_owned()));
-    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker);
+    let sess = (session(), Arc::default());
+    let worker = (0, "w1".to_owned());
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker);
     // The daemon answers at once that it lacks the input.
     let ended = tokio::time::timeout(Duration::from_mins(3), supervised).await;
     assert!(ended.is_ok(), "the lookup did not end");
@@ -151,9 +151,9 @@ async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
     builds["j1"].inlet.0.send(result).unwrap();
     drop(builds);
     let (out_tx, _out_rx) = mpsc::channel(64);
-    let sess = session();
-    let (adm, worker) = (Arc::default(), (0, "w1".to_owned()));
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    let sess = (session(), Arc::default());
+    let worker = (0, "w1".to_owned());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
     let told = told(&mut other);
     assert!(failed(told.last()), "not failed: {told:?}");
     assert!(state.queue.lock().await.is_empty(), "requeued");
