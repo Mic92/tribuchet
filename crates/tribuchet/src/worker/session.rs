@@ -417,10 +417,11 @@ mod tests {
     /// The hub cancels a build whose start waits for an agent: the cancel
     /// wakes the start, which fails as cancelled.
     #[tokio::test]
-    async fn a_cancel_wakes_a_start_waiting_for_an_agent() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        spawn_test_agent(dir.path())?;
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![dir.path().join("down.sock")])?;
+    async fn a_cancel_wakes_a_start_waiting_for_an_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        spawn_test_agent(dir.path()).expect("agent");
+        let agents = vec![dir.path().join("down.sock")];
+        let ctx = WorkerCtx::for_test(dir.path(), 1, agents).expect("context");
         let id = "00000000000000000000000000000007";
         let key = "k".to_string();
         ResumableBuild::insert(&ctx, key.clone(), id.into(), dir.path().join("b"), None);
@@ -433,11 +434,12 @@ mod tests {
             build_id: id.into(),
             dedupe_key: key,
         };
-        handle_cancel(cancel, &mut HashMap::new(), &out_tx, &ctx).await?;
+        handle_cancel(cancel, &mut HashMap::new(), &out_tx, &ctx)
+            .await
+            .expect("cancel");
         let (_lease, started) = within(&started);
         let cancelled = started.err().map(|e| chain(&e));
         assert_eq!(cancelled.as_deref(), Some("build cancelled"));
-        Ok(())
     }
 
     /// An agent that does not answer is not offered to the hub, and

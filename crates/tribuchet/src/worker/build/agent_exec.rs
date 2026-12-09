@@ -153,7 +153,7 @@ impl ActiveBuild {
             || self.tell_waiting(),
         );
         self.ctx.wait_for_agent(&a.dedupe_key, false);
-        let (socket, build) = started?;
+        let (socket, build) = started.map_err(|e| *e)?;
         drop(log_w);
         tracing::info!(
             id = a.build_id,

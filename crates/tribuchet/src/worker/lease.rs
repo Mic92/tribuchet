@@ -10,7 +10,7 @@ use sandbox_proto::agent::StartRequest;
 use tokio::sync::Notify;
 
 use super::agents::{AgentBuild, unreachable};
-use crate::errors::{Result, chain, err_msg};
+use crate::errors::{Error, Result, chain, err_msg};
 use crate::proto::RequestJob;
 
 /// The agent sockets and the leases on them.
@@ -195,7 +195,7 @@ impl Lease {
         log: &fs::File,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
-    ) -> Result<(PathBuf, AgentBuild)> {
+    ) -> Result<(PathBuf, AgentBuild), Box<Error>> {
         let mut waiting = Some(waiting);
         loop {
             if let Some(socket) = self.socket.clone() {
@@ -203,11 +203,11 @@ impl Lease {
                     Err(e) if unreachable(&e) => {
                         tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));
                     }
-                    started => return started.map(|build| (socket, build)),
+                    started => return started.map(|build| (socket, build)).map_err(Box::new),
                 }
             }
             if !self.next_agent(&cancelled, &mut waiting) {
-                return Err(err_msg("build cancelled"));
+                return Err(Box::new(err_msg("build cancelled")));
             }
         }
     }
