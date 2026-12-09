@@ -15,9 +15,11 @@ use super::state::HubState;
 use crate::errors::{Result, err_ctx};
 use crate::proto::BuildUsage;
 
+mod dependants;
 mod histogram;
 mod workers;
-use histogram::{BYTES, SECONDS, Series, bytes_f64, observe, render_histogram};
+pub(super) use histogram::bytes_f64;
+use histogram::{BYTES, SECONDS, Series, observe, render_histogram};
 use workers::{render_workers_json, wants_workers};
 
 /// Monotonic build lifecycle counters. Gauges (queue depth, connected
@@ -247,6 +249,7 @@ async fn render(state: &HubState) -> String {
         }
     }
     render_histograms(&mut out, m);
+    dependants::render(&mut out, state);
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {
@@ -461,6 +464,7 @@ mod tests {
             },
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
+            path: Duration::ZERO,
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,

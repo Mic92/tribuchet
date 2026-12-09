@@ -40,6 +40,9 @@ pub struct BuildJson {
     /// Output name -> scratch store path. The same scratch paths must be
     /// populated on the client; Nix rewrites and registers them afterwards.
     pub outputs: BTreeMap<String, String>,
+    /// Who asked for the build, where the Nix that wrote this says.
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 impl BuildJson {
