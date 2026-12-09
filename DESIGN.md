@@ -80,8 +80,8 @@ worker's Nix (its daemon serves only as the input store).
 Reference implementations: `nix/src/libstore/unix/build/` and
 `nix/src/libstore/darwin/build/sandbox-defaults.sb`.
 
-* Linux: `unshare(CLONE_NEWUSER|NEWNS|NEWPID|NEWIPC|NEWUTS)` (plus NEWNET
-  unless fixed-output), then a fork so the builder execs as PID 1 of the
+* Linux: `unshare(CLONE_NEWUSER|NEWNS|NEWPID|NEWIPC|NEWUTS|NEWNET)`,
+  then a fork so the builder execs as PID 1 of the
   new PID namespace — its death kills every descendant, so daemonized
   builder children cannot outlive the build. Input paths are bind-mounted
   read-only (`MS_NOSUID|MS_NODEV`) at their store paths inside a private
