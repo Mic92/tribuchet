@@ -96,6 +96,19 @@ fn names_in_each_others_closures_do_not_add_up() {
     assert_eq!((follows(&used, "a-1"), follows(&used, "b-1")), (20, 10));
 }
 
+/// Names join chains no one build is on: one build of b follows a,
+/// another is followed by c, and what follows a counts b then c.
+#[test]
+fn names_join_chains_no_build_is_on() {
+    let used = Used::default();
+    ran(&used, "a-1", 1, &[]);
+    ran(&used, "b-1", 10, &["a-1"]);
+    ran(&used, "b-2", 10, &[]);
+    ran(&used, "c-1", 100, &["b-2"]);
+    ran(&used, "b-3", 10, &["a-1"]);
+    assert_eq!(follows(&used, "a-1"), 110);
+}
+
 /// Three names, each in a closure of the next: what follows each is
 /// at most the time of the other two, round after round.
 #[test]
