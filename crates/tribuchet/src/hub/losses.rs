@@ -13,7 +13,7 @@
 use super::metrics::Metrics;
 use super::state::{HubState, Job};
 use super::{MAX_JOB_ATTEMPTS, MAX_TRANSPORT_LOSSES};
-use crate::proto::{DECLINE_EXIT_CODE, attach_event};
+use crate::proto::{DECLINE_EXIT_CODE, attach_event, worker_message};
 
 /// How far the build's run is known to have got, across dispatches.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -40,6 +40,23 @@ pub(super) struct Dispatch {
 }
 
 impl Dispatch {
+    /// What the worker's message `m` says of the build's run.
+    pub(super) fn heard(&mut self, m: &worker_message::Msg) {
+        match m {
+            worker_message::Msg::Resumed(r) => {
+                let run = if r.finished {
+                    Run::Finished
+                } else {
+                    Run::Started
+                };
+                (self.reached, self.resumed) = (self.reached.max(run), true);
+            }
+            worker_message::Msg::Started(_) => self.reached = self.reached.max(Run::Started),
+            worker_message::Msg::Need(_) => self.staged = true,
+            _ => {}
+        }
+    }
+
     /// The run after this dispatch, `before` it: one staged afresh is a
     /// new run.
     fn run(&self, before: Run) -> Run {
