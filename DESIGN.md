@@ -386,7 +386,12 @@ command line. `nixosModules.default` ships hub and worker services
 socket-activated, the worker unit delegates its cgroup subtree for
 per-build limits and restarts on package bumps and settings changes
 while running builds keep going (KillMode=process plus re-adoption).
-The e2e test consumes the same module. macOS hosts use the
+The e2e test consumes the same module. Only a worker serving the
+handoff socket (`services.tribuchet-worker.handoffSocket`) advertises
+`builder-rpc-v0`, for its native system, and so builds
+dynamic-derivation producers. Set that socket only on the hub's host,
+where attach runs; the module then passes attach its path. macOS
+hosts use the
 `darwinModules.default` nix-darwin module, which ships both services:
 the hub adopts its listeners from launchd (`launch_activate_socket`,
 the analogue of the socket-activated NixOS unit), the worker's
