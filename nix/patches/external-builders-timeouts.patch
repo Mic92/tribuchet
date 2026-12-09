@@ -1,0 +1,75 @@
+From: Tribuchet contributors
+Subject: [PATCH] external builders: hand the build's timeouts to the builder
+
+An external builder runs the build elsewhere, as a remote builder does,
+and only it can tell the build's running time from the time the build
+waits for a place to run. Write `timeout` and `maxSilentTime` into
+build.json, and leave them to an external builder that says in its
+ready line (`\2timeouts`) that it enforces them, as Nix leaves them to
+a remote builder: do not count them against that builder's wall time.
+An external builder that does not say so is counted as before.
+
+diff --git a/src/libstore/build/derivation-building-goal.cc b/src/libstore/build/derivation-building-goal.cc
+index 295f986258..174d5141dd 100644
+--- a/src/libstore/build/derivation-building-goal.cc
++++ b/src/libstore/build/derivation-building-goal.cc
+@@ -1020,7 +1020,11 @@ Goal::Co DerivationBuildingGoal::buildLocally(
+
+     actLock.reset();
+
+-    worker.childStarted(shared_from_this(), {builderOut}, true, true);
++    /* An external builder gets the build's timeouts in build.json. One
++       that said so in its ready line enforces them itself, as a remote
++       builder does; for any other they are counted here as before. */
++    worker.childStarted(
++        shared_from_this(), {builderOut}, true, !(localBuildCap.externalBuilder && builder->enforcesTimeouts));
+
+     started();
+
+diff --git a/src/libstore/include/nix/store/build/derivation-builder.hh b/src/libstore/include/nix/store/build/derivation-builder.hh
+index fef384da04..e5fe5c59af 100644
+--- a/src/libstore/include/nix/store/build/derivation-builder.hh
++++ b/src/libstore/include/nix/store/build/derivation-builder.hh
+@@ -176,6 +176,13 @@ public:
+     AutoCloseFD builderOut;
+
+     /**
++     * Whether the builder's ready line said that it enforces the
++     * build's timeouts itself (`\2timeouts`, from an external builder
++     * that read them from build.json). Set by `startBuild()`.
++     */
++    bool enforcesTimeouts = false;
++
++    /**
+      * Set up build environment / sandbox, acquiring resources (e.g.
+      * locks as needed). After this is run, the builder should be
+      * started.
+diff --git a/src/libstore/unix/build/derivation-builder.cc b/src/libstore/unix/build/derivation-builder.cc
+index 3b02dfc4f1..8808f36e37 100644
+--- a/src/libstore/unix/build/derivation-builder.cc
++++ b/src/libstore/unix/build/derivation-builder.cc
+@@ -676,8 +676,10 @@ void DerivationBuilderImpl::processSandboxSetupMessages()
+                 throw;
+             }
+         }();
+-        if (msg.substr(0, 1) == "\2")
++        if (msg.substr(0, 1) == "\2") {
++            enforcesTimeouts = msg == "\2timeouts";
+             break;
++        }
+         if (msg.substr(0, 1) == "\1") {
+             FdSource source(builderOut.get());
+             auto ex = readError(source);
+diff --git a/src/libstore/unix/build/external-derivation-builder.cc b/src/libstore/unix/build/external-derivation-builder.cc
+index fc5358a1b8..7241c8307e 100644
+--- a/src/libstore/unix/build/external-derivation-builder.cc
++++ b/src/libstore/unix/build/external-derivation-builder.cc
+@@ -67,6 +67,8 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+         json.emplace("storeDir", store.storeDir);
+         json.emplace("realStoreDir", store.config->realStoreDir.get());
+         json.emplace("system", drv.platform);
++        json.emplace("timeout", settings.getWorkerSettings().buildTimeout.get());
++        json.emplace("maxSilentTime", settings.getWorkerSettings().maxSilentTime.get());
+         {
+             auto l = nlohmann::json::array();
+             for (auto & i : inputPaths)
