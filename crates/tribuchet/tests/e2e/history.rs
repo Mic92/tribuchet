@@ -10,7 +10,9 @@
 //! ties the two workers, and goes to either, and wherever it went the
 //! second hot build fails the test.
 
-use crate::harness::{Node, ended, journal, submit_placed, succeed, wait_until_succeeds};
+use crate::harness::{
+    Node, count, ended, journal, more_than, submit_placed, succeed, wait_until_succeeds,
+};
 
 /// Wait until both workers' sessions with the running hub have declared
 /// their free slots: in its journal since it last started.
@@ -96,4 +98,59 @@ fn a_learned_hot_one_goes_where_the_naps_are() {
     for name in ["hot-1", "nap-1a", "nap-1b", "hot-2"] {
         assert_eq!(ended(name, 300), "0", "{name}");
     }
+}
+
+/// Submit build `name` of /etc/tt/src.nix, its source holding `input`,
+/// running `secs` seconds; the hub's dispatch line for it. Builds here
+/// run one at a time, so it is the first after those before it.
+fn launch_src(name: &str, input: &str, secs: u32) -> String {
+    let before = count(Node::Hub, "tribuchet-hub", "dispatching build");
+    submit_placed(
+        name,
+        &format!(
+            "nix-build /etc/tt/src.nix --argstr name {name} --argstr input {input} \
+             --arg secs {secs} --no-out-link"
+        ),
+    );
+    let more = more_than("tribuchet-hub", "dispatching build", before);
+    wait_until_succeeds(Node::Hub, &more, 60);
+    let lines = format!("{} | grep 'dispatching build'", journal("tribuchet-hub"));
+    let lines = succeed(Node::Hub, &lines);
+    let line = lines.lines().nth(usize::try_from(before).unwrap());
+    line.expect("a dispatch line").to_owned()
+}
+
+/// Wait for the hub to run again and to have folded its record.
+fn folded() {
+    wait_until_succeeds(Node::Hub, "systemctl is-active tribuchet-hub.service", 60);
+    let current = "journalctl -a _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID \
+                   --value tribuchet-hub) | sed 's/\\x1b\\[[0-9;]*m//g' | grep 'build record folded'";
+    wait_until_succeeds(Node::Hub, current, 60);
+}
+
+/// A build expects the runs of the builds of its stem that consumed its
+/// content-addressed inputs, as the hub's daemon names them: `obs-2`
+/// those of `obs-1`, which read the same source, and `obs-3`, of
+/// another source, its stem's; and so does one after a restart, from
+/// the record. Runs after a_learned_hot_one_goes_where_the_naps_are,
+/// which starts the second worker (tests run in name order); its name
+/// has no `build_`, which the builds phase selects.
+#[test]
+fn the_next_run_of_a_source_expects_its_runs() {
+    both_declared();
+    launch_src("obs-1", "a", 5);
+    assert_eq!(ended("obs-1", 120), "0");
+    for (name, input, learned) in [("obs-2", "a", "source"), ("obs-3", "b", "key")] {
+        let line = launch_src(name, input, 1);
+        println!("[history] {name}: {line}");
+        assert!(line.contains(&format!(r#"learned="{learned}""#)), "{line}");
+        assert_eq!(ended(name, 120), "0", "{name}");
+    }
+    succeed(Node::Hub, "systemctl restart tribuchet-hub.service");
+    folded();
+    both_declared();
+    let line = launch_src("obs-4", "a", 1);
+    println!("[history] obs-4: {line}");
+    assert!(line.contains(r#"learned="source""#), "{line}");
+    assert_eq!(ended("obs-4", 120), "0");
 }
