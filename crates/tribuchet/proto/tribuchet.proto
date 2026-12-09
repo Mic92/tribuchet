@@ -156,6 +156,8 @@ message SystemCaps {
 message Register {
   string worker_name = 1;
   repeated SystemCaps caps = 2;
+  // The worker's build-timeout-secs; absent when it sets no limit.
+  optional uint64 build_timeout_secs = 10;
   // Dedupe keys of builds this worker still holds (running or finished
   // but undelivered). A freshly started hub assigns resubmitted jobs
   // with these keys to this worker, credit-free, instead of building
@@ -167,8 +169,8 @@ message Register {
   // What the worker's builds share: its CPUs (affinity and quota), and
   // bytes of memory (MemTotal, or a container's lower memory limit).
   // Unset where the worker cannot tell, and by workers older than the
-  // fields. Logged at registration. The hub weighs the cores where
-  // it places a build; nothing weighs the memory yet.
+  // fields. Logged at registration. The hub weighs both where it
+  // places a build.
   optional uint32 cores = 5;
   optional uint64 build_memory = 6;
   // Random, chosen by the worker per session: names its Control to its

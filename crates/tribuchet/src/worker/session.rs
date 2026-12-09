@@ -78,6 +78,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             cores: cores(),
             build_memory: build_memory(Path::new("/proc/meminfo"), Path::new("/sys/fs/cgroup")),
             caps: system_caps(opts, ctx),
+            build_timeout_secs: opts.build_timeout_secs,
             resumable_keys: ctx.resumable_keys(),
             max_jobs: u32::try_from(ctx.jobs()).unwrap_or(u32::MAX),
             session: session.clone(),

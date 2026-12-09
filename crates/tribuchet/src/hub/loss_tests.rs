@@ -49,7 +49,7 @@ async fn lose_as(
     worker: (u64, String),
 ) {
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (worker_tx, worker_rx) = mpsc::channel(8);
     for msg in said {
@@ -79,7 +79,7 @@ fn session() -> Arc<WorkerSession> {
 
 /// The guard of a session of a worker with `caps`.
 fn guard(state: &Arc<HubState>, caps: WorkerCaps) -> CapsGuard {
-    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
@@ -260,7 +260,7 @@ async fn an_error_on_a_live_session_declines_the_build() {
     job.req.outputs = [("out".to_owned(), out.clone())].into();
     let mut client = job.replay.subscribe().await;
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let unasked = Manifest {
         store_path: "/nix/store/11111111111111111111111111111111-x".into(),
         ..Default::default()
@@ -528,7 +528,7 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     let j1 = state.take_job_by_key(&w1.caps, w1.id).await;
     let j1 = j1.expect("not held");
     let router = Router::default();
-    let in_rx = router.register(&j1.id, 0);
+    let in_rx = router.register(&j1.id, (0, 0), None, None);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (to_hub, rx) = mpsc::channel(8);
     let routes = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);

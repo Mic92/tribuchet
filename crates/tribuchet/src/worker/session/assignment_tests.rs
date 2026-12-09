@@ -81,7 +81,7 @@ async fn next<T>(
 #[tokio::test]
 async fn a_declaration_counts_the_assignments_received() {
     let dir = tempfile::tempdir().unwrap();
-    // Two agents, two slots (#318): none runs a build here.
+    // Two agents listed: a slot is an agent's (none is started here).
     let agents = vec![dir.path().join("1.sock"), dir.path().join("2.sock")];
     let ctx = WorkerCtx::for_test(dir.path(), 2, agents).unwrap();
     let (to_worker, from_hub) = mpsc::channel(64);

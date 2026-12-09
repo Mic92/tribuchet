@@ -12,7 +12,7 @@ use crate::proto::{BuildRequest, ChunkFrame, Heartbeat, LogChunk, Need, SystemCa
 #[tokio::test]
 async fn control_passes_a_full_queue_of_chunks() {
     let router = Router::default();
-    let mut inbox = router.register("b", 0);
+    let mut inbox = router.register("b", (0, 0), None, None);
     for _ in 0..64 {
         let c = ChunkFrame {
             build_id: "b".into(),

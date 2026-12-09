@@ -51,12 +51,14 @@ mod submit;
 #[cfg(test)]
 mod testlog;
 pub use serve::run;
+#[cfg(test)]
+mod build_timeout_tests;
 
 use crate::errors::{Error, Result, chain};
 use link::{Half, Pending, beat, route_bulk};
 use losses::{Dispatch, count, give_up};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Expected, Room, Used, hand_over, wake_all};
 use record::{Dispatched, Of};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -119,6 +121,7 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        self.state.build_timeouts.lock().unwrap().remove(&self.id);
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.rooms.lock().unwrap().remove(&self.id);
         wake_all(&self.state.rooms);
@@ -144,25 +147,47 @@ type Inlet = (
 #[derive(Default, Clone)]
 struct Router {
     builds: Arc<Mutex<HashMap<String, Routed>>>,
+    /// The key of the build its session took and does not route yet.
+    taking: Arc<Mutex<Option<String>>>,
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its inlet, and the milli-cores it was
-/// taken to use when the session took it.
+/// A build a session routes: its channel, and the milli-cores and
+/// the bytes it was taken to use when the session took it, and when
+/// it is expected to end (its dispatch and expected seconds), and the
+/// key it is known by (Used::key).
 struct Routed {
     inlet: Inlet,
     weight: u64,
+    bytes: u64,
+    ends: Option<Instant>,
+    key: Option<String>,
 }
 
 impl Router {
-    fn register(&self, build_id: &str, weight: u64) -> Inbox {
+    /// Route a build taken to use `weight` and `bytes`, expected to run
+    /// `secs` from now, known by `key`: the session's take of it ends.
+    fn register(
+        &self,
+        build_id: &str,
+        (weight, bytes): (u64, u64),
+        secs: Option<f64>,
+        key: Option<String>,
+    ) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
         let inlet = (ctl_tx, bulk_tx);
-        self.builds
-            .lock()
-            .unwrap()
-            .insert(build_id.to_string(), Routed { inlet, weight });
+        let ends = secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
+        let mut builds = self.builds.lock().unwrap();
+        let routed = Routed {
+            inlet,
+            weight,
+            bytes,
+            ends,
+            key,
+        };
+        builds.insert(build_id.to_string(), routed);
+        self.taking.lock().unwrap().take();
         Inbox { ctl, bulk }
     }
 
@@ -221,14 +246,14 @@ struct Admission {
 
 impl Admission {
     /// What the record keeps of a dispatch, by the last declaration.
-    fn dispatched(&self, resumed: bool, expect: u64, cores: Option<u32>) -> Dispatched {
+    fn dispatched(&self, resumed: bool, expected: Expected, cores: Option<u32>) -> Dispatched {
         Dispatched {
             resumed,
             capacity: self.capacity,
             assignments: self.assignments,
             free: self.free,
             sent: self.sent,
-            expect,
+            expected,
             cores,
         }
     }
@@ -409,12 +434,19 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
-    let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
+    let (cores, memory) = (register.cores, register.build_memory);
+    let room = Room::new(admission.clone(), caps.clone(), &router, cores, memory);
     let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
+    let limit = register.build_timeout_secs.map(Duration::from_secs);
+    state
+        .build_timeouts
+        .lock()
+        .unwrap()
+        .insert(worker_id, limit);
     state
         .held
         .lock()
@@ -471,11 +503,11 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             worker = register.worker_name,
             "dispatching build"
         );
-        let expect = state.used.expect(&job.req);
+        let (expected, k) = (state.used.expected(&job.req), Used::key(&job.req));
         let dispatched = admission
             .lock()
             .unwrap()
-            .dispatched(resumed, expect, register.cores);
+            .dispatched(resumed, expected, register.cores);
         let (of, worker) = (Of::new(&job), &register.worker_name);
         state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
@@ -485,7 +517,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, state.used.expect(&job.req));
+        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), expected.secs, k);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

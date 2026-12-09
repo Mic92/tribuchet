@@ -119,6 +119,7 @@ fn row(name: &str) -> Row {
         text("k"),
         int(0),
         Value::Null,
+        Value::Null,
     ];
     Row {
         sql: INSERT_RESULT,
@@ -140,7 +141,7 @@ fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
 /// A hub's stop commits the rows queued, and the hub that opens the
 /// record next expects what the first learned: the fold of the rows
 /// is what `Used::learn` took from the results as they came. A run
-/// that failed is a row too and teaches nothing. The file was there
+/// that failed is a row too and teaches no cores. The file was there
 /// and empty, in a directory there too.
 #[test]
 fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
@@ -183,7 +184,7 @@ fn a_record_of_version_2_is_widened_and_keeps_its_rows() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let v2 = format!(
         "{TABLE}; PRAGMA user_version = 2; INSERT INTO result \
-         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 0, 0);"
+         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 7340032, 0);"
     );
     run(&path, &v2);
     let (record, used) = opened(&path);
@@ -316,6 +317,70 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
 }
 
+/// The next hub expects what this one learned: from every result, its
+/// peak too, one frozen, one killed for memory, one failed and one
+/// declaring big-parallel.
+#[test]
+fn the_fold_learns_what_the_hub_learned_live() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let big = BuildRequest {
+        required_features: vec!["big-parallel".into()],
+        ..named("big-1.0")
+    };
+    let killed = BuildUsage {
+        peak_memory_bytes: 9 << 30,
+        ..ran(64_000)
+    };
+    let frozen = BuildUsage {
+        frozen_ms: 500,
+        ..ran(4000)
+    };
+    let results = [
+        (named("hello-2.12"), 0, frozen),
+        (named("hello-2.12"), 137, killed),
+        (named("other-1.0"), 1, ran(2000)),
+        (big.clone(), 0, ran(9000)),
+    ];
+    for (req, exit_code, usage) in &results {
+        record.result(&used, req, *exit_code, usage, &Of::default());
+    }
+    closed(&record);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    let asked = [
+        named("hello-2.13"),
+        named("hello-x-1"),
+        named("other-1.0"),
+        big,
+    ];
+    for req in &asked {
+        assert_eq!(folded.expected(req), used.expected(req));
+    }
+    assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
+    let failed = folded.expected(&named("other-1.0"));
+    assert_eq!(failed.level.name(), "key", "a failed run's peak");
+}
+
+/// A result whose name cannot be read is a row, its name '', and the
+/// next hub learns from it what this one did: its class, and no name.
+#[test]
+fn a_result_without_a_name_is_a_row_and_the_next_hub_learns_its_class() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let nameless = BuildRequest {
+        system: "x86_64-linux".into(),
+        ..Default::default()
+    };
+    record.result(&used, &nameless, 0, &ran(4000), &Of::default());
+    closed(&record);
+    assert_eq!(names(&path), [""]);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    assert_eq!(folded.expect(&named("hello-2.12")), 4000);
+    assert_eq!((folded.keys(), used.keys()), (0, 0));
+}
+
 /// While one hub writes a record, another that opens it folds what it
 /// reads and records nothing, and says so; the writer says what it
 /// folded.
@@ -406,8 +471,8 @@ fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
     (record, done)
 }
 
-/// A result is a row where it has a name and the record is written;
-/// one the writer is not there to take stays uncommitted.
+/// A result is a row where the record is written; one the writer is
+/// not there to take stays uncommitted.
 #[test]
 fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     let (never_opened, used) = (Record::default(), Used::default());
@@ -416,16 +481,9 @@ fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     assert!(never_opened.close().is_none());
     let (tx, rx) = mpsc::channel();
     let (record, _done) = written_to(tx);
-    record.result(
-        &used,
-        &BuildRequest::default(),
-        0,
-        &ran(4000),
-        &Of::default(),
-    );
     record.result(&used, &named("hello-2.12"), 0, &ran(4000), &Of::default());
     let sent: Vec<Row> = rx.try_iter().collect();
-    assert_eq!(sent.len(), 1, "a result without a name is no row");
+    assert_eq!(sent.len(), 1);
     let now = matches!(sent[0].values[0], Value::Integer(t) if t > 1_700_000_000_000);
     assert!(now, "the time is now");
     assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 1);

@@ -211,7 +211,7 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
     let state = Arc::new(HubState::for_test(Duration::from_secs(1)));
     let job = test_job();
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let (worker_tx, worker_rx) = mpsc::channel(1);
     worker_tx.send(started_on_the_wire(&job.id)).await.unwrap();
     let route = route_loop(worker_rx, router, Arc::default(), state.clone(), 1);

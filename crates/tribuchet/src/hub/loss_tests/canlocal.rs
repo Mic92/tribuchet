@@ -112,7 +112,7 @@ async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
     state.chunks.store_recipe(input.clone(), vec![], recipe);
     job.req.input_paths = vec![input];
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = session();
     let (adm, worker) = (Arc::default(), (0, "w1".to_owned()));
@@ -137,7 +137,7 @@ async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
     let out = "/nix/store/00000000000000000000000000000000-o".to_owned();
     job.req.outputs = [("out".to_owned(), out)].into();
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let unasked = Manifest {
         store_path: "/nix/store/11111111111111111111111111111111-x".into(),
         ..Default::default()

@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::Shutdown;
 use std::thread;
 use std::time::Duration;
 
@@ -349,6 +350,12 @@ impl AgentBuild {
         };
         Ok(notice)
     }
+
+    /// Stop waiting on the lease: a `wait_exit` blocked on it returns
+    /// an error.
+    pub(super) fn close(&self) {
+        let _ = self.conn.shutdown(Shutdown::Both);
+    }
 }
 
 fn connect(socket: &Path) -> Result<UnixStream> {
@@ -396,10 +403,11 @@ pub(super) fn current_build(socket: &Path) -> Result<Option<String>> {
     Ok(reply.current)
 }
 
-/// Kill the build's processes. The agent keeps the build until Cleanup.
+/// Kill the build's processes, within AGENT_ANSWER: the agent sends
+/// the signals and answers. It keeps the build until Cleanup.
 pub(super) fn kill(socket: &Path, build_id: &str) -> Result<()> {
-    control(
-        socket,
+    control_on(
+        &connect_bounded(socket)?,
         call::Call::Kill(KillRequest {
             build_id: build_id.into(),
         }),

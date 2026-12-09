@@ -61,7 +61,7 @@ fn serving_caps() -> WorkerCaps {
 /// A session of a worker serving producers.
 fn worker(state: &Arc<HubState>) -> CapsGuard {
     let caps = serving_caps();
-    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
@@ -191,7 +191,7 @@ async fn dispatch(
     said: Vec<worker_message::Msg>,
 ) -> Vec<hub_message::Msg> {
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None);
     let (worker_tx, worker_rx) = mpsc::channel(8);
     for msg in said {
         worker_tx

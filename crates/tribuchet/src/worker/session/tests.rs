@@ -126,7 +126,7 @@ async fn capacity_counts_only_reachable_agents() -> Result<()> {
     let env = LaunchEnv {
         ctx: &ctx,
         out_tx: &out_tx,
-        build_timeout: Some(Duration::ZERO),
+        build_timeout: None,
         assignments: AtomicU64::default(),
     };
     declare_capacity(&HashMap::new(), &VecDeque::new(), &env).await?;

@@ -36,13 +36,19 @@ fn seat(state: &Arc<HubState>, system: &str, capacity: u32, free: Option<u32>) -
         max_jobs: 2,
     };
     let admission = Arc::new(Mutex::new(declared(0, capacity, free)));
-    let room = Room::new(admission, caps.clone(), &Router::default(), None);
+    let room = Room::new(admission, caps.clone(), &Router::default(), None, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
-/// A session with `slots` slots free whose worker registered `cores`
-/// and which routes a build of each of `weights`, in milli-cores.
-fn weighing(state: &Arc<HubState>, slots: u32, cores: Option<u32>, weights: &[u64]) -> CapsGuard {
+/// A session with `slots` slots free whose worker registered the
+/// cores and the memory of `sizes` and which routes a build of each
+/// of `weights`, in milli-cores and bytes.
+fn holding(
+    state: &Arc<HubState>,
+    slots: u32,
+    sizes: (Option<u32>, Option<u64>),
+    weights: &[(u64, u64)],
+) -> CapsGuard {
     let caps = WorkerCaps {
         name: "w".into(),
         connected_at: state.started_at,
@@ -51,11 +57,18 @@ fn weighing(state: &Arc<HubState>, slots: u32, cores: Option<u32>, weights: &[u6
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), *weight));
+        drop(router.register(&n.to_string(), *weight, None, None));
     }
     let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
-    let room = Room::new(admission, caps.clone(), &router, cores);
+    let room = Room::new(admission, caps.clone(), &router, sizes.0, sizes.1);
     CapsGuard::new(state.clone(), caps, room)
+}
+
+/// The same of a worker that registered no memory: `weights` are
+/// milli-cores.
+fn weighing(state: &Arc<HubState>, slots: u32, cores: Option<u32>, weights: &[u64]) -> CapsGuard {
+    let weights: Vec<_> = weights.iter().map(|w| (*w, 0)).collect();
+    holding(state, slots, (cores, None), &weights)
 }
 
 /// The same, routing `builds` builds of names never seen.
@@ -220,7 +233,7 @@ async fn a_build_the_asker_does_not_serve_takes_no_idle_slot() {
         max_jobs: 2,
     };
     let told = Arc::new(Mutex::new(declared(0, 2, Some(1))));
-    let room = Room::new(told, both.clone(), &Router::default(), None);
+    let room = Room::new(told, both.clone(), &Router::default(), None, None);
     let _m = CapsGuard::new(state.clone(), both, room);
     let mut other = job(0, Arc::new(Replay::default()));
     other.req.system = "aarch64-linux".into();
@@ -338,6 +351,9 @@ fn fuller_is_exact() {
     assert!(fuller((1 << 63, 1), (1, 2)).is_gt());
     // Apart by one in 2^53, where a float has no room for it.
     assert!(fuller(((1 << 53) + 1, 1), (1 << 53, 1)).is_gt());
+    // On a size of 0: the fullest, but none is the emptiest.
+    assert!(fuller((1, 0), (u64::MAX, 1)).is_gt());
+    assert!(fuller((0, 0), (1, 2)).is_lt());
 }
 
 /// Telling a build's clients where it runs can wait on a stalled one.
