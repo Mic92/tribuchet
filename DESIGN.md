@@ -177,6 +177,11 @@ synced); a batch whose commit fails is dropped and counted in
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
+The build record's replay tool `hub/record/replay.rs` is an ignored
+test that predicts each scored run of a copied record by the fold
+before it is learned, with worker speed and without (its command in its
+header). It refuses a record in which a run does not name its worker.
+
 ### Chunked staging
 
 A manifest is a path's FastCDC chunk boundaries and BLAKE3 hashes; the
