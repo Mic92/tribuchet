@@ -14,7 +14,8 @@ use crate::proto::worker_message::Msg;
 use crate::proto::{BuildRequest, Resumed, RunId, Started};
 
 /// A build its worker started, or resumed, sums its Needs once, then,
-/// naming its run; the staging's end adds no line.
+/// naming its run; the staging's end adds no line. The resumed line names
+/// the run the worker holds.
 #[tokio::test(start_paused = true)]
 async fn run_job_sums_a_started_builds_needs_once() {
     let (build_id, run) = (String::from("j"), Some(RunId { epoch: 0, seq: 7 }));
@@ -65,5 +66,9 @@ async fn run_job_sums_a_started_builds_needs_once() {
         assert_eq!(testlog::count("needs served"), 1, "{word}");
         let line = testlog::line("needs served");
         assert!(line.contains(r#"run="0.7""#), "{word}: {line}");
+        if word == "resumed" {
+            let resumed = testlog::line("worker resumed an in-flight build");
+            assert!(resumed.contains(r#"held="0.7""#), "held: {resumed}");
+        }
     }
 }

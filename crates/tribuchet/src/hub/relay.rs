@@ -147,7 +147,8 @@ pub(super) async fn run_job(
                 };
                 (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 resumed_after = Some(state.heartbeats(session));
-                tracing::info!(id = job.id, "worker resumed an in-flight build");
+                let held = r.run.as_ref().map(ToString::to_string);
+                tracing::info!(id = job.id, held, "worker resumed an in-flight build");
                 staging.summarize(r.run.as_ref());
             }
             worker_message::Msg::Started(s) => {
