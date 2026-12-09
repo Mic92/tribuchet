@@ -174,10 +174,12 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
 /// Switch `conn`'s file to WAL, or refuse it: SQLite answers the mode
 /// it keeps (an in-memory file keeps its own), and a record in another
 /// mode makes readers wait.
-fn wal(conn: &Connection) -> Result<()> {
-    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+fn wal(conn: &Connection) -> io::Result<()> {
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .map_err(io::Error::other)?;
     if !mode.eq_ignore_ascii_case("wal") {
-        return Err(err_msg(format!("journal_mode {mode}, not WAL")));
+        return Err(io::Error::other(format!("journal_mode {mode}, not WAL")));
     }
     Ok(())
 }
