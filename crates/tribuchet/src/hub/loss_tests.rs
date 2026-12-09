@@ -59,9 +59,8 @@ async fn lose_as(
     }
     drop(worker_tx);
     route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
-    let sess = session();
-    let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    let sess = (session(), Arc::default());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
     let first = out_rx.try_recv().ok().and_then(Result::ok);
     assert!(
         matches!(
@@ -276,10 +275,9 @@ async fn an_error_on_a_live_session_declines_the_build() {
         .send(result)
         .unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let sess = session();
+    let sess = (session(), Arc::default());
     let worker = (0, "w1".to_owned());
-    let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
     let mut told = Vec::new();
     while let Ok(Ok(e)) = client.try_recv() {
         told.extend(e.event);
@@ -542,8 +540,7 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
         router,
         out_tx,
         in_rx,
-        sess,
-        admission,
+        (sess, admission),
         session,
     );
     tokio::spawn(supervised);

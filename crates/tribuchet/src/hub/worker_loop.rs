@@ -152,11 +152,9 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
-/// A worker session: its Control, and its Session.
-pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
-    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
-    tokio::spawn(beat(out_tx.downgrade()));
-    let caps = WorkerCaps {
+/// The capabilities a worker registered, connected now.
+fn caps_of(register: &Register) -> WorkerCaps {
+    WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
         systems: register
@@ -165,7 +163,14 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
-    };
+    }
+}
+
+/// A worker session: its Control, and its Session.
+pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
+    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
+    let caps = caps_of(&register);
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
     let (cores, memory) = (register.cores, register.build_memory);
@@ -259,8 +264,7 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
             router.clone(),
             out_tx.clone(),
             in_rx,
-            sess.clone(),
-            admission.clone(),
+            (sess.clone(), admission.clone()),
             (worker_id, register.worker_name.clone()),
         ));
     }
