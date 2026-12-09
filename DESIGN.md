@@ -394,3 +394,56 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`. The `dyndrv`
+VM phase (`tests/e2e/dyndrv.rs`) cites these paragraphs by label.
+
+* **DD8a, one farm run behind one attach.** Once RelayStarted was
+  acknowledged, a loss of the run is never followed by a fresh run; a
+  resume, the same run, goes on. A client whose build.json says
+  `canBuildLocally` is declined (222), and its Nix rebuilds the
+  producer in a fresh builder; every other client fails, told why. The
+  acknowledgement and every loss take one lock (the relay's): an
+  acknowledgement first, and the loss settles the build so; a loss
+  first (or a requeue), and the lost run's tokens are acknowledged no
+  more. The loss is decided at three points: a loss of a started run
+  its worker says is gone, a fresh take of the build, and a worker
+  staging afresh a build handed it by key. A loss before the first
+  byte follows the loss policy. This is a policy, not Nix's: a rerun
+  behind the same client socket would find the lost run's added
+  objects valid, and a second submission of an output is refused.
+* **DD10, listener custody.** The listener goes from the agent to the
+  worker to attach, every holder but the last closing its copy; it is
+  close-on-exec, so neither the setup stage nor the builder holds it.
+  The worker records `handed_off` in the run's dir only once the send
+  succeeded. It expects the run before it says Started, so attach's
+  request waits for the listener however long the agent takes to
+  start the builder. Unfetched `HANDOFF_DEADLINE` (60 s) after the
+  StartReply, or found by a restarted worker without `handed_off`, the
+  run is killed and reported `handoff_expired` (as is a producer on a
+  worker serving no handoff socket): a loss before the first byte, in
+  transport (how the farm moved it, never counted against the run). A
+  resume retoken gives a listener not yet handed off its deadline
+  again. A listener attach fails to fetch is such a loss, not a
+  failure: attach goes on.
+* **DD12, routing.** Only a worker serving the handoff socket
+  advertises `builder-rpc-v0`, for its native system. Set that socket
+  only on the hub's host, where attach runs; the module then passes
+  attach its path. Where attach has none, it declines a producer (222)
+  whose Nix can build it or does not say. A producer placed on another
+  worker is never fetched: attach is refused, "no such run on the
+  local worker", and the run expires (DD10).
+* **DD1b, fixed-output producers.** Nix lets a fixed-output derivation
+  be a producer; Tribuchet builds it as a fixed-output build with the
+  socket, refusing nothing of its own. One that submits an object
+  named otherwise than its output is refused by stock Nix ("was
+  named ..., expected ..."), and Tribuchet answers it as stock Nix
+  does.
+* **OQ1, a relayed loss for a client that cannot build it.** attach
+  refuses, before submitting anything, a producer whose build.json
+  says `canBuildLocally: false`. One whose Nix does not say is taken,
+  at a relayed loss, for one that cannot (`producer::can_local`), and
+  fails (DD8a); before the first byte unsaid is taken as can, as for
+  any build without network.
