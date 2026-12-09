@@ -115,12 +115,13 @@ struct Router {
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its channel, the milli-cores it was taken
-/// to use when the session took it, and the clients it holds them for,
-/// those waiting for it then (placement::share).
+/// A build a session routes: its channel, the milli-cores and the
+/// bytes it was taken to use when the session took it, and the clients
+/// it holds them for, those waiting for it then (placement::share).
 struct Routed {
     tx: mpsc::Sender<worker_message::Msg>,
     weight: u64,
+    bytes: u64,
     owners: Vec<Option<Arc<str>>>,
 }
 
@@ -128,12 +129,17 @@ impl Router {
     fn register(
         &self,
         build_id: &str,
-        weight: u64,
+        (weight, bytes): (u64, u64),
         owners: Vec<Option<Arc<str>>>,
     ) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let mut builds = self.builds.lock().unwrap();
-        let routed = Routed { tx, weight, owners };
+        let routed = Routed {
+            tx,
+            weight,
+            bytes,
+            owners,
+        };
         builds.insert(build_id.to_string(), routed);
         rx
     }
@@ -335,7 +341,8 @@ async fn worker_loop(
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
-    let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
+    let (cores, memory) = (register.cores, register.build_memory);
+    let room = Room::new(admission.clone(), caps.clone(), &router, cores, memory);
     let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -402,7 +409,8 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id, state.used.expect(&job.req), owners);
+        let weight = (state.used.expect(&job.req), state.used.peak(&job.req));
+        let in_rx = router.register(&job.id, weight, owners);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

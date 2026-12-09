@@ -19,10 +19,10 @@ fn routing(
     };
     let router = Router::default();
     for (n, (weight, owners)) in builds.into_iter().enumerate() {
-        drop(router.register(&n.to_string(), weight, owners));
+        drop(router.register(&n.to_string(), (weight, 0), owners));
     }
     let admission = Arc::new(Mutex::new(declared(0, 1, Some(0))));
-    let room = Room::new(admission, caps.clone(), &router, cores);
+    let room = Room::new(admission, caps.clone(), &router, cores, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
