@@ -6,6 +6,9 @@ use crate::hub::placement::share;
 
 const GIB: u64 = 1 << 30;
 
+/// The clients a build is routed for; None is the unnamed.
+type Owners = Vec<Option<Arc<str>>>;
+
 /// A session of `cores` registered cores (else max-jobs 2) routing a
 /// build of each weight, in milli-cores, for its clients.
 fn routing(
@@ -22,7 +25,7 @@ fn routing(
 fn sized(
     state: &Arc<HubState>,
     (cores, memory): (Option<u32>, Option<u64>),
-    builds: Vec<((u64, u64), Vec<Option<Arc<str>>>)>,
+    builds: Vec<((u64, u64), Owners)>,
 ) -> CapsGuard {
     let caps = WorkerCaps {
         name: "w".into(),
