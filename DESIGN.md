@@ -394,3 +394,37 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`: its builder gets
+a socket to the client's store (`NIX_REMOTE`), through which it adds
+objects and submits its outputs while it runs. Attach relays no such
+socket to a worker: it declines a producer (222) before it connects to
+the hub, and Nix builds it itself. What follows is the hub's side of
+relaying one.
+
+* One farm run behind one attach: once the hub acknowledged a run's
+  RelayStarted, a loss of the run is never followed by a fresh run; a
+  resume, the same run, goes on. A client whose build.json says
+  `canBuildLocally` is declined (222), and its Nix rebuilds the
+  producer in a fresh builder; every other client, one whose Nix does
+  not say included, fails, told why, as does every client of a
+  fixed-output producer. This is Tribuchet's rule, not Nix's. The
+  acknowledgement and every loss take one lock (the relay's): an
+  acknowledgement first, and the loss settles the build so; a loss
+  first (or a requeue), and the lost run's tokens are acknowledged no
+  more. The loss is decided at three points: a loss of a started run
+  its worker says is gone, a fresh take of the build, and a worker
+  staging afresh a build handed it by key. A loss before the first
+  byte follows the loss policy. A resubmission after a hub restart
+  carries `relay_started`, which only a producer's request may carry
+  and which is not in the dedupe key; it is applied before any take
+  can see the build. Whether a fresh run before the first byte is worth
+  RelayStarted (its acknowledgements and token lists), rather than
+  declining every producer whose started run is lost, is unmeasured.
+  Measure it once producers run, on the hub's record (producers
+  dispatched afresh after a loss, of all producers):
+  `SELECT count(*), sum(n > 1) FROM (SELECT build, count(*) AS n FROM
+  dispatch WHERE resumed = 0 AND ',' || features || ',' LIKE
+  '%,builder-rpc-v0,%' GROUP BY build);`
