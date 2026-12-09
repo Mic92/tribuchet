@@ -43,8 +43,8 @@ use crate::errors::{Error, Result, err_msg};
 #[cfg(test)]
 use crate::proto::Manifest;
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, RunId, attach_event,
+    hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -59,6 +59,62 @@ pub(super) async fn send(
         .send(Ok(HubMessage { msg: Some(msg) }))
         .await
         .map_err(|_| err_msg("worker connection lost"))
+}
+
+/// What the abandonment check keeps between its ticks.
+#[derive(Default)]
+struct Watch {
+    abandoned_since: Option<Instant>,
+    cancel_sent: bool,
+    /// The worker's heartbeats when it said it holds the build already.
+    resumed_after: Option<u64>,
+}
+
+impl Watch {
+    /// One abandonment check of `job` on worker session `session`: an
+    /// `Err` once the worker no longer lists the build it resumed, and the
+    /// build cancelled once no attach client listened for CANCEL_GRACE.
+    async fn tick(
+        &mut self,
+        state: &HubState,
+        job: &Job,
+        session: u64,
+        run: &RunId,
+        out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    ) -> Result<(), Box<Error>> {
+        let unlisted = |n| state.unlisted(session, &job.key, n);
+        if self.resumed_after.is_some_and(unlisted) {
+            tracing::warn!(
+                id = job.id,
+                "the worker no longer lists the build it resumed"
+            );
+            state.shadow.gone("unlisted", Some(run));
+            return Err(Box::new(Error::Unlisted));
+        }
+        if self.cancel_sent {
+            return Ok(());
+        }
+        if job.replay.has_subscribers().await {
+            self.abandoned_since = None;
+            return Ok(());
+        }
+        let since = self.abandoned_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > CANCEL_GRACE {
+            tracing::info!(id = job.id, "no attach client left; cancelling build");
+            state.shadow.abort("clientless give-up", Some(run));
+            job.unlist();
+            send(
+                out_tx,
+                hub_message::Msg::Cancel(CancelBuild {
+                    build_id: job.id.clone(),
+                    dedupe_key: job.key.clone(),
+                }),
+            )
+            .await?;
+            self.cancel_sent = true;
+        }
+        Ok(())
+    }
 }
 
 /// Drive one dispatched build to its verdict on the worker the hub knows
@@ -104,10 +160,7 @@ pub(super) async fn run_job(
     )
     .await?;
 
-    let mut abandoned_since: Option<Instant> = None;
-    let mut cancel_sent = false;
-    // The worker's heartbeats when it said it holds the build already.
-    let mut resumed_after = None;
+    let mut watch = Watch::default();
     // An interval, not a per-iteration sleep: a build that logs
     // continuously must not starve the abandonment check.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
@@ -120,54 +173,31 @@ pub(super) async fn run_job(
                 continue;
             }
             _ = abandon_check.tick() => {
-                if resumed_after.is_some_and(|n| state.unlisted(session, &job.key, n)) {
-                    tracing::warn!(id = job.id, "the worker no longer lists the build it resumed");
-                    state.shadow.gone("unlisted", Some(&run));
-                    return Err(Error::Unlisted);
-                }
-                if cancel_sent {
-                    continue;
-                }
-                if job.replay.has_subscribers().await {
-                    abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    state.shadow.abort("clientless give-up", Some(&run));
-                    job.unlist();
-                    send(
-                        out_tx,
-                        hub_message::Msg::Cancel(CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        }),
-                    )
-                    .await?;
-                    cancel_sent = true;
-                }
+                watch.tick(state, job, session, &run, out_tx).await.map_err(|e| *e)?;
                 continue;
             }
             m = recv(&mut in_rx) => m?,
         };
+        if matches!(m, worker_message::Msg::Need(_)) {
+            if job.replay.relayed() {
+                return Err(Error::Relayed);
+            }
+            if !dispatch.staged {
+                state.shadow.need(Some(&run));
+            }
+        }
+        dispatch.heard(&m);
         match m {
             // The worker already holds this build (it survived a hub
             // restart). Its result arrives like any other. Its run may
             // go on whatever happens to this session.
             worker_message::Msg::Resumed(r) => {
                 state.shadow.resumed(Some(&run), r.run.as_ref(), &job.key);
-                let run = if r.finished {
-                    Run::Finished
-                } else {
-                    Run::Started
-                };
-                (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
-                resumed_after = Some(state.heartbeats(session));
+                watch.resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
                 producer::relay_ready(job, &token, false).await;
             }
             worker_message::Msg::Started(s) => {
-                dispatch.reached = dispatch.reached.max(Run::Started);
                 staging.summarize();
                 state.shadow.started(s.run.as_ref());
                 producer::relay_ready(job, &token, true).await;
@@ -175,16 +205,7 @@ pub(super) async fn run_job(
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => {
-                if job.replay.relayed() {
-                    return Err(Error::Relayed);
-                }
-                if !dispatch.staged {
-                    state.shadow.need(Some(&run));
-                }
-                dispatch.staged = true;
-                staging.handle_need(n, &sess.bulk.0).await?;
-            }
+            worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);

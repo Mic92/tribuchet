@@ -394,11 +394,9 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
-/// A worker session: its Control, and its Session.
-async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
-    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
-    tokio::spawn(beat(out_tx.downgrade()));
-    let caps = WorkerCaps {
+/// The capabilities a worker registered, connected now.
+fn caps_of(register: &Register) -> WorkerCaps {
+    WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
         systems: register
@@ -407,14 +405,20 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
-    };
+    }
+}
+
+/// A worker session: its Control, and its Session.
+async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
+    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
+    let caps = caps_of(&register);
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
     let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
     let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
-    // Builds this worker still holds from before a hub restart; jobs
-    // with these keys go to it regardless of capacity (their slots are
-    // already occupied by them).
+    // Builds this worker still holds from before a hub restart; jobs with these keys go to it
+    // regardless of capacity (their slots are already occupied by them).
     let worker_id = caps_guard.id;
     state
         .held
@@ -495,8 +499,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             router.clone(),
             out_tx.clone(),
             in_rx,
-            sess.clone(),
-            admission.clone(),
+            (sess.clone(), admission.clone()),
             (worker_id, register.worker_name.clone()),
         ));
     }
@@ -517,8 +520,7 @@ async fn supervise_job(
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: Inbox,
-    sess: Arc<WorkerSession>,
-    admission: Arc<Mutex<Admission>>,
+    (sess, admission): (Arc<WorkerSession>, Arc<Mutex<Admission>>),
     worker: (u64, String),
 ) {
     let _running = state.metrics.running(&job.req.system);
@@ -531,8 +533,7 @@ async fn supervise_job(
         let mut a = admission.lock().unwrap();
         a.sent = a.sent.saturating_sub(1);
     }
-    // run_job counts the build verdict. Only session/hub-side errors
-    // reach the branches below.
+    // run_job counts the build verdict. Only session/hub-side errors reach the branches below.
     let Err(err) = res else {
         state.finish(&job).await;
         return;
@@ -559,9 +560,8 @@ async fn supervise_job(
         return;
     }
     let (why, lost) = if session_dead || !dispatch.sent {
-        // Neither a dead session nor a failure before the worker saw the
-        // assignment is a build verdict: requeue so this worker (by dedupe
-        // key) or another one picks it up.
+        // Neither a dead session nor a failure before the worker saw the assignment is a build
+        // verdict: requeue so this worker (by dedupe key) or another one picks it up.
         match count(&mut job, session_dead) {
             Ok(()) => {
                 tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
