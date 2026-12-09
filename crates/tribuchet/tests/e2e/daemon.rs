@@ -162,10 +162,15 @@ fn forkless() {
     ask("forkless", true);
     // Three attempts, each a close its journal does not call a refusal,
     // and the daemon's own word that it could not fork: then the build
-    // must still be waiting.
+    // must still be waiting. Nix says "unable to fork" up to 2.35 and
+    // "unable to vfork" from 2.36 on Linux.
     let three = more_than("tribuchet-hub", unrefused, waits + 2);
     wait_until_succeeds(Node::Hub, &three, 300);
-    wait_until_succeeds(Node::Hub, &more_than("nix-daemon", "unable to fork", 0), 60);
+    wait_until_succeeds(
+        Node::Hub,
+        &more_than("nix-daemon", "unable to v\\?fork", 0),
+        60,
+    );
     assert_ne!(
         run(Node::Hub, "test -e /tmp/forkless.rc").code,
         0,
