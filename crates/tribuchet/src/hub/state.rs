@@ -316,6 +316,8 @@ impl HubState {
             if job.replay.has_subscribers().await {
                 // A fresh take of a relayed producer: no fresh run.
                 let Some(job) = producer::lost_relayed(self, job, "taken afresh").await else {
+                    // No session routes it: its key's hold ends here.
+                    self.taking(worker, None);
                     continue;
                 };
                 return Some(job);

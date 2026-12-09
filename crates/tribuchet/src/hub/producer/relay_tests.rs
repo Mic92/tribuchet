@@ -1,10 +1,13 @@
 //! Producers at the hub once their run reached the client: no fresh run
 //! after a loss, and relay_started on a resubmission.
 
+use std::sync::Mutex;
+
+use super::super::super::Admission;
 use super::super::super::losses::{self, Dispatch, Run};
 use super::super::super::submit::dedupe_key;
 use super::*;
-use crate::proto::{DECLINE_EXIT_CODE, Need};
+use crate::proto::{DECLINE_EXIT_CODE, Need, RequestJob};
 
 /// A producer's request whose client's Nix says `can_local`.
 fn request(can_local: Option<bool>) -> BuildRequest {
@@ -255,4 +258,52 @@ async fn a_loss_not_relayed_ends_the_run_at_once() {
         !job.replay.relay_started_by(&[5; 16]),
         "the lost run's RelayStarted counted before its requeue"
     );
+}
+
+/// A session serving producers with an idle slot, whose worker declared
+/// a build timeout.
+fn limited(state: &Arc<HubState>) -> CapsGuard {
+    let caps = serving_caps();
+    let mut admission = Admission::default();
+    admission.declare(&RequestJob {
+        capacity: 2,
+        assignments: Some(0),
+        free_slots: Some(1),
+    });
+    let admission = Arc::new(Mutex::new(admission));
+    let room = Room::new(admission, caps.clone(), &Router::default(), None, None);
+    let seat = CapsGuard::new(state.clone(), caps, room);
+    let limit = Some(Duration::from_secs(600));
+    state.build_timeouts.lock().unwrap().insert(seat.id, limit);
+    seat
+}
+
+/// A relayed producer whose run was lost, taken afresh by a session with
+/// a build timeout: the take begins its key's hold there, and settling it
+/// with no fresh run ends that hold, so another goal's build of the key
+/// is not held for it.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_producer_lost_at_a_fresh_take_leaves_no_hold() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    // Keeps the build servable while the others come and go.
+    let _keep = worker(&state);
+    let w1 = worker(&state);
+    let (tx, mut events) = submit_open(&state, request(Some(false))).await;
+    let job = state.take_job(&serving_caps(), w1.id).await;
+    let job = job.expect("not queued");
+    reach(&job, &tx, &mut events).await;
+    let said = vec![started(&job)];
+    dispatch(&state, job, w1, said).await;
+    let (back, other) = (limited(&state), limited(&state));
+    let taken = state.take_job(&serving_caps(), back.id).await;
+    assert!(taken.is_none(), "a relayed producer was run afresh");
+    assert!(state.queue.lock().await.is_empty(), "not taken");
+    let next = BuildRequest {
+        attach_id: vec![8; 16],
+        ..request(Some(false))
+    };
+    let _client = submit_open(&state, next).await;
+    let taken = state.take_job(&serving_caps(), other.id).await;
+    assert!(taken.is_some(), "its key still held");
+    drop(tx);
 }
