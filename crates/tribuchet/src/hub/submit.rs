@@ -7,14 +7,18 @@ use std::time::Instant;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
-use super::state::{HubState, Inflight, Job, Replay, Servability};
+use super::placement::enqueue;
+use super::sources;
+use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
-    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
-    build_message,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, attach_event,
+    attach_hub_server, build_message,
 };
 use crate::store::{STORE_DIR, valid_store_path};
 
@@ -102,15 +106,55 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request plus the tmp dir pack. prost maps are
-/// BTreeMaps, so the encoding is deterministic.
+/// Hash of the whole request but its client's limits, plus the tmp dir
+/// pack. prost maps are BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
+    // The build, not its client's limits: a client asking other limits joins
+    // the build in flight, which keeps those of the request that dispatched
+    // it, as Nix's own path locks do. Zero fields are not encoded, so keys
+    // are those from before the limits were sent.
+    let req = BuildRequest {
+        timeout_secs: 0,
+        max_silent_secs: 0,
+        ..req.clone()
+    };
     let mut h = Sha256::new();
     let buf = req.encode_to_vec();
     h.update((buf.len() as u64).to_le_bytes());
     h.update(&buf);
     h.update(tmp_dir_pack);
     hex::encode(h.finalize())
+}
+
+/// The features a worker must advertise to be handed `req`: the
+/// derivation's own, and CLIENT_LIMITS for a client's limit. A worker
+/// predating the limits would ignore them, and the Nix that sent them no
+/// longer counts them.
+fn job_features(req: &BuildRequest) -> Vec<String> {
+    let mut features = req.required_features.clone();
+    if req.timeout_secs > 0 || req.max_silent_secs > 0 {
+        features.push(CLIENT_LIMITS.to_owned());
+    }
+    features
+}
+
+/// Whether a worker with `caps` is handed `job` by a key it holds: always,
+/// as before the limits, but a build that carries a client's limit only
+/// where the worker applies limits.
+pub(super) fn resumes(caps: &WorkerCaps, job: &Job) -> bool {
+    let limited = job.features.iter().any(|f| f == CLIENT_LIMITS);
+    !limited || caps.serves(&job.req.system, &[CLIENT_LIMITS.to_owned()])
+}
+
+/// A response to a submission, marked: the mark tells attach that this hub
+/// passes a client's limits on. A hub predating them drops them, its
+/// responses carry no mark, and attach then declines.
+fn marked(events: BuildStream) -> Response<BuildStream> {
+    let mut response = Response::new(events);
+    response
+        .metadata_mut()
+        .insert(CLIENT_LIMITS, MetadataValue::from_static("1"));
+    response
 }
 
 fn new_id() -> String {
@@ -142,7 +186,7 @@ impl AttachSvc {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
-            Response::new(ReceiverStream::new(rx))
+            marked(ReceiverStream::new(rx))
         };
         loop {
             // Arm the wakeup before checking, else a worker registering
@@ -173,6 +217,18 @@ impl attach_hub_server::AttachHub for AttachSvc {
         request: Request<Streaming<BuildMessage>>,
     ) -> Result<Response<Self::BuildStream>, Status> {
         let (req, tmp_dir_pack) = read_submission(&mut request.into_inner()).await?;
+        self.admit(req, tmp_dir_pack).await
+    }
+}
+
+impl AttachSvc {
+    /// Admit a submission read off its stream: decline it, join the build
+    /// in flight with its key, or queue it.
+    pub(super) async fn admit(
+        &self,
+        req: BuildRequest,
+        tmp_dir_pack: Vec<u8>,
+    ) -> Result<Response<BuildStream>, Status> {
         if req.outputs.is_empty() {
             return Err(Status::invalid_argument("build request without outputs"));
         }
@@ -180,7 +236,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
 
-        let features = req.required_features.clone();
+        let features = job_features(&req);
         if let Some(declined) = self.await_capable_worker(&req.system, &features).await {
             return Ok(declined);
         }
@@ -219,125 +275,75 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 notified.await;
                 continue;
             };
-            let rx = replay.subscribe().await;
-            let job = Job {
-                id: new_id(),
-                key,
-                req,
-                tmp_dir_pack,
-                features,
-                replay,
-                listing: Mutex::new(Some(listing)),
-                attempts: 0,
-                queued_at: Instant::now(),
-            };
-            tracing::info!(id = job.id, system = job.req.system, "queueing build");
-            Metrics::inc(&self.state.metrics.submitted);
-            self.state.queue.lock().await.push_back(job);
-            self.state.notify.notify_waiters();
+            // Listed, the build is queued whatever becomes of this handler,
+            // as a client may join it from now on: the lookup and the push
+            // are a task, begun before this handler next yields, that no
+            // cancelled submission drops. It waits for this handler's
+            // subscription (or its end), so its push's sweep cannot end the
+            // build first. A joining submission looks nothing up.
+            let (subscribed, on_subscribed) = oneshot::channel::<()>();
+            let state = self.state.clone();
+            let joined = replay.clone();
+            tokio::spawn(async move {
+                let id = new_id();
+                let unqueued = Unqueued(Some((id.clone(), replay.clone())));
+                let _ = on_subscribed.await;
+                let sources = sources::of(&state.daemon_pool, &req).await;
+                let path = state.used.path(&req);
+                let job = Job {
+                    id,
+                    key,
+                    req,
+                    tmp_dir_pack,
+                    features,
+                    path,
+                    sources,
+                    replay,
+                    listing: Mutex::new(Some(listing)),
+                    attempts: 0,
+                    queued_at: Instant::now(),
+                };
+                tracing::info!(id = job.id, system = job.req.system, "queueing build");
+                Metrics::inc(&state.metrics.submitted);
+                enqueue(&mut *state.queue.lock().await, job);
+                unqueued.queued();
+                state.notify.notify_waiters();
+                // Close the check-then-queue race: the last capable worker
+                // may have disconnected (and swept the queue) between the
+                // capability check above and this push.
+                state.fail_unservable().await;
+            });
+            let rx = joined.subscribe().await;
+            let _ = subscribed.send(());
             break rx;
         };
-        // Close the check-then-queue race: the last capable worker may
-        // have disconnected (and swept the queue) between the capability
-        // check above and the push.
-        self.state.fail_unservable().await;
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(marked(ReceiverStream::new(rx)))
+    }
+}
+
+/// A listed build's replay, until its build is queued: should the task
+/// that queues it end first (a panic), the build ends, unlisted as its
+/// listing drops, so that no client waits on it forever.
+struct Unqueued(Option<(String, Arc<Replay>)>);
+
+impl Unqueued {
+    fn queued(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unqueued {
+    fn drop(&mut self) {
+        let Some((id, replay)) = self.0.take() else {
+            return;
+        };
+        tracing::error!(id, "a listed build was never queued; ending it");
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { replay.finish().await });
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    /// 32-char base32 hash part for synthetic store paths.
-    const H: &str = "00000000000000000000000000000000";
-
-    fn base_request() -> BuildRequest {
-        BuildRequest {
-            system: "x86_64-linux".into(),
-            builder: format!("/nix/store/{H}-bash/bin/bash"),
-            args: vec!["-c".into(), "true".into()],
-            env: BTreeMap::default(),
-            outputs: [("out".to_string(), format!("/nix/store/{H}-out"))].into(),
-            input_paths: vec![format!("/nix/store/{H}-dep")],
-            tmp_dir_in_sandbox: "/build".into(),
-            store_dir: "/nix/store".into(),
-            fixed_output: false,
-            required_features: vec![],
-            local_networking: false,
-        }
-    }
-
-    #[test]
-    fn request_validation() {
-        assert!(validate_request(&base_request()).is_ok());
-
-        let mut req = base_request();
-        req.store_dir = "/etc".into();
-        req.input_paths = vec!["/etc/shadow".into()];
-        req.outputs = [("out".to_string(), "/etc/out".to_string())].into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.builder = "-p".into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "relative".into();
-        assert!(validate_request(&req).is_err());
-
-        // Darwin clients send the real per-build tmp dir path.
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "/private/tmp/nix-build-foo.drv-0".into();
-        assert!(validate_request(&req).is_ok());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "/build/../etc".into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = format!("/nix/store/{H}-x");
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.input_paths = vec![format!("/nix/store/{H}-dep"), format!("/nix/store/{H}-dep")];
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.outputs
-            .insert("doc".into(), format!("/nix/store/{H}-out"));
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.outputs = [("out".to_string(), format!("/nix/store/{H}-dep"))].into();
-        assert!(validate_request(&req).is_err());
-    }
-
-    #[test]
-    fn dedupe_key_binds_full_request() {
-        let a = dedupe_key(&base_request(), b"");
-        assert_eq!(a, dedupe_key(&base_request(), b""));
-        let mut req = base_request();
-        req.args = vec!["-c".into(), "false".into()];
-        assert_ne!(a, dedupe_key(&req, b""));
-        let mut req = base_request();
-        req.env.insert("X".into(), "1".into());
-        assert_ne!(a, dedupe_key(&req, b""));
-        assert_ne!(a, dedupe_key(&base_request(), b"other .attrs.sh"));
-    }
-
-    /// Strings shifted between adjacent sections must not collide:
-    /// args `["-c", "K", "V"]` with no env and args `["-c"]` with
-    /// env `{K: V}` would feed identical bytes without section counts.
-    #[test]
-    fn dedupe_key_separates_sections() {
-        let mut a = base_request();
-        a.args = vec!["-c".into(), "K".into(), "V".into()];
-        a.env.clear();
-        let mut b = base_request();
-        b.args = vec!["-c".into()];
-        b.env = [("K".to_string(), "V".to_string())].into();
-        assert_ne!(dedupe_key(&a, b""), dedupe_key(&b, b""));
-    }
-}
+#[path = "submit/tests.rs"]
+mod tests;

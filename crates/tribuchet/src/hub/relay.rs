@@ -1,9 +1,13 @@
 //! Per-job protocol with a worker: input staging, output relay and verification.
 
+pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
+pub(super) use daemon::ANSWER as DAEMON_ANSWER;
 use outputs::{deliver_outputs, parse_extras, verify_set};
 pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
@@ -15,11 +19,12 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::metrics::Metrics;
+use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck, attach_event,
+    hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -36,7 +41,8 @@ pub(super) async fn send(
         .map_err(|_| err_msg("worker connection lost"))
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// Drive one dispatched build to its verdict. A failed build is not an
+/// `Err`; a delivered one gives what its worker measured of it.
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
@@ -44,7 +50,7 @@ pub(super) async fn run_job(
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
     dispatched: &mut bool,
-) -> Result<()> {
+) -> Result<Option<BuildUsage>> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
@@ -65,6 +71,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -127,17 +135,21 @@ pub(super) async fn run_job(
                         cpu_usec = u.cpu_usec,
                         peak_memory_bytes = u.peak_memory_bytes,
                         oom_killed = u.oom_killed,
+                        frozen_ms = u.frozen_ms,
                         "build usage"
                     );
+                    let of = &Of::new(job);
+                    state.record.result(&state.used, req, res.exit_code, u, of);
                 }
                 if res.exit_code != 0 {
-                    return publish_worker_failure(state, out_tx, job, &res).await;
+                    publish_worker_failure(state, out_tx, job, &res).await?;
+                    return Ok(None);
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;
-                return Ok(());
+                return Ok(res.usage);
             }
             other => {
                 return Err(err_msg(format!(
