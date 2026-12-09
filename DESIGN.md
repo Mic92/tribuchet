@@ -159,6 +159,15 @@ authenticated transport).
 
 ## Scale & state
 
+What a build is expected to use comes from the runs of its key
+(`hub/placement/used.rs`): its system and stem, the name less its
+versions and hashes. A key with no run takes the longest dash-prefix of
+its stem that has one, then its class (its system and whether it
+declares `big-parallel`), then a fixed prior. A `big-parallel`
+declaration picks the class (its runs, and the cores a key without a
+succeeded run takes) and the prior; nothing else in what a build is
+expected to use.
+
 MVP targets 2–10 workers and a few clients: all scheduler state is in
 memory. The one thing the hub keeps on disk is the build record, a
 SQLite file (`[placement] record`, by default
