@@ -44,8 +44,9 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
    outputs, tmp dir archive size capped) and dedupes by a hash of the
-   request. Nix derives the scratch outputs deterministically from
-   the drvPath, so submissions of the same derivation hash identically:
+   request but its client's limits. Nix derives the scratch outputs
+   deterministically from the drvPath, so submissions of the same
+   derivation hash identically:
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
@@ -192,7 +193,8 @@ per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
 dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
-results. The hub covers the
+results. A worker runs min(`max-jobs`, reachable agents) builds.
+The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
