@@ -82,8 +82,10 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    assignment does not carry it. Each dispatch logs the build's
    `share`: the least, over the clients still waiting for it, of the
    client's dominant share (Dominant Resource Fairness, Ghodsi et al.,
-   NSDI 2011), the cores the builds routed to workers hold for it, the
-   build itself not counted, over the connected workers' cores. A
+   NSDI 2011): the larger of the cores and the memory the builds routed
+   to workers hold for it, the build itself not counted, over the
+   connected workers' cores and memory; a worker that registered no
+   memory counts none, in the total or in a share. A
    routed build holds for the clients waiting for it when it was
    taken, each once; the clients no request names are one client.
    Share is not in the order: behind nix-grpc-store, which opens a

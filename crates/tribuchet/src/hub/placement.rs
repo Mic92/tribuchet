@@ -20,6 +20,7 @@ use std::task::Poll;
 
 use tokio::sync::Notify;
 
+use super::metrics::bytes_f64;
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// What a scan by another session reads of one worker session.
@@ -69,26 +70,38 @@ pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::O
 }
 
 /// The least dominant share (Dominant Resource Fairness) among
-/// `owners`, a build's clients: the milli-cores the builds the sessions
-/// route hold for a client, over the sessions' cores, registered or else
-/// their max-jobs. Cores are what a build is expected to use here. 0
-/// for no client.
+/// `owners`, a build's clients: of the milli-cores and the bytes the
+/// builds the sessions route hold for a client, over the sessions'
+/// cores, registered or else their max-jobs, and their memory, the
+/// larger part. A session whose worker registered no memory counts
+/// none, in the total or in a share. 0 for no client.
 pub(super) fn share(rooms: &Rooms, owners: &[Option<Arc<str>>]) -> f64 {
     let rooms = rooms.lock().unwrap();
-    let (mut total, mut held) = (0, vec![0; owners.len()]);
+    let mut total: (u64, u64) = (0, 0);
+    let mut held: Vec<(u64, u64)> = vec![(0, 0); owners.len()];
     for room in rooms.values() {
-        total += u64::from(room.cores.unwrap_or(room.caps.max_jobs).max(1)) * 1000;
+        let memory = room.memory;
+        total.0 += u64::from(room.cores.unwrap_or(room.caps.max_jobs).max(1)) * 1000;
+        total.1 = total.1.saturating_add(memory.unwrap_or(0));
         for routed in room.router.builds.lock().unwrap().values() {
             for (owner, held) in owners.iter().zip(&mut held) {
                 if routed.owners.contains(owner) {
-                    *held += routed.weight;
+                    held.0 += routed.weight;
+                    held.1 = held.1.saturating_add(memory.map_or(0, |_| routed.bytes));
                 }
             }
         }
     }
     let f = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
-    let least = held.into_iter().min().filter(|_| total > 0);
-    least.map_or(0.0, |least| f(least) / f(total))
+    let frac = |x: f64, of: f64| if of > 0.0 { x / of } else { 0.0 };
+    let dominant = |(milli, bytes): (u64, u64)| {
+        let cores = frac(f(milli), f(total.0));
+        cores.max(frac(bytes_f64(bytes), bytes_f64(total.1)))
+    };
+    held.into_iter()
+        .map(dominant)
+        .reduce(f64::min)
+        .unwrap_or(0.0)
 }
 
 /// Every session looks at the queue again.

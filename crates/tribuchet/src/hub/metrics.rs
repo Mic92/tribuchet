@@ -18,7 +18,8 @@ use crate::proto::BuildUsage;
 mod dependants;
 mod histogram;
 mod workers;
-use histogram::{BYTES, SECONDS, Series, bytes_f64, observe, render_histogram};
+pub(super) use histogram::bytes_f64;
+use histogram::{BYTES, SECONDS, Series, observe, render_histogram};
 use workers::{render_workers_json, wants_workers};
 
 /// Monotonic build lifecycle counters. Gauges (queue depth, connected

@@ -34,7 +34,7 @@ pub(super) struct Histogram {
 pub(super) type Series = Mutex<BTreeMap<String, Histogram>>;
 
 /// Bytes as f64 without a lossy cast: whole MiB through u32, then the rest.
-pub(super) fn bytes_f64(v: u64) -> f64 {
+pub(in crate::hub) fn bytes_f64(v: u64) -> f64 {
     let mib = u32::try_from(v >> 20).unwrap_or(u32::MAX);
     f64::from(mib) * 1_048_576.0 + f64::from(u32::try_from(v & 0xF_FFFF).unwrap_or(0))
 }
