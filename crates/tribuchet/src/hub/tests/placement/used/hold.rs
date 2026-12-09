@@ -45,6 +45,19 @@ async fn a_key_with_no_measured_success_runs_one_build_at_a_time() {
     assert!(take(&state, &y).await.is_some(), "held past the run's end");
 }
 
+/// A key's builds wait for one in flight on a session only while that
+/// session lives: its end lets them go to another, its run unsettled.
+#[tokio::test]
+async fn a_closed_session_releases_its_key_hold() {
+    let state = hub();
+    let (x, _router) = routing(&state, true, &named("fresh-1.0"));
+    let y = idle(&state, 1);
+    let _client = queue_named(&state, 0, "fresh-1.1").await;
+    assert!(take(&state, &y).await.is_none(), "the key's second taken");
+    drop(x);
+    assert!(take(&state, &y).await.is_some(), "held past its session");
+}
+
 /// The same course where the worker running the first declared no limit
 /// takes as before.
 #[tokio::test]
