@@ -228,7 +228,9 @@ wait on disk until a worker starts again (or expire undelivered).
 * The Linux builder keeps the worker's kernel uid (remapped in the user
   namespace); there is no dedicated unprivileged build user yet.
 * Attach declines every build in a diverted store (`realStoreDir`
-  other than `storeDir`) before submitting it to the hub.
+  other than `storeDir`) before submitting it to the hub, fixed-output
+  ones included: a client Nix that can build locally then builds it in
+  its host's network.
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
