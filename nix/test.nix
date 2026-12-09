@@ -182,7 +182,18 @@ in
           import ${./tests/reload.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/cancel.nix".text = ''
-          import ${./tests/cancel.nix} { bash = "${pkgs.bash}"; }
+          import ${./tests/cancel.nix} {
+            bash = "${pkgs.bash}";
+            name = "cancel";
+            seconds = 60;
+          }
+        '';
+        environment.etc."tt/kept.nix".text = ''
+          import ${./tests/cancel.nix} {
+            bash = "${pkgs.bash}";
+            name = "kept";
+            seconds = 150;
+          }
         '';
         environment.etc."tt/fill.nix".text = ''
           import ${./tests/fill.nix} { bash = "${pkgs.bash}"; }

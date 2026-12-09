@@ -22,6 +22,7 @@
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
 mod harness;
+mod kept;
 
 use std::time::Instant;
 
@@ -459,6 +460,9 @@ fn lifecycle() {
     assert_journal(Node::Hub, "reloadbuild", "log-after-reload");
     // The new instance logs its configuration: the max-jobs bump survived.
     assert_journal(Node::Worker, "tribuchet-worker", "max_jobs: 3");
+
+    // --- a build held from before a hub restart runs to completion ------
+    kept::a_held_build_runs_to_completion();
 
     // --- killing the client cancels the build once another build waits ----
     succeed(
