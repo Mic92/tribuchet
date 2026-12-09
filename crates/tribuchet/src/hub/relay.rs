@@ -186,22 +186,7 @@ pub(super) async fn run_job(
             }
             worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
             worker_message::Msg::Result(res) => {
-                if let Some(u) = &res.usage {
-                    state.metrics.observe_usage(&job.req.system, u);
-                    tracing::info!(
-                        id = job.id,
-                        key = job.key,
-                        exit_code = res.exit_code,
-                        wall_ms = u.wall_ms,
-                        cpu_usec = u.cpu_usec,
-                        peak_memory_bytes = u.peak_memory_bytes,
-                        oom_killed = u.oom_killed,
-                        frozen_ms = u.frozen_ms,
-                        "build usage"
-                    );
-                    let of = &Of::new(job);
-                    state.record.result(&state.used, req, res.exit_code, u, of);
-                }
+                observe_usage(state, job, &res);
                 let waiting = usize::from(job.replay.has_subscribers().await);
                 state
                     .shadow
@@ -226,6 +211,28 @@ pub(super) async fn run_job(
                 )));
             }
         }
+    }
+}
+
+/// Count, log and record the usage a build's result reports, if any.
+fn observe_usage(state: &HubState, job: &Job, res: &BuildResult) {
+    if let Some(u) = &res.usage {
+        state.metrics.observe_usage(&job.req.system, u);
+        tracing::info!(
+            id = job.id,
+            key = job.key,
+            exit_code = res.exit_code,
+            wall_ms = u.wall_ms,
+            cpu_usec = u.cpu_usec,
+            peak_memory_bytes = u.peak_memory_bytes,
+            oom_killed = u.oom_killed,
+            frozen_ms = u.frozen_ms,
+            "build usage"
+        );
+        let of = &Of::new(job);
+        state
+            .record
+            .result(&state.used, &job.req, res.exit_code, u, of);
     }
 }
 
