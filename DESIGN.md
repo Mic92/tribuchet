@@ -394,3 +394,20 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`: its builder gets
+a socket to the client's store (`NIX_REMOTE`), through which it adds
+objects and submits its outputs while it runs. Attach relays no such
+socket to a worker: it declines a producer (222) before it connects to
+the hub, and Nix builds it itself. What follows is the hub's side of
+relaying one.
+
+* RelayStarted: each dispatch of a producer gets a handoff token, 16
+  random bytes, which the hub sends the worker in the assignment and
+  the build's attach in RelayReady once the run starts (`fresh`) or
+  resumes. RelayStarted, a message no attach sends yet, names such a
+  token. The hub acknowledges it only with a token of the run current
+  now (its fresh start's or a resume's), so one naming a run gone is
+  not acknowledged: a run whose build is requeued is current no more.
