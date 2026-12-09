@@ -22,9 +22,51 @@ use super::*;
 /// The record the tool replays, relative to the crate's directory.
 const RECORD: &str = "replay.sqlite";
 
-/// Per worker, its latest quiet run's ln seconds and which of the
-/// key's quiet runs it was.
+/// Per worker, its latest compared run's ln seconds and which of the
+/// key's compared runs it was.
 type Latest = HashMap<String, (f64, u64)>;
+
+/// Comparisons of a key's runs on two workers, each pair of runs once:
+/// the two workers, their ln seconds' difference, and the shorter's.
+#[derive(Default)]
+struct Spread {
+    latest: HashMap<String, (u64, Latest)>,
+    diffs: Vec<(String, String, f64, f64)>,
+}
+
+impl Spread {
+    fn add(&mut self, key: String, worker: &str, secs: f64) {
+        let (count, l) = self.latest.entry(key).or_default();
+        let since = l.get(worker).map(|e| e.1);
+        for (v, (tv, _)) in l.iter().filter(|(_, e)| since.is_none_or(|s| e.1 > s)) {
+            self.diffs.push((
+                worker.to_owned(),
+                v.clone(),
+                secs.ln() - tv,
+                secs.ln().min(*tv),
+            ));
+        }
+        *count += 1;
+        l.insert(worker.to_owned(), (secs.ln(), *count));
+    }
+
+    /// The comparisons whose shorter run took `floor` s or more: how many,
+    /// one's deviation from the fit `x` (each worker's ln factor) as sd,
+    /// clamped at BOUND, and median |deviation|.
+    #[allow(clippy::cast_precision_loss)]
+    fn deviation(&self, floor: f64, x: impl Fn(&str) -> f64) -> (usize, f64, f64, f64) {
+        let mut res: Vec<f64> = (self.diffs.iter())
+            .filter(|c| c.3 >= f64::ln(floor))
+            .map(|(w, v, d, _)| d - (x(v) - x(w)))
+            .collect();
+        let sd = (res.iter().map(|e| e * e).sum::<f64>() / res.len() as f64).sqrt();
+        let bound = |e: &f64| e.clamp(-BOUND, BOUND).powi(2);
+        let huber = (res.iter().map(bound).sum::<f64>() / res.len() as f64).sqrt();
+        res.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
+        let median = res.get(res.len() / 2).map_or(0.0, |e| e.abs());
+        (res.len(), sd, huber, median)
+    }
+}
 
 /// Sums of log errors, with speed (0) and without (1).
 #[derive(Default)]
@@ -72,97 +114,147 @@ fn secs_on(used: &Used, req: &BuildRequest, worker: &str) -> Option<f64> {
     Some(used.secs(req)? / used.speed(worker).unwrap_or(1.0))
 }
 
-#[test]
-#[ignore = "replays the build record RECORD names"]
-#[allow(clippy::cast_precision_loss)]
-fn replay() {
-    let (with, without) = (Used::default(), Used::default());
-    // Taught from every run: against `with`, scored on the same runs.
-    let every = Used::default();
-    let (mut q_vs_every_all, mut q_vs_every_quiet) = (Tally::default(), Tally::default());
-    let (mut all, mut quiet) = (Tally::default(), Tally::default());
-    let mut workers: HashMap<String, Tally> = HashMap::new();
-    // Per key, its quiet runs counted and each worker's latest quiet ln t
-    // and its count: one comparison's spread, each pair of runs once.
-    let mut latest: HashMap<String, (u64, Latest)> = HashMap::new();
-    let mut diffs: Vec<(String, String, f64, f64)> = Vec::new();
-    let conn = Connection::open_with_flags(RECORD, OpenFlags::SQLITE_OPEN_READ_ONLY);
-    let conn = conn.unwrap();
-    each_run(&conn, "worker, quiet", |_, run| {
+/// Each worker's ln factor in `used`'s fit: 0 for one never compared.
+fn ln_speed(used: &Used, worker: &str) -> f64 {
+    used.speed(worker).unwrap_or(1.0).ln()
+}
+
+/// What the tool learns and scores as it replays a record, run by run.
+#[derive(Default)]
+struct Replayed {
+    with: Used,
+    without: Used,
+    /// Taught from every run: against `with`, scored on the same runs.
+    every: Used,
+    q_vs_every_all: Tally,
+    q_vs_every_quiet: Tally,
+    all: Tally,
+    quiet: Tally,
+    workers: HashMap<String, Tally>,
+    /// One comparison's spread: of quiet runs, and of every run (as
+    /// `every` is taught).
+    spread: Spread,
+    every_spread: Spread,
+}
+
+/// The record at `conn` replayed in its order.
+fn replayed(conn: &Connection) -> Replayed {
+    let mut r = Replayed::default();
+    each_run(conn, "worker, quiet", |_, run| {
         let (worker, taught) =
             (run.on).expect("a run without its worker, written before the workers' columns");
-        let (req, u) = (&run.req, &run.usage);
+        r.run(&run.req, &run.usage, &worker, taught);
+    })
+    .unwrap();
+    r
+}
+
+impl Replayed {
+    /// One run: each fit predicts it before learning it.
+    #[allow(clippy::cast_precision_loss)]
+    fn run(&mut self, req: &BuildRequest, u: &BuildUsage, worker: &str, taught: bool) {
         let secs = u.wall_ms as f64 / 1000.0;
         let scored = !u.oom_killed && secs > 0.0 && u.peak_memory_bytes > 0;
         if let (Some(key), true) = (key(req), scored) {
-            let ew = secs_on(&with, req, &worker);
-            let ea = secs_on(&every, req, &worker);
+            let ew = secs_on(&self.with, req, worker);
+            let ea = secs_on(&self.every, req, worker);
             if let (Some(pw), Some(pa)) = (ew, ea) {
-                q_vs_every_all.add(secs, [pw, pa]);
+                self.q_vs_every_all.add(secs, [pw, pa]);
                 if taught {
-                    q_vs_every_quiet.add(secs, [pw, pa]);
+                    self.q_vs_every_quiet.add(secs, [pw, pa]);
                 }
             }
-            if let (Some(pw), Some(po)) = (ew, secs_on(&without, req, &worker)) {
-                all.add(secs, [pw, po]);
-                workers
-                    .entry(worker.clone())
+            if let (Some(pw), Some(po)) = (ew, secs_on(&self.without, req, worker)) {
+                self.all.add(secs, [pw, po]);
+                self.workers
+                    .entry(worker.to_owned())
                     .or_default()
                     .add(secs, [pw, po]);
                 if taught {
-                    quiet.add(secs, [pw, po]);
+                    self.quiet.add(secs, [pw, po]);
                 }
             }
+            self.every_spread.add(key.clone(), worker, secs);
             if taught {
-                let (count, l) = latest.entry(key).or_default();
-                let since = l.get(&worker).map(|e| e.1);
-                for (v, (tv, _)) in l.iter().filter(|(_, e)| since.is_none_or(|s| e.1 > s)) {
-                    diffs.push((
-                        worker.clone(),
-                        v.clone(),
-                        secs.ln() - tv,
-                        secs.ln().min(*tv),
-                    ));
-                }
-                *count += 1;
-                l.insert(worker.clone(), (secs.ln(), *count));
+                self.spread.add(key, worker, secs);
             }
         }
-        with.ran(req, Some(u), &worker, taught);
-        without.ran(req, Some(u), &worker, false);
-        every.ran(req, Some(u), &worker, true);
-    })
-    .unwrap();
-    all.show("all runs");
-    quiet.show("quiet runs");
-    q_vs_every_all.show("quiet-taught vs every-taught, all runs");
-    q_vs_every_quiet.show("quiet-taught vs every-taught, quiet runs");
-    println!("every-taught speeds {}", every.speeds());
-    let mut by: Vec<_> = workers.iter().collect();
-    by.sort_by(|a, b| a.0.cmp(b.0));
-    for (w, t) in by {
-        t.show(&format!("worker {w}"));
+        self.with.ran(req, Some(u), worker, taught);
+        self.without.ran(req, Some(u), worker, false);
+        self.every.ran(req, Some(u), worker, true);
     }
-    println!("speeds {}", with.speeds());
-    let x = |w: &str| with.speed(w).unwrap_or(1.0).ln();
-    // One comparison's deviation from the fit, by the shorter run's
-    // seconds: from 0, 0.1, 1, 10 and 100 up.
-    for floor in [0.0, 0.1, 1.0, 10.0, 100.0] {
-        let mut res: Vec<f64> = (diffs.iter())
-            .filter(|c| c.3 >= f64::ln(floor))
-            .map(|(w, v, d, _)| d - (x(v) - x(w)))
-            .collect();
-        let sd = (res.iter().map(|e| e * e).sum::<f64>() / res.len() as f64).sqrt();
-        let bound = |e: &f64| e.clamp(-BOUND, BOUND).powi(2);
-        let huber = (res.iter().map(bound).sum::<f64>() / res.len() as f64).sqrt();
-        res.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
-        let median = res.get(res.len() / 2).map_or(0.0, |e| e.abs());
-        println!(
-            "comparisons of runs >= {floor} s: {} sd of one {sd:.3}, clamped at BOUND \
-             {huber:.3}, median |deviation| {median:.3}",
-            res.len()
-        );
+
+    /// The comparisons of runs `floor` s or longer: of quiet runs against
+    /// `with`'s fit, and of every run against `every`'s.
+    fn spreads(&self, floor: f64) -> [(usize, f64, f64, f64); 2] {
+        [
+            (self.spread).deviation(floor, |w| ln_speed(&self.with, w)),
+            (self.every_spread).deviation(floor, |w| ln_speed(&self.every, w)),
+        ]
     }
+
+    fn show(&self) {
+        let Self {
+            all,
+            quiet,
+            q_vs_every_all,
+            q_vs_every_quiet,
+            workers,
+            ..
+        } = self;
+        all.show("all runs");
+        quiet.show("quiet runs");
+        q_vs_every_all.show("quiet-taught vs every-taught, all runs");
+        q_vs_every_quiet.show("quiet-taught vs every-taught, quiet runs");
+        println!("every-taught speeds {}", self.every.speeds());
+        let mut by: Vec<_> = workers.iter().collect();
+        by.sort_by(|a, b| a.0.cmp(b.0));
+        for (w, t) in by {
+            t.show(&format!("worker {w}"));
+        }
+        println!("speeds {}", self.with.speeds());
+        // One comparison's deviation from the fit, by the shorter run's
+        // seconds: from 0, 0.1, 1, 10 and 100 up.
+        for (i, name) in ["", "every-taught "].into_iter().enumerate() {
+            for floor in [0.0, 0.1, 1.0, 10.0, 100.0] {
+                let (n, sd, huber, median) = self.spreads(floor)[i];
+                println!(
+                    "{name}comparisons of runs >= {floor} s: {n} sd of one {sd:.3}, clamped \
+                     at BOUND {huber:.3}, median |deviation| {median:.3}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "replays the build record RECORD names"]
+fn replay() {
+    let conn = Connection::open_with_flags(RECORD, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    replayed(&conn.unwrap()).show();
+}
+
+/// The every-taught spread compares runs dispatch did not teach as quiet,
+/// against the fit taught from every run; the quiet spread compares none
+/// of them. Chosen, not measured: lib-1 runs 20 s on a and 10 s on b for
+/// 200 rounds, no run quiet. The fit's slack is the recovery test's.
+#[test]
+fn every_taught_comparisons_count_runs_dispatch_did_not_teach() {
+    let conn = Connection::open_in_memory().unwrap();
+    let schema = format!("{WIDE}; PRAGMA user_version = {VERSION};");
+    conn.execute_batch(&schema).unwrap();
+    let sql = "INSERT INTO result VALUES \
+               (NULL, ?1, 'x86_64-linux', 'lib-1', 0, ?2, 0, 1, 0, ?3, 0)";
+    let mut insert = conn.prepare(sql).unwrap();
+    for round in 0..200 {
+        for (worker, wall) in [("a", 20_000), ("b", 10_000)] {
+            insert.execute((round, wall, worker)).unwrap();
+        }
+    }
+    let [(quiet, ..), (n, _, _, median)] = replayed(&conn).spreads(0.0);
+    assert_eq!(quiet, 0, "quiet comparisons");
+    assert!(n > 0, "no every-taught comparison");
+    assert!(median < (2.2f64 / 2.0).ln(), "median |deviation| {median}");
 }
 
 /// A record replayed as the tool's `with` arm recovers speeds it was
