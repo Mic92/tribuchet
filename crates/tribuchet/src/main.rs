@@ -22,6 +22,7 @@ mod worker;
 #[cfg(target_os = "linux")]
 use std::env;
 use std::fs;
+use std::io::{self, IsTerminal as _};
 use std::num::NonZero;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -131,11 +132,15 @@ fn run() -> Result<(), Error> {
     if env::args().nth(1).as_deref() == Some(worker::USERNS_HOLD_ARG) {
         worker::userns_hold_stage();
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    );
+    // A journal, a pipe or a file would keep the colour escapes.
+    if io::stdout().is_terminal() {
+        log.init();
+    } else {
+        log.with_ansi(false).init();
+    }
 
     let cli = Cli::parse();
     match cli.command {
