@@ -139,6 +139,8 @@ in
             bash = "${pkgs.bash}";
             coreutils = "${pkgs.coreutils}";
             hubIp = "${nodes.hub.networking.primaryIPAddress}";
+            workerIp = "${nodes.worker.networking.primaryIPAddress}";
+            workerIp6 = "${nodes.worker.networking.primaryIPv6Address}";
           }
         '';
         environment.etc."tt/fod-dns.nix".text = ''
@@ -274,6 +276,11 @@ in
                 action = "deny";
                 proto = "tcp";
                 ports = [ "8766" ];
+              }
+              # the hub's address is private: only a rule opens it
+              {
+                action = "allow";
+                dst = "private";
               }
             ];
             emulate.aarch64-linux = "${pkgs.pkgsStatic.qemu-user}/bin/qemu-aarch64";
