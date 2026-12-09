@@ -92,7 +92,13 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   remapped via the user namespace (no separate build uid yet). When the
   worker's cgroup is delegated (systemd `Delegate=yes`), each build runs
   in its own cgroup with an optional `memory.max`, torn
-  down via `cgroup.kill`. `--sandbox-bin-sh` binds a static shell at
+  down via `cgroup.kill`. The memory a worker registers for its builds
+  is MemTotal, or less where the agents' slice (where every agent and
+  its builds run; a host may cap it) or a cgroup at or above the
+  worker's own caps it. At the slice's cap nothing holds a build to its
+  share: `memory.oom.group` is set only with `build-memory-max-bytes`,
+  so the kernel kills single processes of any build in the slice.
+  `--sandbox-bin-sh` binds a static shell at
   `/bin/sh` like Nix's busybox sandbox path. Builds requiring the
   `uid-range` system feature get a disjoint 65536-uid block (Nix's
   auto-allocate-uids scheme, root worker required), run as in-namespace
