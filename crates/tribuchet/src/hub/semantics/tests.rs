@@ -10,6 +10,8 @@ use super::*;
 enum Act {
     Submit(Key, Client, bool),
     Leave(Key, Client),
+    /// A run of the key reached the client, whose Nix did not say it can.
+    Bound(Key, Client),
     /// Worker 2 loses `key`'s runs with no known cause; the key is resubmitted
     /// and placed again, every client leaves, and the run ends (L10's corner).
     Unread(Key, bool),
@@ -266,7 +268,7 @@ impl World {
 
     fn act(&mut self, a: Act) {
         match a {
-            Act::Submit(..) | Act::Leave(..) => self.client_act(a),
+            Act::Submit(..) | Act::Leave(..) | Act::Bound(..) => self.client_act(a),
             Act::Unread(key, ok) => self.unread(key, ok),
             Act::Connect(_)
             | Act::Down(_)
@@ -301,6 +303,12 @@ impl World {
                 let before = live(&self.hub);
                 self.send(Event::Leave { key, client });
                 assert_eq!(live(&self.hub), before, "L9: a leave keeps the live run");
+            }
+            Act::Bound(key, client) => {
+                if let Some(o) = self.open.get_mut(&(key, client)) {
+                    o.0 = false;
+                }
+                self.send(Event::Bound { key, client });
             }
             _ => unreachable!("not a client's act"),
         }

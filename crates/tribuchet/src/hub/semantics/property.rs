@@ -15,6 +15,7 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         3 => (0..4u32, 0..3u32, any::<bool>()).prop_map(|(k, c, l)| Act::Submit(k, c, l)),
         1 => (0..4u32, 0..3u32).prop_map(|(k, c)| Act::Leave(k, c)),
+        1 => (0..4u32, 0..3u32).prop_map(|(k, c)| Act::Bound(k, c)),
         1 => (0..4u32, any::<bool>()).prop_map(|(k, ok)| Act::Unread(k, ok)),
         2 => w.clone().prop_map(Act::Connect),
         1 => w.clone().prop_map(Act::Down),

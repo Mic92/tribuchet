@@ -78,6 +78,25 @@ pub(super) struct Client {
     shadow: Option<Arc<Shadow>>,
     key: sem::Key,
     pub(super) id: sem::Client,
+    /// Whether its Nix can build the key once a run of it reached it
+    /// (producer::can_local).
+    pub(super) relayed: bool,
+}
+
+/// What tells the core a client's Nix no longer builds its key (Bound).
+pub(super) struct Bind {
+    shadow: Option<Arc<Shadow>>,
+    key: sem::Key,
+    client: sem::Client,
+}
+
+impl Bind {
+    /// The core's Bound.
+    pub(super) fn bound(&self) {
+        let Some(s) = &self.shadow else { return };
+        let (key, client) = (self.key, self.client);
+        s.with(|m| _ = m.feed("bound", &[], vec![Event::Bound { key, client }]));
+    }
 }
 
 impl Drop for Client {
@@ -95,7 +114,29 @@ impl Drop for Client {
 impl Client {
     pub(super) fn untracked() -> Self {
         let (shadow, key, id) = (None, 0, 0);
-        Self { shadow, key, id }
+        let relayed = true;
+        Self {
+            shadow,
+            key,
+            id,
+            relayed,
+        }
+    }
+
+    /// It, whose Nix builds the key once a run reached it only if `relayed`.
+    pub(super) fn relayed(mut self, relayed: bool) -> Self {
+        self.relayed = relayed;
+        self
+    }
+
+    /// What tells the core its Nix no longer builds the key.
+    pub(super) fn bind(&self) -> Bind {
+        let shadow = self.shadow.clone();
+        Bind {
+            shadow,
+            key: self.key,
+            client: self.id,
+        }
     }
 }
 
@@ -205,6 +246,7 @@ impl Mirror {
         match *ev {
             Event::Submit { key, .. }
             | Event::Leave { key, .. }
+            | Event::Bound { key, .. }
             | Event::Place { key, .. }
             | Event::Adopt { key, .. }
             | Event::Defer { key, .. }

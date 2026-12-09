@@ -90,11 +90,17 @@ impl Replay {
 
     /// A RelayStarted naming `token`: recorded if that is a token of the
     /// run current now. Whether it was.
-    fn relay_started_by(&self, token: &[u8]) -> bool {
-        let mut relay = self.relay.lock().unwrap();
-        let current = relay.tokens.iter().any(|t| t == token);
-        relay.started |= current;
-        current
+    async fn relay_started_by(&self, token: &[u8]) -> bool {
+        // Decided under the clients' lock, taken before the relay's as a
+        // join does: no loss reads a client's answer between the run
+        // recorded reached and the answer switched (Replay::reached_when).
+        self.reached_when(|| {
+            let mut relay = self.relay.lock().unwrap();
+            let current = relay.tokens.iter().any(|t| t == token);
+            relay.started |= current;
+            current
+        })
+        .await
     }
 
     /// The run current now was lost (or its build requeued): whether it
@@ -122,7 +128,7 @@ pub(super) async fn relay_reader(
             continue;
         };
         let token = started.handoff_token;
-        if !replay.relay_started_by(&token) {
+        if !replay.relay_started_by(&token).await {
             tracing::info!(key, "RelayStarted of no current run; not acknowledged");
             continue;
         }
@@ -176,9 +182,8 @@ pub(super) fn can_local(req: &BuildRequest, relayed: bool) -> bool {
 
 /// The loss of a producer's run, at `why`. Relayed, it is settled with no
 /// fresh run behind the same attach, declining only a client whose Nix
-/// said it builds it (one attach is a producer's every client: its
-/// request says); else it is current no more (`run_lost`), for the loss
-/// policy.
+/// builds it, as reached (Replay::reached_when); else it is current no
+/// more (`run_lost`), for the loss policy.
 pub(super) async fn lost_relayed(state: &HubState, job: Job, why: &str) -> Option<Job> {
     if !job.replay.run_lost() {
         return Some(job);
@@ -188,8 +193,7 @@ pub(super) async fn lost_relayed(state: &HubState, job: Job, why: &str) -> Optio
         why,
         "a relayed producer's run is lost; no fresh run"
     );
-    let local = can_local(&job.req, true);
-    losses::cannot(state, job, (false, local), RELAYED_LOST.to_owned()).await;
+    losses::cannot(state, job, (false, true), RELAYED_LOST.to_owned()).await;
     None
 }
 

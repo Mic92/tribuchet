@@ -353,7 +353,10 @@ async fn a_lost_runs_relay_started_is_not_acknowledged_after_a_fresh_take() {
         run: None,
     });
     let lost = assigned_token(&dispatch(&state, job, w1, vec![started]).await);
-    assert!(!replay.relay_started_by(&lost), "the lost run is current");
+    assert!(
+        !replay.relay_started_by(&lost).await,
+        "the lost run is current"
+    );
     send_relay_started(&tx, &lost).await;
     let fresh = state.take_job(&serving_caps(), w2.id).await;
     let fresh = fresh.expect("not requeued");

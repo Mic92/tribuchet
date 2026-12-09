@@ -1,10 +1,17 @@
 //! Producers at the hub once their run reached the client: no fresh run
 //! after a loss, and relay_started on a resubmission.
 
+use futures_util::FutureExt;
+
 use super::super::super::losses::{self, Dispatch, Run};
 use super::super::super::submit::dedupe_key;
+use super::super::super::{MAX_TRANSPORT_LOSSES, testlog};
 use super::*;
+use crate::hub::shadow::Client;
 use crate::proto::{DECLINE_EXIT_CODE, Need};
+
+/// What the shadow logs where the core answers a client otherwise.
+const DIVERGED: &str = "shadow divergence";
 
 /// A producer's request whose client's Nix says `can_local`.
 fn request(can_local: Option<bool>) -> BuildRequest {
@@ -252,7 +259,107 @@ async fn a_loss_not_relayed_ends_the_run_at_once() {
     relay_ready(&job, &[5; 16], true).await;
     let job = lost_relayed(&state, job, "gone").await.expect("settled");
     assert!(
-        !job.replay.relay_started_by(&[5; 16]),
+        !job.replay.relay_started_by(&[5; 16]).await,
         "the lost run's RelayStarted counted before its requeue"
     );
+}
+
+/// A relayed producer at a loss cap (losses::give_up, as a loss past the
+/// cap gives it up), its client admitted before the run reached it: only
+/// a client whose Nix said it builds it is declined; one unsaid or that
+/// cannot waits on, the build kept for it.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_producer_at_the_loss_cap_is_answered_as_its_nix_said() {
+    testlog::capture();
+    for (can_local, declined) in [(Some(true), true), (Some(false), false), (None, false)] {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let w = worker(&state);
+        let (tx, mut events) = submit_open(&state, request(can_local)).await;
+        let job = state.take_job(&serving_caps(), w.id).await;
+        let mut job = job.expect("not queued");
+        reach(&job, &tx, &mut events).await;
+        job.transport_losses = MAX_TRANSPORT_LOSSES + 1;
+        let kept = losses::give_up(&state, job, "lost".into(), true).await;
+        assert_eq!(kept.is_none(), declined, "{can_local:?}: declined");
+    }
+    assert_eq!(testlog::count(DIVERGED), 0, "the core answered otherwise");
+}
+
+/// The hub cannot carry a relayed producer (losses::give_up, its own
+/// verdict), its client admitted before the run reached it: one whose Nix
+/// said it builds it is declined; one unsaid or that cannot fails, told
+/// why, and the core answers so too.
+#[tokio::test(start_paused = true)]
+async fn a_relayed_producer_the_hub_cannot_carry_is_answered_as_its_nix_said() {
+    testlog::capture();
+    let failed = Verdict::Failed("the hub's error".into());
+    for (can_local, want) in [
+        (Some(true), Verdict::Declined),
+        (Some(false), failed.clone()),
+        (None, failed.clone()),
+    ] {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let w = worker(&state);
+        let (tx, mut events) = submit_open(&state, request(can_local)).await;
+        let job = state.take_job(&serving_caps(), w.id).await;
+        let job = job.expect("not queued");
+        reach(&job, &tx, &mut events).await;
+        let kept = losses::give_up(&state, job, "the hub's error".into(), false).await;
+        assert!(kept.is_none(), "{can_local:?}: kept");
+        drop(tx);
+        assert_eq!(verdict(&mut events).await, Some(want), "{can_local:?}");
+    }
+    assert_eq!(testlog::count(DIVERGED), 0, "the core answered otherwise");
+}
+
+/// A client joining a build whose run reached its client already (its
+/// attach rejoined before the acknowledgement reached it, so its request
+/// does not say relay_started) is taken as reached too: unsaid, it fails
+/// where the hub cannot carry the build.
+#[tokio::test(start_paused = true)]
+async fn a_client_joining_after_the_run_reached_its_client_is_answered_as_reached() {
+    testlog::capture();
+    let failed = Verdict::Failed("the hub's error".into());
+    for (can_local, want) in [(Some(true), Verdict::Declined), (None, failed)] {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let w = worker(&state);
+        let (tx, mut events) = submit_open(&state, request(can_local)).await;
+        let job = state.take_job(&serving_caps(), w.id).await;
+        let job = job.expect("not queued");
+        reach(&job, &tx, &mut events).await;
+        drop((tx, events));
+        let (tx, mut events) = submit_open(&state, request(can_local)).await;
+        let kept = losses::give_up(&state, job, "the hub's error".into(), false).await;
+        assert!(kept.is_none(), "{can_local:?}: kept");
+        drop(tx);
+        let got = verdict(&mut events).await;
+        assert_eq!(got, Some(want), "{can_local:?}: the joiner");
+    }
+    assert_eq!(testlog::count(DIVERGED), 0, "the core answered otherwise");
+}
+
+/// A loss decides under the clients' lock, so while that lock is held a
+/// RelayStarted is not recorded: the run is never seen reached with a
+/// client's answer not yet switched. Then a loss declines no unsaid client.
+#[tokio::test]
+async fn a_run_is_never_seen_reached_before_its_clients_answers_switch() {
+    let replay = Replay::default();
+    let unsaid = || Client::untracked().relayed(false);
+    let _reads = replay.join(true, unsaid).await;
+    replay.relay.lock().unwrap().tokens.push(vec![1; 16]);
+    let held = replay.hold_clients();
+    let acked = replay.relay_started_by(&[1; 16]);
+    tokio::pin!(acked);
+    let early = acked.as_mut().now_or_never();
+    assert!(early.is_none(), "recorded while the clients' lock is held");
+    let seen = replay.relayed();
+    assert!(
+        !seen,
+        "the run seen reached before its clients' answers switched"
+    );
+    drop(held);
+    assert!(acked.await, "the RelayStarted not recorded");
+    assert!(replay.run_lost(), "the run not reached");
+    let (declined, _) = replay.decide(Vec::new(), true, false, |_, _| {}).await;
+    assert_eq!(declined, 0, "an unsaid client declined after a loss");
 }
