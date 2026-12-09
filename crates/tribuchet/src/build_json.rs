@@ -119,7 +119,10 @@ mod tests {
             required_system_features(&BTreeMap::new(), Some(&attrs)),
             ["kvm"]
         );
-        assert!(required_system_features(&BTreeMap::new(), None).is_empty());
+        assert_eq!(
+            required_system_features(&BTreeMap::new(), None),
+            [] as [std::string::String; 0]
+        );
     }
 
     fn doc(env: &serde_json::Value) -> BuildJson {
