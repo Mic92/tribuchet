@@ -184,6 +184,45 @@ commits fail.
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
+In what builds are expected to use (`hub/placement/used.rs`), a run
+that did not succeed, failed or OOM-killed, teaches memory only, and no
+timing: its peak, cut short by the kill or the failure, is
+right-censored, a lower bound of what its build needed. It teaches its
+key, its stem's prefixes and its class like any run. A key's memory is
+its largest peak, censored or not: a bound of its own builds. A
+prefix's is the largest peak that succeeded, or with none, the largest:
+a stem's peak censored above its siblings' successes, a runaway's,
+bounds that stem, not another's guess, while a sibling of a killed
+build with nothing else to go on guesses no less than its peak. A
+class's is the 90th percentile of its peaks by the Kaplan-Meier
+estimator (Kaplan and Meier, 1958): a censored peak moves its weight to
+the peaks above it (a success first at a tie), and where censored peaks
+leave the quantile undefined, short of the 90th percentile at the last
+success, the 90th percentile of all its peaks, censored or not, and no
+lower than its largest peak that succeeded, which bounds it from below
+as each build needs at least its peak. At a key or a prefix, a censored
+peak no higher than one that succeeded in its window is not added (its
+kill still counted), which would push measured runs, and their timing,
+out of the window; the smallest such success moves to the newest place
+instead, so a peak no lower than the censored one stays as long as that
+run would have (`Runs::learn`). The class takes every run. A run that
+did not succeed is learned at its own peak, not at a guess of its
+build: being cut short bounds its own need, nothing else, and a run
+that reports no usage teaches nothing at all (a setup failure reports
+none, `fail_build` in `worker/session.rs`; an execution error or a lost
+agent connection reports it zeroed, `worker/resume/delivery.rs` and
+`worker/build/agent_exec.rs`). Learning reads nothing but the results,
+so the build record's fold is the live history. A key none of whose
+runs succeeded takes the guess of the first of its prefixes and class
+with a run that succeeded, else the prior, no lower than its own
+largest peak: its failures bound its need from below and say nothing of
+how far above, so neither they nor its kin's failures stand in for a
+measured need. A first run that fails early, at 200 MiB, of a key whose
+prior is 38.5 GiB, leaves its next build at 38.5 GiB, not at 200 MiB. A
+run with no running time (a worker can report none) teaches no timing.
+Keys are never dropped. A build's expectation is taken each time a
+worker would take it, so what a run of its key taught meanwhile counts.
+
 ### Chunked staging
 
 A manifest is a path's FastCDC chunk boundaries and BLAKE3 hashes; the
