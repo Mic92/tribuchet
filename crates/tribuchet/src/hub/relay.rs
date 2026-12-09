@@ -42,9 +42,10 @@ use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
 #[cfg(test)]
 use crate::proto::Manifest;
+use crate::proto::RunId;
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, RunId, attach_event,
-    hub_message, worker_message,
+    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
+    worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -71,15 +72,15 @@ struct Watch {
 }
 
 impl Watch {
-    /// One abandonment check of `job` on worker session `session`: an
-    /// `Err` once the worker no longer lists the build it resumed, and the
-    /// build cancelled once no attach client listened for CANCEL_GRACE.
+    /// One abandonment check of `job`'s run `run` on worker session
+    /// `session`: an `Err` once the worker no longer lists the build it
+    /// resumed, and the build cancelled once no attach client listened for
+    /// CANCEL_GRACE.
     async fn tick(
         &mut self,
         state: &HubState,
         job: &Job,
-        session: u64,
-        run: &RunId,
+        (session, run): (u64, &RunId),
         out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     ) -> Result<(), Box<Error>> {
         let unlisted = |n| state.unlisted(session, &job.key, n);
@@ -173,19 +174,13 @@ pub(super) async fn run_job(
                 continue;
             }
             _ = abandon_check.tick() => {
-                watch.tick(state, job, session, &run, out_tx).await.map_err(|e| *e)?;
+                watch.tick(state, job, (session, &run), out_tx).await.map_err(|e| *e)?;
                 continue;
             }
             m = recv(&mut in_rx) => m?,
         };
-        if matches!(m, worker_message::Msg::Need(_)) {
-            if job.replay.relayed() {
-                return Err(Error::Relayed);
-            }
-            if !dispatch.staged {
-                state.shadow.need(Some(&run));
-            }
-        }
+        refuse_relayed_need(job, &m).map_err(|e| *e)?;
+        let staged = dispatch.staged;
         dispatch.heard(&m);
         match m {
             // The worker already holds this build (it survived a hub
@@ -205,30 +200,16 @@ pub(super) async fn run_job(
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
+            worker_message::Msg::Need(n) => {
+                if !staged {
+                    state.shadow.need(Some(&run));
+                }
+                staging.handle_need(n, &sess.bulk.0).await?;
+            }
             worker_message::Msg::Result(res) => {
-                if let Some(u) = &res.usage {
-                    state.metrics.observe_usage(&job.req.system, u);
-                    tracing::info!(
-                        id = job.id,
-                        key = job.key,
-                        exit_code = res.exit_code,
-                        wall_ms = u.wall_ms,
-                        cpu_usec = u.cpu_usec,
-                        peak_memory_bytes = u.peak_memory_bytes,
-                        oom_killed = u.oom_killed,
-                        frozen_ms = u.frozen_ms,
-                        "build usage"
-                    );
-                    let of = &Of::new(job);
-                    state.record.result(&state.used, req, res.exit_code, u, of);
-                }
-                if res.handoff_expired {
-                    dispatch.expired = true;
-                    state.shadow.abort("handoff expired", res.run.as_ref());
-                    ack_result(out_tx, job).await;
-                    return Err(Error::HandoffExpired);
-                }
+                observe_usage(state, job, &res);
+                let expired = refuse_expired(state, out_tx, job, dispatch, &res);
+                expired.await.map_err(|e| *e)?;
                 let waiting = usize::from(job.replay.has_subscribers().await);
                 state
                     .shadow
@@ -253,6 +234,28 @@ pub(super) async fn run_job(
                 )));
             }
         }
+    }
+}
+
+/// Count, log and record the usage a build's result reports, if any.
+fn observe_usage(state: &HubState, job: &Job, res: &BuildResult) {
+    if let Some(u) = &res.usage {
+        state.metrics.observe_usage(&job.req.system, u);
+        tracing::info!(
+            id = job.id,
+            key = job.key,
+            exit_code = res.exit_code,
+            wall_ms = u.wall_ms,
+            cpu_usec = u.cpu_usec,
+            peak_memory_bytes = u.peak_memory_bytes,
+            oom_killed = u.oom_killed,
+            frozen_ms = u.frozen_ms,
+            "build usage"
+        );
+        let of = &Of::new(job);
+        state
+            .record
+            .result(&state.used, &job.req, res.exit_code, u, of);
     }
 }
 
@@ -300,6 +303,34 @@ async fn finish_relay(
     Metrics::inc(&state.metrics.succeeded);
     replay.publish(attach_event::Event::ExitCode(0)).await;
     ack_result(out_tx, job).await;
+}
+
+/// A Need `m` for a relayed producer's build: a fresh run of it stops
+/// before it stages (`Error::Relayed`, settled by supervise_job).
+fn refuse_relayed_need(job: &Job, m: &worker_message::Msg) -> Result<(), Box<Error>> {
+    if matches!(m, worker_message::Msg::Need(_)) && job.replay.relayed() {
+        return Err(Box::new(Error::Relayed));
+    }
+    Ok(())
+}
+
+/// A result `res` whose producer's handoff expired: the dispatch records
+/// it, the shadow aborts the run, the worker gets its ack, and the run is
+/// lost (`Error::HandoffExpired`). Any other result passes.
+async fn refuse_expired(
+    state: &HubState,
+    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    job: &Job,
+    dispatch: &mut Dispatch,
+    res: &BuildResult,
+) -> Result<(), Box<Error>> {
+    if res.handoff_expired {
+        dispatch.expired = true;
+        state.shadow.abort("handoff expired", res.run.as_ref());
+        ack_result(out_tx, job).await;
+        return Err(Box::new(Error::HandoffExpired));
+    }
+    Ok(())
 }
 
 /// Report a worker-side build failure to attached clients: forward
