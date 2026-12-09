@@ -20,7 +20,6 @@ use std::io;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -32,10 +31,10 @@ use rustix::pipe::{PipeFlags, pipe_with};
 
 #[cfg(target_os = "linux")]
 use super::binfmt;
+use crate::build_json;
 #[cfg(target_os = "linux")]
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-#[cfg(target_os = "linux")]
 use crate::proto::BuildAssignment;
 
 // On macOS only the fields the shared packing code reads are used;
@@ -144,6 +143,42 @@ pub struct PrepareOpts<'a> {
     pub nix_daemon_socket: Option<&'a Path>,
 }
 
+/// Whether the build `a` gets network: its derivation is fixed-output by
+/// its own env, structured attrs (in `build_dir`) and output path, as
+/// attach tells it (build_json::fixed_output); not by the assignment's
+/// `fixed_output`, which any peer of the hub's socket can set.
+pub fn network(a: &BuildAssignment, build_dir: &Path) -> bool {
+    let env = |name: &str| a.env.get(name).map(String::as_str);
+    let attrs = build_json::read_attrs(build_dir, a.env.contains_key("NIX_ATTRS_JSON_FILE"));
+    build_json::fixed_output(&a.store_dir, &a.outputs, env, attrs.as_ref()) == Some(true)
+}
+
+/// Whether the build `a` has network ([`network`]), refused where the
+/// worker cannot give it a network of its own (`isolates`): on Linux
+/// without /dev/net/tun it would run in the host's, and a macOS worker
+/// has none to give.
+pub fn network_of(a: &BuildAssignment, build_dir: &Path, isolates: bool) -> Result<bool, Error> {
+    let network = network(a, build_dir);
+    if network && !isolates {
+        return Err(Error::NoOwnNetwork);
+    }
+    Ok(network)
+}
+
+/// Whether a macOS worker packs the build's existing outputs (`reuse`)
+/// instead of running it, once it takes the build at all
+/// ([`network_of`]): reused outputs are no way past the refusal.
+#[cfg(any(target_os = "macos", test))]
+pub fn reused(
+    a: &BuildAssignment,
+    build_dir: &Path,
+    isolates: bool,
+    reuse: bool,
+) -> Result<bool, Error> {
+    network_of(a, build_dir, isolates)?;
+    Ok(reuse)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -161,6 +196,8 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[error("no binfmt magic known for system {0}")]
     UnknownBinfmt(String),
+    #[error("refusing a build with network: this worker cannot give it a network of its own")]
+    NoOwnNetwork,
 }
 
 #[cfg(target_os = "linux")]
@@ -180,13 +217,14 @@ pub fn prepare(
 ) -> Result<SandboxSpec, Error> {
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
+    let network = network_of(a, &build_dir, opts.net_isolation)?;
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
         args: a.args.clone(),
         env: a.env.clone().into_iter().collect(),
         cwd: a.tmp_dir_in_sandbox.clone(),
-        network: a.fixed_output,
+        network,
         root: dir.join("root"),
         build_dir,
         // inputs live at their real store paths (daemon import)
@@ -207,7 +245,7 @@ pub fn prepare(
         leased_userns: opts.leased_userns.clone(),
         leased_uid_count: opts.leased_uid_count,
         // filled in by the agent, like the namespace and cgroup
-        net_isolation: opts.net_isolation && a.fixed_output,
+        net_isolation: opts.net_isolation && network,
         net_policy: opts.net_policy.clone(),
         net_fwd_fd: None,
         emulator: opts.emulator.map(Path::to_path_buf),
@@ -302,6 +340,7 @@ mod platform;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI};
     use std::collections::BTreeMap;
     use std::{error, result};
     type Result<T> = result::Result<T, Box<dyn error::Error>>;
@@ -322,6 +361,91 @@ mod tests {
             fixed_output: false,
             inputs: vec![],
         }
+    }
+
+    /// A fixed-output build, from its env or structured attrs and its
+    /// output path, gets network; the hub's word that a build is
+    /// fixed-output gives none, nor does its absence take it.
+    #[test]
+    fn a_build_has_network_by_its_derivation_not_the_hubs_word() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str, env: &[(&str, &str)]| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts {
+            net_isolation: true,
+            ..PrepareOpts::default()
+        };
+        let network = |a: &BuildAssignment| -> Result<(bool, bool)> {
+            let spec = prepare(a, dir.path(), &[], &opts)?;
+            Ok((spec.network, spec.net_isolation))
+        };
+        let fod = build(false, SRI, &[("outputHash", HASH)]);
+        assert_eq!(network(&fod)?, (true, true));
+        let claimed = build(true, INPUT_ADDRESSED, &[("outputHash", HASH)]);
+        assert_eq!(network(&claimed)?, (false, false));
+        let attrs = build(false, SRI, &[("NIX_ATTRS_JSON_FILE", "/build/.attrs.json")]);
+        assert_eq!(network(&attrs)?, (false, false));
+        let file = dir.path().join("top/build/.attrs.json");
+        fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
+        assert_eq!(network(&attrs)?, (true, true));
+        Ok(())
+    }
+
+    /// A build with network is refused, named, where the worker cannot
+    /// give it a network of its own (no /dev/net/tun): not run in the
+    /// host's network. A build without network is not.
+    #[test]
+    fn a_build_with_network_is_refused_where_it_cannot_be_isolated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fod = BuildAssignment {
+            outputs: [("out".to_owned(), SRI.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts::default();
+        let refused = prepare(&fod, dir.path(), &[], &opts)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some("refusing a build with network: this worker cannot give it a network of its own")
+        );
+        let plain = prepare(&min_assignment(), dir.path(), &[], &opts)
+            .map(|spec| (spec.network, spec.net_isolation))
+            .map_err(|e| e.to_string());
+        assert_eq!(plain, Ok((false, false)), "a build without network");
+        Ok(())
+    }
+
+    /// A worker that cannot give a build a network of its own (every
+    /// macOS one) refuses a fixed-output build, its outputs reused or
+    /// not, and takes one the hub only calls so.
+    #[test]
+    fn a_build_with_network_is_refused_without_one_of_its_own() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let (fod, claimed) = (build(false, SRI), build(true, INPUT_ADDRESSED));
+        let refused =
+            "refusing a build with network: this worker cannot give it a network of its own";
+        for reuse in [false, true] {
+            let got = reused(&fod, dir.path(), false, reuse).map_err(|e| e.to_string());
+            assert_eq!(got, Err(refused.to_owned()), "reuse {reuse}");
+            assert_eq!(reused(&fod, dir.path(), true, reuse).ok(), Some(reuse));
+            assert_eq!(reused(&claimed, dir.path(), false, reuse).ok(), Some(reuse));
+        }
+        Ok(())
     }
 
     /// recursive-nix flag toggles a daemon-socket bind; without it,
