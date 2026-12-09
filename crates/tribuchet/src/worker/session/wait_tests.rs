@@ -8,7 +8,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use super::launch_build;
-use crate::errors::Result;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::worker::WorkerCtx;
 use crate::worker::build::ActiveBuild;
@@ -34,8 +33,8 @@ impl Drop for Launched {
 
 /// A build of a worker with no build agent, from a hub that knows the
 /// worker as "w-from-hub", launched for the session behind `out_tx`.
-fn launch(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> Result<Launched> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![])?;
+fn launch(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> Launched {
+    let ctx = WorkerCtx::for_test(dir, 1, vec![]).expect("context");
     let a = BuildAssignment {
         build_id: "0123456789abcdef0123456789abcdef".into(),
         dedupe_key: KEY.into(),
@@ -52,9 +51,9 @@ fn launch(dir: &Path, out_tx: &mpsc::Sender<WorkerMessage>) -> Result<Launched> 
         ..BuildAssignment::default()
     };
     let (wake, _) = mpsc::unbounded_channel();
-    let build = ActiveBuild::new(a, ctx.clone(), wake)?;
+    let build = ActiveBuild::new(a, ctx.clone(), wake).expect("build");
     launch_build(&ctx, build, out_tx, Duration::from_secs(3600));
-    Ok(Launched(ctx))
+    Launched(ctx)
 }
 
 /// `what` within a minute: the build's thread answers within its start
@@ -78,10 +77,10 @@ async fn until(ctx: &WorkerCtx, now: impl Fn(&ResumableBuild) -> bool) {
 /// session launched. It comes first: nothing else is sent before the
 /// build starts, and the build waits until it is cancelled.
 #[tokio::test]
-async fn a_launched_build_names_the_worker_from_its_assignment() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn a_launched_build_names_the_worker_from_its_assignment() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(4);
-    let _build = launch(dir.path(), &tx)?;
+    let _build = launch(dir.path(), &tx);
     let first = bounded("the first message", rx.recv()).await;
     let first = first.and_then(|m| m.msg);
     let Some(worker_message::Msg::Log(l)) = &first else {
@@ -89,18 +88,17 @@ async fn a_launched_build_names_the_worker_from_its_assignment() -> Result<()> {
     };
     let named = String::from_utf8_lossy(&l.data);
     assert!(named.contains("on worker w-from-hub "), "{named}");
-    Ok(())
 }
 
 /// A wait that ended tells nobody: a session full while the build waits,
 /// which then is cancelled, gets its result once it has room, and no
 /// note before it. The result waits for room after the note does.
 #[tokio::test]
-async fn a_wait_that_ended_tells_nobody() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn a_wait_that_ended_tells_nobody() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(WorkerMessage::default()).expect("one place");
-    let build = launch(dir.path(), &tx)?;
+    let build = launch(dir.path(), &tx);
     bounded("the wait", until(&build.0, |e| e.waiting_for_agent)).await;
     // The note's task, spawned with the wait, waits for room first.
     tokio::task::yield_now().await;
@@ -113,5 +111,4 @@ async fn a_wait_that_ended_tells_nobody() -> Result<()> {
         matches!(next, Some(worker_message::Msg::Result(_))),
         "the wait ended, yet came: {next:?}"
     );
-    Ok(())
 }
