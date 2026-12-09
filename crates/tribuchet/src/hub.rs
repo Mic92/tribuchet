@@ -58,7 +58,7 @@ use losses::{Dispatch, count, give_up};
 use metrics::Metrics;
 use placement::{Room, hand_over, wake_all};
 use record::{Dispatched, Of};
-use relay::{Inbox, WorkerSession, run_job, send};
+use relay::{Inbox, WorkerSession, msg_build_id, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
@@ -253,20 +253,6 @@ impl Admission {
     }
 }
 
-fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
-    match msg {
-        worker_message::Msg::Log(l) => Some(&l.build_id),
-        worker_message::Msg::Result(r) => Some(&r.build_id),
-        worker_message::Msg::Chunk(c) => Some(&c.build_id),
-        worker_message::Msg::Resumed(r) => Some(&r.build_id),
-        worker_message::Msg::Need(n) => Some(&n.build_id),
-        worker_message::Msg::Started(s) => Some(&s.build_id),
-        worker_message::Msg::Register(_)
-        | worker_message::Msg::Heartbeat(_)
-        | worker_message::Msg::RequestJob(_) => None,
-    }
-}
-
 /// Demux worker messages to their builds and enforce the session-wide
 /// silence deadline; closes every build channel on the way out.
 async fn route_loop(
@@ -393,11 +379,9 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
-/// A worker session: its Control, and its Session.
-async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
-    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
-    tokio::spawn(beat(out_tx.downgrade()));
-    let caps = WorkerCaps {
+/// The capabilities a worker registered, connected now.
+fn caps_of(register: &Register) -> WorkerCaps {
+    WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
         systems: register
@@ -406,7 +390,14 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
-    };
+    }
+}
+
+/// A worker session: its Control, and its Session.
+async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
+    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
+    let caps = caps_of(&register);
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
     let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
@@ -493,8 +484,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             router.clone(),
             out_tx.clone(),
             in_rx,
-            sess.clone(),
-            admission.clone(),
+            (sess.clone(), admission.clone()),
             (worker_id, register.worker_name.clone()),
         ));
     }
@@ -515,8 +505,7 @@ async fn supervise_job(
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: Inbox,
-    sess: Arc<WorkerSession>,
-    admission: Arc<Mutex<Admission>>,
+    (sess, admission): (Arc<WorkerSession>, Arc<Mutex<Admission>>),
     worker: (u64, String),
 ) {
     let _running = state.metrics.running(&job.req.system);
