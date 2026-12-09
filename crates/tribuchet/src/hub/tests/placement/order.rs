@@ -7,7 +7,7 @@ use tower::service_fn;
 use super::*;
 
 use crate::hub::placement::{Used, enqueue};
-use crate::hub::submit::AttachSvc;
+use crate::hub::submit::{AttachSvc, pushed_past};
 use crate::proto::{
     BuildMessage, BuildUsage, TmpDirChunk, attach_hub_client::AttachHubClient,
     attach_hub_server::AttachHubServer, build_message,
@@ -332,7 +332,9 @@ async fn first_taken_of_a_leaf_and_a_later_lib(state: &Arc<HubState>) -> String 
     let w = full(state);
     let mut client = attach(state).await;
     let _leaf = submit(&mut client, request("leaf-1", &[])).await;
+    pushed_past(state, 0).await;
     let _lib = submit(&mut client, request("lib-2", &[])).await;
+    pushed_past(state, 1).await;
     let first = take(state, &w).await.expect("two builds are queued");
     first.req.outputs["out"].clone()
 }

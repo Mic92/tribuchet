@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use prost::Message;
@@ -14,6 +16,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
 use super::placement::enqueue;
+#[cfg(test)]
+use super::relay::DAEMON_ANSWER;
 use super::sources;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
@@ -319,6 +323,21 @@ impl AttachSvc {
         };
         Ok(marked(ReceiverStream::new(rx)))
     }
+}
+
+/// Once `state`'s queue holds more than `before` builds: an answered
+/// submission's push is a task of its own (`admit_from`) that may not
+/// have run yet. Polled by the clock, so that a paused one advances,
+/// and bounded by DAEMON_ANSWER, the latest its lookup ends.
+#[cfg(test)]
+pub(super) async fn pushed_past(state: &HubState, before: usize) {
+    let pushed = async {
+        while state.queue.lock().await.len() <= before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let bound = tokio::time::timeout(DAEMON_ANSWER, pushed);
+    assert!(bound.await.is_ok(), "not queued");
 }
 
 /// A listed build's replay, until its build is queued: should the task
