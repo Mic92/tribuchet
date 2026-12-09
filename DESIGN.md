@@ -404,10 +404,11 @@ socket to a worker: it declines a producer (222) before it connects to
 the hub, and Nix builds it itself. What follows is the hub's side of
 relaying one.
 
-* One farm run behind one attach: once the hub acknowledged a run's
-  RelayStarted, a loss of the run is never followed by a fresh run; a
-  resume, the same run, goes on. A client whose build.json says
-  `canBuildLocally` is declined (222), and its Nix rebuilds the
+* No fresh run once relayed: once the hub acknowledged a run's
+  RelayStarted (a message no attach sends yet), a loss of the run is
+  never followed by a fresh run; a resume, the same run, goes on. A
+  client whose build.json says `canBuildLocally` is declined (222),
+  and its Nix rebuilds the
   producer in a fresh builder; every other client, one whose Nix does
   not say included, fails, told why, as does every client of a
   fixed-output producer. This is Tribuchet's rule, not Nix's. The
@@ -417,11 +418,12 @@ relaying one.
   more. The loss is decided at three points: a loss of a started run
   its worker says is gone, a fresh take of the build, and a worker
   staging afresh a build handed it by key. A loss before the first
-  byte follows the loss policy. A resubmission after a hub restart
-  carries `relay_started`, which only a producer's request may carry
-  and which is not in the dedupe key; it is applied before any take
-  can see the build. Whether a fresh run before the first byte is worth
-  RelayStarted (its acknowledgements and token lists), rather than
+  byte follows the loss policy. A resubmission after a hub restart may
+  carry `relay_started` (no attach sets it yet), which only a
+  producer's request may carry and which is not in the dedupe key; the
+  hub applies it before any take can see the build. Whether a fresh
+  run before the first byte is worth RelayStarted (its
+  acknowledgements and token lists), rather than
   declining every producer whose started run is lost, is unmeasured.
   Measure it once producers run, on the hub's record (producers
   dispatched afresh after a loss, of all producers):
