@@ -12,6 +12,8 @@ pub(super) mod held_tests;
 mod run_report_tests;
 #[cfg(test)]
 mod silent_adopt_tests;
+#[cfg(test)]
+mod state_tests;
 
 use std::fs;
 use std::io;
@@ -412,22 +414,8 @@ mod tests {
     use crate::sockpath;
     use crate::worker::agents::tests::spawn_agent;
 
-    /// A result persisted before frozen time was kept loads with none,
-    /// and the agent's count reaches the worker's message to the hub.
-    #[test]
-    fn frozen_time_is_carried_and_none_in_an_older_result() {
-        let old = r#"{"wall_ms":9,"cpu_usec":0,"peak_memory_bytes":0,"oom_killed":false}"#;
-        let loaded: Usage = serde_json::from_str(old).expect("an older usage did not load");
-        assert_eq!((loaded.wall_ms, loaded.frozen_ms), (9, 0));
-        let notice = ExitNotice {
-            frozen_ms: 500,
-            ..Default::default()
-        };
-        let kept = Usage::from(notice);
-        assert_eq!(kept.frozen_ms, 500, "lost from the agent's notice");
-        let sent = BuildUsage::from(kept);
-        assert_eq!(sent.frozen_ms, 500, "lost from the worker's message");
-    }
+    mod state;
+    mod sweep;
 
     /// The startup sweep sets a stopped socket unit's file aside, so
     /// it counts neither for the hub nor for slots, and a rescan
@@ -511,106 +499,5 @@ mod tests {
         );
         assert_eq!(ctx.jobs(), 1);
         Ok(())
-    }
-
-    /// A socket added to agent-sockets-dir after startup joins the
-    /// pool, up to max-jobs.
-    #[test]
-    fn rescan_adds_new_agent_sockets() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let agents = dir.path().join("agents");
-        fs::create_dir(&agents)?;
-        spawn_agent(&agents.join("1.sock"), dir.path().join("a1"))?;
-        let ctx = WorkerCtx::for_test(dir.path(), 2, agent_sockets_in(&agents)?)?;
-        assert_eq!(ctx.jobs(), 1);
-        for i in 2..=3 {
-            spawn_agent(
-                &agents.join(format!("{i}.sock")),
-                dir.path().join(format!("a{i}")),
-            )?;
-        }
-        rescan_agents(&ctx, Some(&agents));
-        assert_eq!(ctx.agents.usable(), 3);
-        assert_eq!(ctx.jobs(), 2);
-        Ok(())
-    }
-
-    #[test]
-    fn a_finished_state_written_before_usage_existed_still_loads() {
-        let old = r#"{"phase":"finished","dedupe_key":"k","build_id":"b","exit_code":0,"error":"","outputs":[]}"#;
-        let Ok(BuildState::Finished {
-            usage,
-            exit_code,
-            run,
-            ..
-        }) = serde_json::from_str(old)
-        else {
-            panic!("old finished state did not load");
-        };
-        assert_eq!((exit_code, usage, run), (0, Usage::default(), None));
-    }
-
-    #[test]
-    fn a_finished_state_keeps_its_usage() {
-        let u = Usage {
-            wall_ms: 1500,
-            cpu_usec: 2_000_000,
-            peak_memory_bytes: 1 << 30,
-            oom_killed: true,
-            frozen_ms: 500,
-        };
-        let st = BuildState::Finished {
-            dedupe_key: "k".into(),
-            build_id: "b".into(),
-            run: Some(RunId { epoch: 1, seq: 2 }),
-            exit_code: 1,
-            usage: u,
-            error: String::new(),
-            outputs: vec![],
-            extras: vec![],
-        };
-        let json = serde_json::to_string(&st).unwrap();
-        let Ok(BuildState::Finished { usage, run, .. }) = serde_json::from_str(&json) else {
-            panic!("finished state did not round trip");
-        };
-        assert_eq!((usage, run), (u, Some(RunId { epoch: 1, seq: 2 })));
-    }
-
-    /// persist() serializes through a borrowing mirror of BuildState.
-    #[test]
-    fn persisted_running_state_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = ResumeState {
-            dedupe_key: "k".into(),
-            build_id: "b1".into(),
-            run: Some(RunId { epoch: 3, seq: 4 }),
-            pid: 42,
-            spec: sandbox::SandboxSpec::default(),
-            started_unix: 5,
-            deadline_unix: Some(7),
-            max_silent_secs: 60,
-            agent_socket: PathBuf::from("/run/agent.sock"),
-        };
-        st.persist(dir.path()).unwrap();
-        let json = fs::read_to_string(dir.path().join("state.json")).unwrap();
-        let BuildState::Running(back) = serde_json::from_str(&json).unwrap() else {
-            panic!("expected Running");
-        };
-        assert_eq!((back.build_id.as_str(), back.run), ("b1", st.run));
-        assert_eq!(back.agent_socket, st.agent_socket);
-        assert_eq!(back.deadline_unix, Some(7));
-        assert!(json.contains(r#""deadline_unix":7,"#), "{json}");
-        assert_eq!(back.max_silent_secs, 60);
-        assert_eq!(back.started_unix, 5);
-        // A state persisted before the field existed is one without it.
-        let old = json.replace(r#""max_silent_secs":60,"#, "");
-        assert_ne!(old, json);
-        let older = old.replace(r#""started_unix":5,"#, "");
-        assert_ne!(older, old);
-        let BuildState::Running(back) = serde_json::from_str(&older).unwrap() else {
-            panic!("expected Running");
-        };
-        assert_eq!(back.max_silent_secs, 0);
-        assert_eq!(back.started_unix, 0);
     }
 }

@@ -21,8 +21,11 @@ async fn the_hub_holds_each_sessions_declared_build_timeout() {
         };
         let (out_tx, out_rx) = mpsc::channel(1);
         let (in_tx, in_rx) = mpsc::channel(1);
-        let run = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
-        sessions.push((run, in_tx, out_rx));
+        // The worker's ends of its Session, held as long as its Control.
+        let ((bulk_tx, from_bulk), (to_bulk, bulk_rx)) = (mpsc::channel(1), mpsc::channel(1));
+        let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+        let run = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
+        sessions.push((run, in_tx, out_rx, (from_bulk, to_bulk)));
     }
     // Runs once both sessions wait for work.
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -31,10 +34,10 @@ async fn the_hub_holds_each_sessions_declared_build_timeout() {
     held.sort();
     assert_eq!(held, [None, Some(Duration::from_secs(600))]);
 
-    for (run, in_tx, out_rx) in sessions {
+    for (run, in_tx, out_rx, bulk) in sessions {
         drop(in_tx);
         run.await.unwrap();
-        drop(out_rx);
+        drop((out_rx, bulk));
     }
     assert!(
         state.build_timeouts.lock().unwrap().is_empty(),

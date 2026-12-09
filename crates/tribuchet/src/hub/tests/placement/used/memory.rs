@@ -234,7 +234,11 @@ async fn s_takes_beside_a_real_session(gib: u64) -> Option<Job> {
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    // The worker's ends of its Session, held: the hub ends a worker
+    // whose Session ends.
+    let ((bulk_tx, _from_bulk), (_to_bulk, bulk_rx)) = (mpsc::channel(64), mpsc::channel(64));
+    let (ctl, bulk) = ((out_tx, in_rx), (bulk_tx, bulk_rx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let assigned = |m: hub_message::Msg| matches!(m, hub_message::Msg::Assignment(_)).then_some(());
     let _first = queue_named(&state, 0, "heavy-1.1").await;
     to_hub.send(two_free_slots()).await.unwrap();
