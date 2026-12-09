@@ -162,7 +162,7 @@ pub fn run(opts: &Options) -> Result<()> {
         dedicated_uid: activated || opts.dedicated_uid,
     });
     tracing::info!(uid = getuid().as_raw(), "agent listening");
-    serve(&agent, &listener, activated)
+    serve(&agent, &listener, activated).map_err(|e| *e)
 }
 
 /// One thread accepts and reads every call. It answers Status, and
@@ -172,7 +172,7 @@ pub fn run(opts: &Options) -> Result<()> {
 /// still to be accepted. A call already on its own thread is dropped
 /// unanswered, its caller seeing the connection close: a Kill or Finish
 /// an earlier worker sent, waiting on `work` behind the Cleanup.
-fn serve(agent: &Arc<Agent>, listener: &UnixListener, activated: bool) -> Result<()> {
+fn serve(agent: &Arc<Agent>, listener: &UnixListener, activated: bool) -> Result<(), Box<Error>> {
     for conn in listener.incoming() {
         let conn = conn.map_err(err_ctx("accepting connection"))?;
         let (call, fds) = match read_call(agent, &conn) {
