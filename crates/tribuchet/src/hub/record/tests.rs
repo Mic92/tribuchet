@@ -383,7 +383,7 @@ fn a_failed_batch_is_kept_and_committed_with_the_next() {
         (load(&t.uncommitted), load(&t.failed))
     };
     assert_eq!((pending.len(), counts(&tally)), (2, (2, 1)));
-    assert!(names(&path).is_empty());
+    assert_eq!(names(&path), [] as [std::string::String; 0]);
     run(&path, "UPDATE flag SET fail = 0");
     tally.uncommitted.store(3, Ordering::Relaxed);
     pending.push(row("third-1"));
