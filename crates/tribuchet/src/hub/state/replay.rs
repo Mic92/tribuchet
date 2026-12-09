@@ -121,6 +121,9 @@ impl Replay {
 }
 
 #[cfg(test)]
+#[path = "replay/hold.rs"]
+mod hold;
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
