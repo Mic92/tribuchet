@@ -476,15 +476,29 @@ fn lifecycle() {
     succeed(Node::Hub, &format!("grep -q cancel-done {}", out.trim()));
 
     // --- concurrent builds share one worker session (quiet slot) ----------
+    // Each build writes its start and end on the worker's clock: the two
+    // overlapped iff each began before the other ended, however long the
+    // machine took (a failure names the wall time, which decides nothing).
     let t0 = Instant::now();
-    succeed(
+    let spans = succeed(
         Node::Hub,
-        "nix-build /etc/tt/par.nix --no-out-link --max-jobs 2",
+        "outs=$(nix-build /etc/tt/par.nix --no-out-link --max-jobs 2); cat $outs",
     );
     let elapsed = t0.elapsed().as_secs();
+    let span = |l: &str| {
+        let t: Vec<f64> = l
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        (t.len() == 2).then(|| (t[0], t[1]))
+    };
+    let spans: Vec<_> = spans.lines().map(span).collect();
+    let [Some((a0, a1)), Some((b0, b1))] = spans[..] else {
+        panic!("not two builds' spans: {spans:?}");
+    };
     assert!(
-        elapsed < 27,
-        "builds did not overlap: {elapsed}s (serial would be >=30s)"
+        a0 < b1 && b0 < a1,
+        "builds did not overlap in {elapsed}s: {spans:?}"
     );
 
     // --- finished builds leave no leased cgroup behind ---------------------
@@ -505,10 +519,18 @@ fn lifecycle() {
     wait_until_succeeds(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'", 60);
 
     // --- no worker: build is declined and falls back to a local build -----
+    let gone = count(Node::Hub, "tribuchet-hub", "worker disconnected worker=");
+    let fails = count(Node::Hub, "tribuchet-hub", "failing queued build");
     succeed(Node::Worker, "systemctl stop tribuchet-worker");
     succeed(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'");
-    // Let the hub observe the session tear down so it no longer counts capable.
-    succeed(Node::Hub, "sleep 3");
+    // The hub logs this once it no longer counts the session capable.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!(
+            "[ $(journalctl -u tribuchet-hub | grep -c 'worker disconnected worker=') -gt {gone} ]"
+        ),
+        60,
+    );
     write_echo_deriv(
         "/root/fallback.nix",
         "tt-fallback-build",
@@ -523,6 +545,12 @@ fn lifecycle() {
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
+    // Once the hub has failed the stopped build's job, so its client resubmits.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!("[ $(journalctl -u tribuchet-hub | grep -c 'failing queued build') -gt {fails} ]"),
+        60,
+    );
     succeed(Node::Worker, "systemctl start tribuchet-worker");
     wait_journal(Node::Hub, "tribuchet-hub", "worker registered", 60);
     wait_until_succeeds(Node::Hub, "test -f /tmp/stop.ok", 120);
