@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{Shadow, Sys};
 use crate::hub::testlog;
-use crate::proto::{HeldRun, Register, RunId};
+use crate::proto::{HeldRun, Register, RunId, SystemCaps};
 
 /// A panic in the core turns the shadow off for good: the core runs no
 /// more, and the hub's calls into it still answer.
@@ -81,4 +81,33 @@ fn a_divergence_is_logged_short_and_outside_the_shadows_lock() {
     let line = testlog::line("shadow divergence");
     assert!(line.contains("held: 1000"), "{line}");
     assert!(line.len() < 4096, "{} bytes", line.len());
+}
+
+/// A run its worker lost (its Register says so) ended with no known
+/// cause, though the hub never heard it start, having heard its Need or
+/// nothing at all: the core runs its key alone.
+#[test]
+fn a_run_its_worker_lost_isolates_its_key() {
+    let sys: Sys = ("x86_64-linux", &[]);
+    let r = Register {
+        worker_name: "w".into(),
+        caps: vec![SystemCaps {
+            system: "x86_64-linux".into(),
+            features: vec![],
+        }],
+        ..Register::default()
+    };
+    for need in [true, false] {
+        let shadow = Arc::new(Shadow::default());
+        let _client = shadow.submit(&key_of(0), sys, false);
+        shadow.register(&r);
+        let run = RunId { epoch: 1, seq: 1 };
+        shadow.assigned(&run, &key_of(0), "w");
+        if need {
+            shadow.need(Some(&run));
+        }
+        let lost = vec![run];
+        shadow.register(&Register { lost, ..r.clone() });
+        assert_eq!(shadow.isolated(&key_of(0)), Some(true), "need: {need}");
+    }
 }
