@@ -383,6 +383,16 @@ fn caps_of(register: &Register) -> WorkerCaps {
     }
 }
 
+/// Note what worker session `worker_id` registered for later dispatches:
+/// the builds it holds.
+fn enrol(state: &HubState, worker_id: u64, register: &Register) {
+    state
+        .held
+        .lock()
+        .unwrap()
+        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+}
+
 /// A worker session: its Control, and its Session.
 async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
@@ -396,11 +406,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
-    state
-        .held
-        .lock()
-        .unwrap()
-        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    enrol(&state, worker_id, &register);
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
