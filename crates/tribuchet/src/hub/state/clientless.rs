@@ -186,13 +186,13 @@ impl HubState {
         while let Some((id, (away, ran), slots_wanted)) = next(&load_wanted) {
             map[id].given_up.cancel();
             let load = load_wanted.get_mut(&map[id].session);
-            let loads_wanted = load.map(|n| mem::replace(n, n.saturating_sub(1)));
+            let session_loads = load.map(|n| mem::replace(n, n.saturating_sub(1)));
             tracing::info!(
                 id,
                 clientless_s = away.as_secs(),
                 ran_s = ran.as_secs(),
                 slots_wanted,
-                loads_wanted,
+                loads_wanted = session_loads,
                 "queued builds want the slot or memory of a build with no client"
             );
         }
