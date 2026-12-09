@@ -280,3 +280,15 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`: its builder gets
+a socket to the client's store (`NIX_REMOTE`), through which it adds
+objects and submits its outputs while it runs. Attach relays no such
+socket to a worker: it declines a producer (222) before it connects to
+the hub, and Nix builds it itself.
+
+* Detection: a build is a producer iff its requiredSystemFeatures has
+  `builder-rpc-v0` (`proto::producer`, which attach and the hub ask).
+  `NIX_REMOTE` never decides: a recursive-nix build has one too.
