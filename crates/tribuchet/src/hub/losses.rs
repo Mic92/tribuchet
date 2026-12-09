@@ -84,13 +84,15 @@ async fn charge(state: &HubState, mut job: Job, transport: bool) -> Option<Job> 
     }
 }
 
-/// Count the loss of a sent dispatch whose session died on `worker`'s
-/// session (its id and name), by what the dispatch said. The job comes
-/// back with the loss pending, unless this loss was one too many.
+/// Count the loss of a sent dispatch whose session died, or whose worker
+/// said it no longer has the build (`gone`), on `worker`'s session (its
+/// id and name), by what the dispatch said. The job comes back with the
+/// loss pending, unless this loss was one too many.
 pub(super) async fn lost(
     state: &HubState,
     mut job: Job,
     dispatch: &Dispatch,
+    gone: bool,
     (session, worker): (u64, String),
 ) -> Option<Job> {
     let before = job.loss.as_ref().map_or(Run::Unstarted, |l| l.run);
@@ -100,13 +102,18 @@ pub(super) async fn lost(
         job = charge(state, job, false).await?;
     }
     let run = dispatch.run(before);
+    // Its worker says it no longer has the started run: it ended.
+    let ended = gone && run == Run::Started;
     // A run started here may go on, or ended without an outcome: the
     // next dispatch settles which.
     let pending = run == Run::Started && dispatch.reached == Run::Started && !dispatch.resumed;
     if !pending {
-        job = charge(state, job, true).await?;
+        job = charge(state, job, !ended).await?;
     }
     let charged = !pending;
+    // One its worker no longer has is settled here: the next dispatch
+    // starts it over.
+    let run = if gone { Run::Unstarted } else { run };
     job.loss = Some(Loss {
         worker,
         session,

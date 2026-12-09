@@ -5,7 +5,7 @@ use super::*;
 use state::Replay;
 
 use crate::proto::{
-    BuildRequest, BuildResult, DECLINE_EXIT_CODE, Manifest, Need, Resumed, Started,
+    BuildRequest, BuildResult, DECLINE_EXIT_CODE, Heartbeat, Manifest, Need, Resumed, Started,
 };
 use Said::{Delivered, Done, Holds, Nothing, Runs, Staged};
 use Take::{Back, Fresh};
@@ -486,4 +486,90 @@ async fn each_sequence_of_losses_counts_as_decided() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A heartbeat listing `keys` as held.
+fn heartbeat(keys: &[&str]) -> WorkerMessage {
+    let resumable_keys = keys.iter().map(|&k| k.to_owned()).collect();
+    let beat = Heartbeat {
+        resumable_keys,
+        ..Default::default()
+    };
+    let msg = Some(worker_message::Msg::Heartbeat(beat));
+    WorkerMessage { msg }
+}
+
+/// The build w1 took back by key and resumed, its run `finished` or not,
+/// on a session that lives on, until a heartbeat leaves its key out, its
+/// client gone and the build `cancelled` before that or not: its genuine
+/// losses and losses in transport once requeued, and once taken fresh by
+/// w1 back on a new session.
+async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let w1 = register(&state, "w1", &["k1"]);
+    let replay = Arc::new(Replay::default());
+    let client = replay.subscribe().await;
+    state.queue.lock().await.push_back(job(replay.clone()));
+    let j1 = state.take_job_by_key(w1.id).await.expect("not held");
+    let router = Router::default();
+    let in_rx = router.register(&j1.id);
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (to_hub, rx) = mpsc::channel(8);
+    let routes = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);
+    tokio::spawn(routes);
+    let sess = Arc::new(WorkerSession::new());
+    let session = (w1.id, "w1".to_owned());
+    let supervised = supervise_job(state.clone(), j1, router, out_tx, in_rx, sess, session);
+    tokio::spawn(supervised);
+    // A heartbeat from before the Resumed tells nothing of the build.
+    to_hub.send(heartbeat(&[])).await.unwrap();
+    let build_id = "j1".into();
+    let msg = Some(worker_message::Msg::Resumed(Resumed { build_id, finished }));
+    to_hub.send(WorkerMessage { msg }).await.unwrap();
+    let requeued = || state.metrics.requeued.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(requeued(), 0, "requeued before a heartbeat after it");
+    to_hub.send(heartbeat(&["k1"])).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    // Another build of the key, handed to w1 as held: still listed.
+    state.queue.lock().await.push_back(job(Arc::default()));
+    let again = state.take_job_by_key(w1.id).await;
+    assert!(again.is_some(), "the key not held again");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(requeued(), 0, "requeued while listed");
+    if cancelled {
+        drop(client);
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut sent = Vec::new();
+        while let Ok(Ok(m)) = out_rx.try_recv() {
+            sent.extend(m.msg);
+        }
+        let cancel = matches!(sent.last(), Some(hub_message::Msg::Cancel(_)));
+        assert!(cancel, "the build was not cancelled");
+    }
+    to_hub.send(heartbeat(&[])).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(requeued(), 1, "not requeued (cancelled: {cancelled})");
+    let queue = state.queue.lock().await;
+    let lost = queue.front().map(|j| (j.attempts, j.transport_losses));
+    drop(queue);
+    let _client = replay.subscribe().await;
+    let back = register(&state, "w1", &[]);
+    let taken = take(&state, &back, false).await.expect("not taken");
+    let after = (taken.attempts, taken.transport_losses);
+    [lost.expect("not queued"), after]
+}
+
+/// A worker that resumed a build and later leaves its key out of a
+/// heartbeat no longer has it: the build is requeued at once, though the
+/// session lives on, and the next dispatch starts it over. A started run
+/// so ended is a genuine loss, a finished one's result lost in transport,
+/// each counted once. Before a heartbeat after the Resumed, and while
+/// heartbeats list it, taken by key again or not, nothing changes. A
+/// build cancelled when its client left is requeued too.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
+    assert_eq!(unlisted(false, false).await, [(1, 0); 2], "unfinished run");
+    assert_eq!(unlisted(true, false).await, [(0, 1); 2], "finished run");
+    assert_eq!(unlisted(false, true).await, [(1, 0); 2], "cancelled");
 }
