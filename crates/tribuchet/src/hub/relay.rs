@@ -19,7 +19,7 @@ use tonic::Status;
 use super::metrics::Metrics;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -37,6 +37,43 @@ pub(super) async fn send(
         .send(Ok(HubMessage { msg: Some(msg) }))
         .await
         .map_err(|_| err_msg("worker connection lost"))
+}
+
+/// What the abandonment check keeps between its ticks.
+#[derive(Default)]
+struct Watch {
+    abandoned_since: Option<Instant>,
+    cancel_sent: bool,
+}
+
+impl Watch {
+    /// One abandonment check of `job`: the build cancelled once no attach
+    /// client listened for CANCEL_GRACE.
+    async fn tick(
+        &mut self,
+        job: &Job,
+        out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    ) -> Result<(), Box<Error>> {
+        if job.replay.has_subscribers().await {
+            self.abandoned_since = None;
+            return Ok(());
+        }
+        let since = self.abandoned_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > CANCEL_GRACE {
+            tracing::info!(id = job.id, "no attach client left; cancelling build");
+            job.unlist();
+            send(
+                out_tx,
+                hub_message::Msg::Cancel(CancelBuild {
+                    build_id: job.id.clone(),
+                    dedupe_key: job.key.clone(),
+                }),
+            )
+            .await?;
+            self.cancel_sent = true;
+        }
+        Ok(())
+    }
 }
 
 /// Drive one dispatched build to its verdict. A failed build is not an `Err`.
@@ -76,8 +113,7 @@ pub(super) async fn run_job(
 
     stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
 
-    let mut abandoned_since: Option<Instant> = None;
-    let mut cancel_sent = false;
+    let mut watch = Watch::default();
     // An interval, not a per-iteration sleep: a build that logs
     // continuously must not starve the abandonment check.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
@@ -89,24 +125,8 @@ pub(super) async fn run_job(
                 r?;
                 continue;
             }
-            _ = abandon_check.tick(), if !cancel_sent => {
-                if job.replay.has_subscribers().await {
-                    abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    job.unlist();
-                    send(
-                        out_tx,
-                        hub_message::Msg::Cancel(CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        }),
-                    )
-                    .await?;
-                    cancel_sent = true;
-                }
+            _ = abandon_check.tick(), if !watch.cancel_sent => {
+                watch.tick(job, out_tx).await.map_err(|e| *e)?;
                 continue;
             }
             m = recv(&mut in_rx) => m?,
