@@ -165,3 +165,19 @@ async fn a_wait_is_told_once_to_each_holding() -> Result<()> {
     assert_eq!(ids(&told(&mut rx).await), [LATER_ID], "told once");
     Ok(())
 }
+
+/// A wait that ends and starts again before its full session has room is
+/// told once: the note of the wait that ended is not sent.
+#[tokio::test(start_paused = true)]
+async fn a_wait_ended_and_begun_again_is_told_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tx, mut rx) = mpsc::channel(1);
+    let (ctx, build) = launched(dir.path(), &tx, "w").expect("a launched build");
+    tx.try_send(WorkerMessage::default()).expect("one place");
+    build.tell_waiting();
+    ctx.wait_for_agent(KEY, false);
+    ctx.wait_for_agent(KEY, true);
+    settle().await;
+    assert_eq!(rx.recv().await, Some(WorkerMessage::default()));
+    assert_eq!(ids(&told(&mut rx).await), [ID], "told once");
+}
