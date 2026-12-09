@@ -5,6 +5,7 @@
 //! one never waits. A batch whose commit fails is dropped and counted;
 //! a crash loses the rows handed over and not yet committed.
 
+use std::error;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::iter;
@@ -35,6 +36,9 @@ const VERSION: i64 = 2;
 
 /// How long the hub's stop waits for the writer's last commit.
 const STOP: Duration = Duration::from_secs(5);
+
+/// Why the record could not be read or taken.
+type Failed = Box<dyn error::Error + Send + Sync>;
 
 /// A build's result: the unix time the hub received it, in
 /// milliseconds, its system and derivation name, and what it used.
@@ -106,7 +110,7 @@ fn release(conn: Connection, lock: File) {
 /// were written: each run that succeeded, as `Used::learn` took it
 /// from its request and usage. None where the file holds nothing.
 /// Reads only: a file that is not this record is left as it is.
-fn fold(path: &Path) -> Result<Option<Used>> {
+fn fold(path: &Path) -> Result<Option<Used>, Failed> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let (entries, ours): (i64, i64) = conn.query_row(
@@ -119,9 +123,9 @@ fn fold(path: &Path) -> Result<Option<Used>> {
         (VERSION, _, 1) => {}
         (0, 0, _) => return Ok(None),
         _ => {
-            return Err(err_msg(format!(
+            return Err(Box::new(err_msg(format!(
                 "user_version {version} with {entries} schema entries is not a build record"
-            )));
+            ))));
         }
     }
     let used = Used::default();
@@ -153,7 +157,7 @@ fn fold(path: &Path) -> Result<Option<Used>> {
 /// None where another process holds the lock. A missing or empty file
 /// gets the table. Only once it folds is the file asked for WAL (a
 /// reader does not wait for the writer), with every commit synced.
-fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
+fn take(path: &Path) -> Result<Option<(Connection, File, Used)>, Failed> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
