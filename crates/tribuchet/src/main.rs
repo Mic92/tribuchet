@@ -205,6 +205,7 @@ fn run() -> Result<(), Error> {
                 uid_base,
             )
             .inspect_err(|e| kmsg_error(Path::new("/dev/kmsg"), e))
+            .map_err(|e| *e)
         }
     }
 }
@@ -229,8 +230,8 @@ fn agent_units_and_users(
     userdb: &Path,
     user_prefix: &str,
     uid_base: u32,
-) -> Result<(), Error> {
-    let units = agent_generator(worker_unit, template, n, dirs);
+) -> Result<(), Box<Error>> {
+    let units = agent_generator(worker_unit, template, n, dirs).map_err(Box::new);
     let users = agent_users(userdb, user_prefix, uid_base, n);
     units.and(users)
 }
@@ -238,7 +239,7 @@ fn agent_units_and_users(
 /// Each agent's own user and group, as systemd userdb drop-ins
 /// (resolved through nss-systemd). The uid follows from the name, the
 /// same at every start.
-fn agent_users(dir: &Path, prefix: &str, uid_base: u32, n: usize) -> Result<(), Error> {
+fn agent_users(dir: &Path, prefix: &str, uid_base: u32, n: usize) -> Result<(), Box<Error>> {
     fs::create_dir_all(dir).map_err(err_ctx(format!("mkdir {}", dir.display())))?;
     // record file -> its contents, and the link for lookups by id -> file
     let mut files = HashMap::new();
