@@ -127,6 +127,23 @@ fn run(row: &Row, problems: &mut Vec<String>) {
     limits(row.limits);
     let kills = oom_kills();
     let names = row.work.map(|w| format!("{}-{w}", row.name));
+    // Each build first alone, as a no-op (N): the hub admits a pair by
+    // the memory history expects, and both must fit the slice to co-run,
+    // the arbiter's subject. Their own keys, so learned, expect almost
+    // none, whatever another row taught their class. That relies on the
+    // no-op's peak (its shell's) not being 0: a run measured as 0 teaches
+    // nothing, which the check of each dispatch below catches.
+    for name in &names {
+        let usage = count(Node::Hub, "tribuchet-hub", "build usage");
+        succeed(
+            Node::Hub,
+            &format!(
+                "nix-build /etc/tt/pair.nix --argstr name {name} --argstr work N --no-out-link"
+            ),
+        );
+        let learned = more_than("tribuchet-hub", "build usage", usage);
+        wait_until_succeeds(Node::Hub, &learned, 120);
+    }
     let mut started = Vec::new();
     for (name, work) in names.iter().zip(row.work) {
         let before = count(Node::Worker, "tribuchet-worker", "builder started on agent");
@@ -187,6 +204,21 @@ fn run(row: &Row, problems: &mut Vec<String>) {
         silent == 0 || frozen > silent * 1000,
         "frozen past its silence",
     );
+    // Each build of the pair dispatched once, by its key's own runs.
+    for (id, _) in &started {
+        let lines = succeed(
+            Node::Hub,
+            &format!(
+                "{} | grep -F 'dispatching build id=\"{id}\"' || true",
+                journal("tribuchet-hub")
+            ),
+        );
+        let lines: Vec<&str> = lines.lines().collect();
+        problem(
+            lines.len() == 1 && lines[0].contains("learned=\"key\""),
+            "dispatched not once by its key's own runs (the no-op taught none)",
+        );
+    }
 }
 
 /// Each row, every problem reported at the end.

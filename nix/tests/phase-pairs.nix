@@ -20,6 +20,8 @@ let
     wait
   '';
   work = {
+    # nothing: each build's first run, alone (pairs.rs)
+    N = "true";
     # deadline: every CPU until stopped, within its 30 s timeout; 25 s of
     # running time
     K = "${hold} 29";
