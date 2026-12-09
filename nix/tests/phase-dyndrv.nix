@@ -64,7 +64,8 @@ in
             systems = config.services.tribuchet-hub.externalBuilders.systems;
             program = pkgs.writeShellScript "tt-attach" ''
               set -e
-              cp "$1" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
+              ${lib.getExe' pkgs.coreutils "cp"} "$1" \
+                "$(${lib.getExe' pkgs.coreutils "mktemp"} /var/lib/tt-buildjson/XXXXXX)"
               exec ${lib.getExe' tribuchet "tribuchet"} attach "$1" \
                 --socket ${config.services.tribuchet-hub.socketPath} --handoff-socket ${handoff}
             '';
