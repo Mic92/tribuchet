@@ -147,9 +147,10 @@ async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
         outputs: vec![unasked],
         ..Default::default()
     });
-    let builds = router.builds.lock().unwrap();
-    builds["j1"].inlet.0.send(result).unwrap();
-    drop(builds);
+    {
+        let builds = router.builds.lock().unwrap();
+        builds["j1"].inlet.0.send(result).unwrap();
+    }
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = session();
     let (adm, worker) = (Arc::default(), (0, "w1".to_owned()));
