@@ -24,6 +24,7 @@
 mod arbiter;
 mod canlocal;
 mod daemon;
+mod dyndrv;
 mod frozen;
 mod harness;
 mod limits;
