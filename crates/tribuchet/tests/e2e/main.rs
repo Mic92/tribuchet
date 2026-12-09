@@ -21,7 +21,9 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod frozen;
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -360,6 +362,12 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
 
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
