@@ -366,13 +366,9 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
-async fn worker_loop(
-    state: Arc<HubState>,
-    register: Register,
-    out_tx: mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: mpsc::Receiver<WorkerMessage>,
-) {
-    let caps = WorkerCaps {
+/// The capabilities a worker registered, connected now.
+fn caps_of(register: &Register) -> WorkerCaps {
+    WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
         systems: register
@@ -381,7 +377,16 @@ async fn worker_loop(
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
-    };
+    }
+}
+
+async fn worker_loop(
+    state: Arc<HubState>,
+    register: Register,
+    out_tx: mpsc::Sender<Result<HubMessage, Status>>,
+    in_rx: mpsc::Receiver<WorkerMessage>,
+) {
+    let caps = caps_of(&register);
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
     let (cores, memory) = (register.cores, register.build_memory);
