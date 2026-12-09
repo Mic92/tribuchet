@@ -166,9 +166,20 @@ fn take(path: &Path) -> Result<Option<(Connection, File, Used)>> {
         let schema = format!("BEGIN; {TABLE}; PRAGMA user_version = {VERSION}; COMMIT;");
         conn.execute_batch(&schema)?;
     }
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))
+}
+
+/// Switch `conn`'s file to WAL, or refuse it: SQLite answers the mode
+/// it keeps (an in-memory file keeps its own), and a record in another
+/// mode makes readers wait.
+fn wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(err_msg(format!("journal_mode {mode}, not WAL")));
+    }
+    Ok(())
 }
 
 /// Commit the rows `rx` brings, all those waiting in one transaction,

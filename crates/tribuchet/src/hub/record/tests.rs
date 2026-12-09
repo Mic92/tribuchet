@@ -164,6 +164,18 @@ fn a_record_that_is_missing_is_made_and_its_commits_are_synced() {
     assert_eq!(expected(&path, "hello-2.13"), 3000);
 }
 
+/// A file SQLite keeps in another journal mode is refused, not
+/// recorded to: an in-memory one stays "memory".
+#[test]
+fn a_file_sqlite_will_not_switch_to_wal_is_refused() {
+    let conn = Connection::open_in_memory().unwrap();
+    let refused = wal(&conn).unwrap_err().to_string();
+    assert!(
+        refused.contains("journal_mode memory, not WAL"),
+        "{refused}"
+    );
+}
+
 /// A count that SQLite's integer cannot hold is stored as the largest
 /// it can.
 #[test]
