@@ -347,6 +347,7 @@ in
 
       systemd.services = {
         "tribuchet-agent@" = workerUnits.agentServiceConfig;
+        "tribuchet-agent-user@" = workerUnits.agentUserServiceConfig;
         tribuchet-worker = workerUnits.workerServiceConfig // {
           restartTriggers = [ workerToml ];
         };
