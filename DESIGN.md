@@ -186,7 +186,14 @@ session's admission, what the build is taken to use and from which
 runs (its sources', its name's, a prefix's, its class's or a prior) and the
 worker's cores. It is appended to and never
 changed, and what the hub learned of builds' cores and memory is its fold, taken
-at start. It is not a source of truth for scheduling: a hub whose
+at start. A build's sources, the content-addressed inputs it consumes
+(Build flow, step 2), have runs of their own within its name: each
+run of a build with sources teaches them, as it teaches its name.
+Where one of their runs succeeded with running time, the build is
+taken to use their cores, running time and largest peak; else as
+without them, with no less memory than their largest peak, since a run
+that failed or was killed bounds what its build needs from below. The
+record is not a source of truth for scheduling: a hub whose
 record is unreadable or of another schema starts from nothing
 learned, as a hub without one, and does not write that file; one
 whose record another hub writes folds what it reads and records
