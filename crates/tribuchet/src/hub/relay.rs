@@ -9,14 +9,16 @@ pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tonic::Status;
 
+use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -36,19 +38,22 @@ pub(super) async fn send(
         .map_err(|_| err_msg("worker connection lost"))
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// Drive one dispatched build to its verdict on worker session `session`.
+/// A failed build is not an `Err`. `dispatch` gets what the worker said
+/// of the build's run, which settles a loss of the session (hub/losses.rs).
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    session: u64,
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
-    dispatched: &mut bool,
+    dispatch: &mut Dispatch,
 ) -> Result<()> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
-    *dispatched = true;
+    dispatch.sent = true;
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -73,6 +78,8 @@ pub(super) async fn run_job(
 
     let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;
+    // The worker's heartbeats when it said it holds the build already.
+    let mut resumed_after = None;
     // An interval, not a per-iteration sleep: a build that logs
     // continuously must not starve the abandonment check.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
@@ -84,7 +91,14 @@ pub(super) async fn run_job(
                 r?;
                 continue;
             }
-            _ = abandon_check.tick(), if !cancel_sent => {
+            _ = abandon_check.tick() => {
+                if resumed_after.is_some_and(|n| state.unlisted(session, &job.key, n)) {
+                    tracing::warn!(id = job.id, "the worker no longer lists the build it resumed");
+                    return Err(Error::Unlisted);
+                }
+                if cancel_sent {
+                    continue;
+                }
                 if job.replay.has_subscribers().await {
                     abandoned_since = None;
                 } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
@@ -108,14 +122,28 @@ pub(super) async fn run_job(
         };
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
-            worker_message::Msg::Resumed(_) => {
+            // restart). Its result arrives like any other. Its run may
+            // go on whatever happens to this session.
+            worker_message::Msg::Resumed(r) => {
+                let run = if r.finished {
+                    Run::Finished
+                } else {
+                    Run::Started
+                };
+                (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
+                resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+            }
+            worker_message::Msg::Started(_) => {
+                dispatch.reached = dispatch.reached.max(Run::Started);
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
+            worker_message::Msg::Need(n) => {
+                dispatch.staged = true;
+                staging.handle_need(n, out_tx).await?;
+            }
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -133,6 +161,8 @@ pub(super) async fn run_job(
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
+                // The run succeeded: a loss from here on is its delivery's.
+                dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
@@ -162,6 +192,7 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 
