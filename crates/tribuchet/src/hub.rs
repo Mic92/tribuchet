@@ -39,6 +39,7 @@ mod loss_tests;
 mod losses;
 mod metrics;
 mod placement;
+mod producer;
 mod record;
 mod relay;
 mod runs;
@@ -539,6 +540,12 @@ async fn supervise_job(
     // A worker that no longer lists a build it resumed lost it as much
     // as one whose session died, though the session lives on.
     let gone = matches!(err, Error::Unlisted);
+    if matches!(err, Error::Relayed) {
+        // A fresh run of a relayed producer: stopped before it staged.
+        cancel(&out_tx, &job).await;
+        let _ = producer::lost_relayed(&state, job, "staged afresh").await;
+        return;
+    }
     let err = chain(&err);
     let session_dead = gone || router.is_closed() || out_tx.is_closed();
     if session_dead && dispatch.sent {
@@ -569,18 +576,24 @@ async fn supervise_job(
     };
     // The session may still be up and hold a half-staged or running
     // build for this id. Cancel frees that slot.
+    cancel(&out_tx, &job).await;
+    if let Some(job) = give_up(&state, job, why, lost).await {
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+    }
+}
+
+/// Tell the worker to cancel `job`. A worker that does not hold the build
+/// ignores it; a gone session holds nothing to cancel.
+async fn cancel(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job) {
     let _ = send(
-        &out_tx,
+        out_tx,
         hub_message::Msg::Cancel(CancelBuild {
             build_id: job.id.clone(),
             dedupe_key: job.key.clone(),
         }),
     )
     .await;
-    if let Some(job) = give_up(&state, job, why, lost).await {
-        Metrics::inc(&state.metrics.requeued);
-        state.requeue(job).await;
-    }
 }
 
 #[cfg(test)]

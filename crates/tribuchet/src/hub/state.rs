@@ -13,6 +13,7 @@ use super::chunkcache::ChunkCache;
 use super::losses::Loss;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used};
+use super::producer;
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
@@ -307,6 +308,10 @@ impl HubState {
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
+                // A fresh take of a relayed producer: no fresh run.
+                let Some(job) = producer::lost_relayed(self, job, "taken afresh").await else {
+                    continue;
+                };
                 return Some(job);
             }
             tracing::info!(id = job.id, "dropping queued build: no client attached");
@@ -330,8 +335,10 @@ impl HubState {
 
     /// Put a job back in the queue after its worker session died,
     /// telling attach clients to drop any half-streamed output NARs
-    /// (the next attempt re-streams them from the start).
+    /// (the next attempt re-streams them from the start). A producer's
+    /// run is current no more.
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
+        job.replay.run_lost();
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay

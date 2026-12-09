@@ -14,6 +14,19 @@ use outputs::{deliver_outputs, parse_extras, verify_set};
 use staging::Staging;
 pub(super) use staging::WorkerSession;
 
+#[cfg(test)]
+pub(super) fn verify_set_for_test(
+    reported: Vec<String>,
+    requested: &BTreeMap<String, String>,
+) -> Result<()> {
+    let manifests = reported.into_iter().map(|store_path| Manifest {
+        store_path,
+        ..Default::default()
+    });
+    verify_set(manifests.collect(), requested).map(drop)
+}
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,9 +36,12 @@ use tonic::Status;
 
 use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
+use super::producer;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
+#[cfg(test)]
+use crate::proto::Manifest;
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -63,6 +79,7 @@ pub(super) async fn run_job(
     let run = state.runs.next();
     state.shadow.assigned(&run, &job.key, worker);
     dispatch.sent = true;
+    let token = producer::token(job);
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -82,6 +99,7 @@ pub(super) async fn run_job(
             timeout_secs: req.timeout_secs,
             max_silent_secs: req.max_silent_secs,
             run: Some(run),
+            handoff_token: token.clone(),
         }),
     )
     .await?;
@@ -146,16 +164,21 @@ pub(super) async fn run_job(
                 (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                producer::relay_ready(job, &token, false).await;
             }
             worker_message::Msg::Started(s) => {
                 dispatch.reached = dispatch.reached.max(Run::Started);
                 staging.summarize();
                 state.shadow.started(s.run.as_ref());
+                producer::relay_ready(job, &token, true).await;
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
             worker_message::Msg::Need(n) => {
+                if job.replay.relayed() {
+                    return Err(Error::Relayed);
+                }
                 if !dispatch.staged {
                     state.shadow.need(Some(&run));
                 }
@@ -188,7 +211,7 @@ pub(super) async fn run_job(
                 }
                 // The run succeeded: a loss from here on is its delivery's.
                 dispatch.reached = Run::Finished;
-                let outputs = verify_set(res.outputs, &job.req.outputs)?;
+                let outputs = verify_set(res.outputs, &producer::outputs(job))?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
                 let waiting = usize::from(job.replay.has_subscribers().await);
