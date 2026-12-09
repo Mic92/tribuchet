@@ -48,7 +48,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                 tracing::info!(id = build_id, "adopted finished build awaiting delivery");
                 let fin = FinishedBuild {
                     exit_code,
-                    usage,
+                    usage: *usage,
                     error,
                     outputs,
                     extras,
@@ -199,7 +199,7 @@ pub(super) enum BuildState {
         build_id: String,
         exit_code: i32,
         #[serde(default)]
-        usage: Usage,
+        usage: Box<Usage>,
         error: String,
         outputs: Vec<PackedOutput>,
         #[serde(default)]
@@ -260,7 +260,7 @@ mod tests {
         else {
             panic!("old finished state did not load");
         };
-        assert_eq!((exit_code, usage), (0, Usage::default()));
+        assert_eq!((exit_code, *usage), (0, Usage::default()));
     }
 
     #[test]
@@ -284,7 +284,7 @@ mod tests {
             dedupe_key: "k".into(),
             build_id: "b".into(),
             exit_code: 1,
-            usage: u.clone(),
+            usage: Box::new(u.clone()),
             error: String::new(),
             outputs: vec![],
             extras: vec![],
@@ -293,7 +293,7 @@ mod tests {
         let Ok(BuildState::Finished { usage, .. }) = serde_json::from_str(&json) else {
             panic!("finished state did not round trip");
         };
-        assert_eq!(usage, u);
+        assert_eq!(*usage, u);
         // A usage persisted before profiles has none.
         let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
         let old: Usage = serde_json::from_str(old).unwrap();

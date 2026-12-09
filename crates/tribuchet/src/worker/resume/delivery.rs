@@ -251,7 +251,7 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
         dedupe_key: key.to_string(),
         build_id: build_id.to_string(),
         exit_code: fin.exit_code,
-        usage: fin.usage.clone(),
+        usage: Box::new(fin.usage.clone()),
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
         extras: fin.extras.clone(),

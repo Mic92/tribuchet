@@ -110,6 +110,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         {
             Outcome::Done(code) => return Ok(code),
             Outcome::Retry(e) => {
+                let e = *e;
                 attempts += 1;
                 if attempts > RECONNECT_ATTEMPTS {
                     return Err(err_ctx("giving up reconnecting to the hub")(e));
@@ -128,7 +129,7 @@ enum Outcome {
     Done(i32),
     /// Transport-level failure: hub restarting or briefly unreachable.
     /// Build failures never take this path.
-    Retry(Error),
+    Retry(Box<Error>),
 }
 
 /// gRPC channel over the hub's local unix socket; tonic only knows
@@ -175,7 +176,7 @@ async fn attempt_build(
 ) -> Result<Outcome> {
     let channel = match hub {
         Ok(c) => c,
-        Err(e) => return Ok(Outcome::Retry(e)),
+        Err(e) => return Ok(Outcome::Retry(Box::new(e))),
     };
     let mut client = AttachHubClient::new(channel)
         .max_decoding_message_size(MAX_MSG_SIZE)
@@ -196,7 +197,7 @@ async fn attempt_build(
         }
         Ok(s) => s.into_inner(),
         Err(e) if retryable(&e) => {
-            return Ok(Outcome::Retry(err_ctx("submitting build")(e)));
+            return Ok(Outcome::Retry(Box::new(err_ctx("submitting build")(e))));
         }
         Err(e) => return Err(err_ctx("submitting build")(e)),
     };
@@ -213,13 +214,13 @@ async fn attempt_build(
             // away; clean up partial output trees and resubmit.
             Ok(None) => {
                 cleanup_unpackers(&mut unpackers).await;
-                return Ok(Outcome::Retry(err_msg(
+                return Ok(Outcome::Retry(Box::new(err_msg(
                     "hub closed event stream without a result",
-                )));
+                ))));
             }
             Err(e) if retryable(&e) => {
                 cleanup_unpackers(&mut unpackers).await;
-                return Ok(Outcome::Retry(err_ctx("event stream")(e)));
+                return Ok(Outcome::Retry(Box::new(err_ctx("event stream")(e))));
             }
             Err(e) => {
                 cleanup_unpackers(&mut unpackers).await;
