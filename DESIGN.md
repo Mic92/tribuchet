@@ -174,6 +174,18 @@ not write that file. One thread commits the rows (WAL, every commit
 synced); a batch whose commit fails is dropped and counted in
 `tribuchet_hub_record_dropped_rows_total`.
 
+The fold runs before the hub tells systemd it is ready. While it opens
+the record, the hub asks systemd, at once and then every 10 s, to
+extend its start timeout by 30 s (EXTEND_TIMEOUT_USEC), the later asks
+only if the fold has progressed since the last: a count its reading
+advances (SQLite's progress handler, every 1,000 VM steps). A long
+fold is not killed; one that hangs (a stuck filesystem, a syscall that
+never returns) stops being extended and is killed at the start
+timeout, or 30 to 40 s after its last progress if later. "build record
+folded" lists every worker's speed factor and the weight of its
+comparisons, and the dispatch line adds the worker's `speed` and
+`expect_secs_on`, the build's expected seconds there.
+
 The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
