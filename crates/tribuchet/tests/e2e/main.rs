@@ -24,6 +24,7 @@
 mod arbiter;
 mod frozen;
 mod harness;
+mod history;
 mod limits;
 
 use std::time::Instant;

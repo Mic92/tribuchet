@@ -231,7 +231,19 @@ async fn route_loop(
             .metrics
             .count_msg(relay::msg_name(&m), m.encoded_len());
         if let worker_message::Msg::RequestJob(r) = &m {
-            admission.lock().unwrap().declare(r);
+            let free = {
+                let mut a = admission.lock().unwrap();
+                a.declare(r);
+                a.free
+            };
+            // Several per build: debug.
+            tracing::debug!(
+                session = worker,
+                capacity = r.capacity,
+                assignments = r.assignments,
+                free,
+                "capacity declared"
+            );
             state.notify.notify_waiters();
             wake_all(&state.rooms);
             continue;

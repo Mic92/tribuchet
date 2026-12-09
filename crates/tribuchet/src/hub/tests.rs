@@ -1,3 +1,7 @@
+use std::env;
+use std::io;
+use std::process::Command;
+
 use super::*;
 
 mod placement;
@@ -271,4 +275,83 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
+}
+
+/// The DEBUG lines this thread emits while `capture`'s guard lives.
+#[derive(Clone, Default)]
+struct DebugLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for DebugLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl DebugLog {
+    fn capture(&self) -> tracing::dispatcher::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber))
+    }
+
+    fn lines(&self, needle: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        log.lines()
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Each declaration is logged with what the worker sent and what the
+/// hub has left of it once it took off the assignments in flight. Run
+/// alone in a process (the test below): a callsite caches the interest
+/// of the thread that registers it, so no other thread may reach first.
+#[tokio::test(start_paused = true)]
+#[ignore = "run alone, in its own process, by the test below"]
+async fn declarations_alone() {
+    let log = DebugLog::default();
+    let _guard = log.capture();
+    let mut s = session(queued(8), &[]).await;
+    s.to_hub.send(request_job(3, Some(0))).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 3);
+    // Counted as the first of the three arrived: two are in flight.
+    s.to_hub.send(request_job(2, Some(1))).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 0);
+    let lines = log.lines("capacity declared");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let declared = [
+        ["capacity=3", "assignments=0", "free=3"],
+        ["capacity=2", "assignments=1", "free=0"],
+    ];
+    for (line, fields) in lines.iter().zip(declared) {
+        assert!(
+            line.contains(" DEBUG ") && line.contains("session="),
+            "{line}"
+        );
+        for field in fields {
+            assert!(line.contains(field), "{field} missing from {line}");
+        }
+    }
+}
+
+/// `declarations_alone` in a process of its own, its only test thread.
+#[test]
+fn a_declaration_is_logged_with_what_is_left_of_it() {
+    let out = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "hub::tests::declarations_alone"])
+        .args(["--ignored", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{text}");
 }
