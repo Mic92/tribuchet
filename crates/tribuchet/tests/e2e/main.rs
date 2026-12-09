@@ -21,7 +21,10 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod frozen;
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -182,6 +185,28 @@ fn build_structured() {
 #[test]
 fn build_ca() {
     build_grep("/etc/tt/ca.nix", "ca-ok");
+}
+
+/// The hub asks its daemon which inputs the build consumed by content
+/// and logs the digest of their sorted paths as it learns the run.
+#[test]
+fn build_sources() {
+    build_grep("/etc/tt/sources.nix", "sources-ok");
+    let paths = succeed(
+        Node::Hub,
+        "nix-instantiate --eval --strict --json -E \
+         'let d = import /etc/tt/sources.nix; in [ d.text d.fixed.outPath ]' \
+         | tr -d '[]\"' | tr , '\\n' | LC_ALL=C sort",
+    );
+    let digest = succeed(
+        Node::Hub,
+        &format!("printf %s '{}' | sha256sum | cut -d' ' -f1", paths.trim()),
+    );
+    let read = format!(
+        "run learned by its content-addressed inputs.*{}",
+        digest.trim()
+    );
+    wait_journal(Node::Hub, "tribuchet-hub", &read, 30);
 }
 
 #[test]
@@ -361,6 +386,18 @@ fn lifecycle() {
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
 
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
+
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
     let out = succeed(
@@ -371,6 +408,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");
