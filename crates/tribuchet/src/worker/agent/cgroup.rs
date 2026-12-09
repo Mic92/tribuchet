@@ -58,7 +58,7 @@ fn hand_over(
     dir: &Path,
     owner_uid: u32,
     mut chown: impl FnMut(&Path, Option<u32>, Option<u32>) -> io::Result<()>,
-) -> Result<()> {
+) -> io::Result<()> {
     for f in ["", "cgroup.subtree_control", "cgroup.threads"] {
         chown(&dir.join(f), Some(owner_uid), None)?;
     }

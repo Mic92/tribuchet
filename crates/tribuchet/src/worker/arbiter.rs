@@ -143,7 +143,7 @@ impl Arbiter {
             .release()
             .to_string_lossy()
             .into_owned();
-        let counted = sample::require_frozen_time(&cgroup, &release);
+        let counted = sample::require_frozen_time(&cgroup, &release).map_err(|e| *e);
         let ncpus = thread::available_parallelism()
             .ok()
             .and_then(|n| u32::try_from(n.get()).ok())

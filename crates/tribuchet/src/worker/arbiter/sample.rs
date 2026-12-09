@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::errors::Error;
 use crate::errors::{Result, err_msg};
 use crate::worker::frozen::frozen_usec;
 
@@ -59,13 +60,13 @@ fn stat_state(stat: &str) -> Option<char> {
 /// arbiter relies on it to keep freezes out of a build's running time;
 /// without it that fails and nothing says so, so the arbiter is off on
 /// such a host instead.
-pub(super) fn require_frozen_time(proc_cgroup: &str, release: &str) -> Result<()> {
+pub(super) fn require_frozen_time(proc_cgroup: &str, release: &str) -> Result<(), Box<Error>> {
     counts_frozen_time(cgroup_path(proc_cgroup).as_deref(), release)
 }
 
 /// Whether `own`, a non-root cgroup, counts frozen time on kernel
 /// `release`; an error naming both if not.
-fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<()> {
+fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<(), Box<Error>> {
     if own.and_then(frozen_usec).is_some() {
         return Ok(());
     }
@@ -73,11 +74,11 @@ fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<()> {
         || "no cgroup v2 of its own".to_owned(),
         |cg| format!("none in {}", cg.join("cgroup.stat.local").display()),
     );
-    Err(err_msg(format!(
+    Err(Box::new(err_msg(format!(
         "the CPU arbiter needs Linux 6.18 or later, whose cgroups count their frozen time \
          (cgroup.stat.local frozen_usec); this kernel, {release}, does not ({place}). \
          Run the worker on Linux 6.18 or later for builds to be arbitrated"
-    )))
+    ))))
 }
 
 /// Whether cgroup.freeze asks for the cgroup to be frozen; None when it
