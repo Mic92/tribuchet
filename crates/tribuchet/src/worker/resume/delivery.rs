@@ -86,11 +86,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// (session::handle_cancel); an assignment voids that while the
     /// run's loop has not taken the flag (adopt_assignment).
     pub(in crate::worker) cancelled: bool,
-    /// It waits for a build agent (WorkerCtx::wait_for_agent).
-    pub(in crate::worker) waiting_for_agent: bool,
-    /// The number of its latest wait's start or end or takeover during a
-    /// wait, unique in the worker: a note is told for it only (tell_wait).
-    pub(in crate::worker) wait: u64,
+    /// While it waits for a build agent (WorkerCtx::wait_for_agent), the
+    /// number of the wait's start or of a takeover during it, unique in
+    /// the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: Option<u64>,
     /// The hub's name for this worker, from the latest assignment.
     pub(in crate::worker) worker_name: String,
 }
@@ -117,8 +116,7 @@ impl ResumableBuild {
                 dir,
                 log_tail: None,
                 cancelled: false,
-                waiting_for_agent: false,
-                wait: 0,
+                wait: None,
                 worker_name: String::new(),
             },
         );

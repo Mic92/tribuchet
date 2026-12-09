@@ -372,8 +372,7 @@ fn launch_build(
             // execute() streams the log live itself
             log_tail: None,
             cancelled: false,
-            waiting_for_agent: false,
-            wait: 0,
+            wait: None,
             worker_name: build.assignment.worker_name.clone(),
         },
     );

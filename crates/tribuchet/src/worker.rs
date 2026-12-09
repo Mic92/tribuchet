@@ -194,9 +194,9 @@ impl WorkerCtx {
                 // session before is not. Telling spawns a task: this runs
                 // in a tokio runtime.
                 e.worker_name.clone_from(&a.worker_name);
-                if e.waiting_for_agent {
-                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
-                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
+                if let Some(wait) = e.wait.as_mut() {
+                    *wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, *wait, out_tx);
                 }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),

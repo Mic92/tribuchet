@@ -171,15 +171,7 @@ impl ActiveBuild {
         }
 
         let log_done = Arc::new(atomic::AtomicBool::new(false));
-        let tailer = {
-            let tx = out_tx.clone();
-            let build_id = a.build_id.clone();
-            let log_done = log_done.clone();
-            let dir = self.dir.clone();
-            thread::spawn(move || {
-                tail_log(&dir, &build_id, &tx, || log_done.load(Ordering::Relaxed));
-            })
-        };
+        let tailer = self.tail(out_tx, &log_done);
         // From here a restarted worker can re-adopt the build from
         // its agent.
         let resume = ResumeState {
@@ -207,6 +199,21 @@ impl ActiveBuild {
         let _ = tailer.join();
         self.ctx.agents.release(socket);
         Ok(fin)
+    }
+
+    /// The thread that sends the build's log to `out_tx` until `log_done`.
+    fn tail(
+        &self,
+        out_tx: &mpsc::Sender<WorkerMessage>,
+        log_done: &Arc<atomic::AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        let tx = out_tx.clone();
+        let build_id = self.assignment.build_id.clone();
+        let log_done = log_done.clone();
+        let dir = self.dir.clone();
+        thread::spawn(move || {
+            tail_log(&dir, &build_id, &tx, || log_done.load(Ordering::Relaxed));
+        })
     }
 
     /// No agent is free or reachable: say so, here and to the client,

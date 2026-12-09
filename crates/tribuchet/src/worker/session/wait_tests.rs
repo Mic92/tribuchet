@@ -101,7 +101,7 @@ async fn a_wait_that_ended_tells_nobody() -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1);
     tx.try_send(WorkerMessage::default()).expect("one place");
     let build = launch(dir.path(), &tx)?;
-    bounded("the wait", until(&build.0, |e| e.waiting_for_agent)).await;
+    bounded("the wait", until(&build.0, |e| e.wait.is_some())).await;
     // The note's task, spawned with the wait, waits for room first.
     tokio::task::yield_now().await;
     build.cancel();

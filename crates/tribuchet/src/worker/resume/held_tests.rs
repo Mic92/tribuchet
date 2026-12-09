@@ -169,7 +169,7 @@ fn a_build_is_held_until_its_agent_answers() {
     assert_eq!((fin.exit_code, fin.error.as_str()), (7, ""));
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
     assert_eq!(ctx.free_slots(), 1);
-    let waiting = ctx.resumable.lock().unwrap()["k"].waiting_for_agent;
+    let waiting = ctx.resumable.lock().unwrap()["k"].wait.is_some();
     assert!(!waiting, "the build still waits for an agent");
 }
 
