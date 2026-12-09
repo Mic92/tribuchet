@@ -130,30 +130,29 @@ mod tests {
     /// name, not the agent's: the agent is set aside (and the rescan's
     /// probe returns it).
     #[test]
-    fn an_agent_that_is_a_symlink_of_another_name_is_set_aside() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn an_agent_that_is_a_symlink_of_another_name_is_set_aside() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let (bound, agent) = (dir.path().join("a.sock"), dir.path().join("1.sock"));
-        fs::write(&bound, "")?;
-        symlink(&bound, &agent)?;
+        fs::write(&bound, "").expect("socket file");
+        symlink(&bound, &agent).expect("symlink");
         let listed = bound.display();
         let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent.clone()])?;
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent.clone()]).expect("worker context");
         set_aside(&ctx, &table);
         assert_eq!(ctx.agents.down_sockets(), [agent], "symlinked agent kept");
-        Ok(())
     }
 
     /// An agent whose path holds a newline, which the table prints raw,
     /// so its line is split and no entry matches it: the agent is left
     /// to the build started on it, not set aside.
     #[test]
-    fn an_agent_whose_path_holds_a_newline_is_left_to_its_start() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn an_agent_whose_path_holds_a_newline_is_left_to_its_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let agent = dir.path().join("1\nx.sock");
-        fs::write(&agent, "")?;
+        fs::write(&agent, "").expect("socket file");
         let listed = agent.display();
         let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent])?;
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent]).expect("worker context");
         set_aside(&ctx, &table);
         let down = ctx.agents.down_sockets();
         assert_eq!(
@@ -161,6 +160,5 @@ mod tests {
             Vec::<PathBuf>::new(),
             "agent with a newline set aside"
         );
-        Ok(())
     }
 }
