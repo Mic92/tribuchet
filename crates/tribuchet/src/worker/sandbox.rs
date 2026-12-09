@@ -20,7 +20,6 @@ use std::io;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -32,12 +31,10 @@ use rustix::pipe::{PipeFlags, pipe_with};
 
 #[cfg(target_os = "linux")]
 use super::binfmt;
-#[cfg(target_os = "linux")]
 use crate::build_json;
 #[cfg(target_os = "linux")]
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-#[cfg(target_os = "linux")]
 use crate::proto::BuildAssignment;
 
 // On macOS only the fields the shared packing code reads are used;
@@ -150,11 +147,36 @@ pub struct PrepareOpts<'a> {
 /// its own env, structured attrs (in `build_dir`) and output path, as
 /// attach tells it (build_json::fixed_output); not by the assignment's
 /// `fixed_output`, which any peer of the hub's socket can set.
-#[cfg(target_os = "linux")]
 pub fn network(a: &BuildAssignment, build_dir: &Path) -> bool {
     let env = |name: &str| a.env.get(name).map(String::as_str);
     let attrs = build_json::read_attrs(build_dir, a.env.contains_key("NIX_ATTRS_JSON_FILE"));
     build_json::fixed_output(&a.store_dir, &a.outputs, env, attrs.as_ref()) == Some(true)
+}
+
+/// Whether the build `a` has network ([`network`]), refused where the
+/// worker cannot give it a network of its own (`isolates`): on Linux
+/// without /dev/net/tun it would run in the host's, and a macOS worker
+/// has none to give.
+pub fn network_of(a: &BuildAssignment, build_dir: &Path, isolates: bool) -> Result<bool, Error> {
+    let network = network(a, build_dir);
+    if network && !isolates {
+        return Err(Error::NoOwnNetwork);
+    }
+    Ok(network)
+}
+
+/// Whether a macOS worker packs the build's existing outputs (`reuse`)
+/// instead of running it, once it takes the build at all
+/// ([`network_of`]): reused outputs are no way past the refusal.
+#[cfg(any(target_os = "macos", test))]
+pub fn reused(
+    a: &BuildAssignment,
+    build_dir: &Path,
+    isolates: bool,
+    reuse: bool,
+) -> Result<bool, Error> {
+    network_of(a, build_dir, isolates)?;
+    Ok(reuse)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,7 +196,6 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[error("no binfmt magic known for system {0}")]
     UnknownBinfmt(String),
-    #[cfg(target_os = "linux")]
     #[error("refusing a build with network: this worker cannot give it a network of its own")]
     NoOwnNetwork,
 }
@@ -196,12 +217,7 @@ pub fn prepare(
 ) -> Result<SandboxSpec, Error> {
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
-    let network = network(a, &build_dir);
-    // Network only in a network of its own: without /dev/net/tun this
-    // worker has none to give, and would run it in the host's.
-    if network && !opts.net_isolation {
-        return Err(Error::NoOwnNetwork);
-    }
+    let network = network_of(a, &build_dir, opts.net_isolation)?;
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
@@ -405,6 +421,30 @@ mod tests {
             .map(|spec| (spec.network, spec.net_isolation))
             .map_err(|e| e.to_string());
         assert_eq!(plain, Ok((false, false)), "a build without network");
+        Ok(())
+    }
+
+    /// A worker that cannot give a build a network of its own (every
+    /// macOS one) refuses a fixed-output build, its outputs reused or
+    /// not, and takes one the hub only calls so.
+    #[test]
+    fn a_build_with_network_is_refused_without_one_of_its_own() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let (fod, claimed) = (build(false, SRI), build(true, INPUT_ADDRESSED));
+        let refused =
+            "refusing a build with network: this worker cannot give it a network of its own";
+        for reuse in [false, true] {
+            let got = reused(&fod, dir.path(), false, reuse).map_err(|e| e.to_string());
+            assert_eq!(got, Err(refused.to_owned()), "reuse {reuse}");
+            assert_eq!(reused(&fod, dir.path(), true, reuse).ok(), Some(reuse));
+            assert_eq!(reused(&claimed, dir.path(), false, reuse).ok(), Some(reuse));
+        }
         Ok(())
     }
 
