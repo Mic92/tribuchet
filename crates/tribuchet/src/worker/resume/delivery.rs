@@ -72,6 +72,9 @@ pub(in crate::worker) struct ResumableBuild {
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
     pub(in crate::worker) delivering: bool,
+    /// Build id of an assignment that asked for the result while a
+    /// delivery was in flight; that delivery serves it when it ends.
+    pub(in crate::worker) asked_by: Option<String>,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -96,6 +99,7 @@ impl ResumableBuild {
                 out_tx: None,
                 finished,
                 delivering: false,
+                asked_by: None,
                 dir,
                 log_tail: None,
             },
@@ -408,14 +412,16 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
 
 /// Deliver `key`'s finished result if there is one and no other
 /// delivery is running, over the session that issued its latest
-/// assignment. The build is kept until the hub acknowledges the
-/// result; a failed or unacknowledged delivery is retried on the next
-/// assignment of the same key.
+/// assignment. An assignment that asks while a delivery is running is
+/// served by that delivery when it ends. The build is kept until the
+/// hub acknowledges the result; a failed or unacknowledged delivery is
+/// retried on the next assignment of the same key.
 pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
-    let (build_id, out_tx, fin, log_tail) = {
+    let (mut build_id, mut out_tx, fin, mut log_tail) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
         if e.delivering {
+            e.asked_by = Some(e.build_id.clone());
             return;
         }
         let (Some(fin), Some(out_tx)) = (e.finished.clone(), e.out_tx.clone()) else {
@@ -424,26 +430,43 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
         e.delivering = true;
         (e.build_id.clone(), out_tx, fin, e.log_tail.take())
     };
-    // Flush any log replay first so the result arrives after the log.
-    if let Some(t) = log_tail {
-        t.stop();
-    }
-    let result = deliver(&fin, &build_id, &out_tx);
-    let mut map = ctx.resumable.lock().unwrap();
-    // The ack may already have removed the entry; nothing to update then.
-    if let Some(entry) = map.get_mut(key) {
-        entry.delivering = false;
-    }
-    match result {
-        Ok(()) => {
-            tracing::info!(id = build_id, "build result sent, awaiting chunk request");
+    loop {
+        // Flush any log replay first so the result arrives after the log.
+        if let Some(t) = log_tail {
+            t.stop();
         }
-        Err(e) => {
-            tracing::warn!(
-                id = build_id,
-                "result delivery failed, keeping for resume: {}",
-                chain(&e)
-            );
+        let result = deliver(&fin, &build_id, &out_tx);
+        let mut map = ctx.resumable.lock().unwrap();
+        // The ack may already have removed the entry; nothing to update then.
+        let next = map.get_mut(key).and_then(|e| {
+            e.delivering = false;
+            // A new run of the key may have taken the entry's place; its
+            // requests are for its own deliveries.
+            if !e.finished.as_ref().is_some_and(|f| Arc::ptr_eq(f, &fin)) {
+                return None;
+            }
+            let id = e.asked_by.take()?;
+            // Only the latest assignment is served, and none twice.
+            if id != e.build_id || id == build_id {
+                return None;
+            }
+            let out_tx = e.out_tx.clone()?;
+            e.delivering = true;
+            Some((id, out_tx, e.log_tail.take()))
+        });
+        match result {
+            Ok(()) => {
+                tracing::info!(id = build_id, "build result sent, awaiting chunk request");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    id = build_id,
+                    "result delivery failed, keeping for resume: {}",
+                    chain(&e)
+                );
+            }
         }
+        let Some(next) = next else { return };
+        (build_id, out_tx, log_tail) = next;
     }
 }
