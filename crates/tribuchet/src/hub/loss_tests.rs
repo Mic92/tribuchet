@@ -561,20 +561,14 @@ async fn unlisted(finished: bool, cancelled: bool) -> ([(u32, u32); 2], bool) {
     ([lost.expect("not queued"), after], marked)
 }
 
-/// A worker that resumed a build and later leaves its key out of a
-/// heartbeat no longer has it: the build is requeued at once, though the
-/// session lives on, and the next dispatch starts it over. A started run
-/// so ended is a genuine loss that marks its key lost, a finished one's
-/// result lost in transport and no mark, each counted once. Before a
-/// heartbeat after the Resumed, and while heartbeats list it, taken by
-/// key again or not, nothing changes. A build cancelled when its client
-/// left is requeued too.
+/// A worker that resumed a build and then leaves its key out of a
+/// heartbeat no longer has it: the build is requeued and started over. A
+/// started or cancelled run so ended is a genuine loss that marks its key
+/// lost; a finished one's result is lost in transport, unmarked.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
-    let unfinished = unlisted(false, false).await;
-    assert_eq!(unfinished, ([(1, 0); 2], true), "unfinished run");
-    let finished = unlisted(true, false).await;
-    assert_eq!(finished, ([(0, 1); 2], false), "finished run");
-    let cancelled = unlisted(false, true).await;
-    assert_eq!(cancelled, ([(1, 0); 2], true), "cancelled");
+    let (genuine, transport) = (([(1, 0); 2], true), ([(0, 1); 2], false));
+    assert_eq!(unlisted(false, false).await, genuine, "unfinished run");
+    assert_eq!(unlisted(true, false).await, transport, "finished run");
+    assert_eq!(unlisted(false, true).await, genuine, "cancelled");
 }
