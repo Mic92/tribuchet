@@ -355,6 +355,10 @@ measured as it stands.
   The next oldest then leads. A build started later never leads over
   an older parallel one, so the wait can reach that timeout once for
   each older parallel build, and nothing but these limits bounds it.
+* A producer's attach reads no hub event while it fetches a run's
+  listener. A fetch that comes before the agent started the builder
+  waits on the worker until the listener arrives or the run ends, a wait
+  bounded by the worker's progress, not by a deadline of its own.
 * A freeze still counts against wall-clock timers the worker does not
   own. A build's own (test drivers, watchdogs): one whose tests time
   out by the wall clock fails if it is frozen longer than their slack.
@@ -394,3 +398,53 @@ launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
 unprivileged `_tribuchet` user.
+
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`: its builder gets
+a socket to the client's store (`NIX_REMOTE`), through which it adds
+objects and submits its outputs while it runs. Under Tribuchet its
+builder runs on a worker, and attach carries each connection on that
+socket to the client's.
+
+* **Sole judge.** The client's Nix judges every operation a producer
+  makes; Tribuchet carries each connection's bytes unchanged, in order,
+  both ways, and parses none.
+* **A connection each.** attach splices each accepted connection to
+  one of its own to the client's socket, by a task of its own, both
+  ways, half-close as half-close: a stalled connection delays no other.
+* **Client socket.** build.json's tmpDir (topTmpDir/build) joined
+  with `NIX_REMOTE`'s basename; never a constant.
+* **No outputs.** A producer's run returns no scratch outputs: what it
+  builds it submits to the client's Nix.
+* **Gate.** Before a run's first byte reaches the client, attach sends
+  RelayStarted naming a handoff token of the run it holds and waits for
+  the hub's acknowledgement naming it, or for the run's end (a worker's
+  exit code), after which no fresh run follows.
+* **Attach exits last.** At a worker's exit code, attach splices each
+  connection still queued on the listener and exits once every splice
+  ended, since Nix checks the submissions once attach exits. At the
+  hub's decline (222) the run was lost and may still run: attach aborts
+  its splices instead, so nothing of it reaches the client after.
+* **Identity includes the client.** A producer's request carries
+  `attach_id`, 16 random bytes per attach process kept across its
+  reconnects, which is in the dedupe key (`relay_started` and canLocal
+  are not): an attach reconnecting rejoins its own run, another goal
+  never joins it. A producer's request without one is refused.
+* **Fetching the listener.** A listener attach fails to fetch is a loss
+  of the run, not a failure: attach goes on. RelayReady{fresh} of
+  another run makes attach close the listener it holds, abort its
+  splices and close its gate (none carried a byte: a fresh run follows
+  only a loss before any acknowledgement); one naming a token of the
+  run held changes nothing.
+* **Routing.** Where attach has no handoff socket (`--handoff-socket`),
+  it declines a producer (222) whose Nix can build it or does not say.
+  A producer placed on another worker is never fetched: attach is
+  refused, "no such run on the local worker", and the run's handoff
+  expires. A worker advertising `builder-rpc-v0` is not gated on its
+  hub's version: on the hub's host both come from one configuration,
+  so one predating producers meets an advertising worker only within a
+  switch.
+* **A client that cannot build it.** attach refuses, before submitting
+  anything, a producer whose build.json says `canBuildLocally: false`:
+  once its run reached that Nix, a lost run could only fail the build.
