@@ -102,6 +102,17 @@ pub struct SandboxSpec {
     pub deny_read: Vec<PathBuf>,
 }
 
+impl SandboxSpec {
+    /// Why a build with this spec may not run, if it may not: with the
+    /// host's nix-daemon socket bound in (recursive Nix, which workers no
+    /// longer serve). No spec this worker sends has it.
+    pub fn unconfined(&self) -> Option<&'static str> {
+        (self.binds_ro.iter())
+            .any(|(_, to)| to.starts_with("/nix/var/nix/daemon-socket"))
+            .then_some("with the host's nix-daemon socket")
+    }
+}
+
 /// Host path where the builder's output for `scratch` lands.
 pub fn output_host_path(spec: &SandboxSpec, scratch: &str) -> PathBuf {
     if cfg!(target_os = "linux") {
@@ -286,6 +297,25 @@ mod tests {
             build_dir: dir.join("top/build"),
             ..SandboxSpec::default()
         }
+    }
+
+    /// The setup stage refuses a spec with the host's nix-daemon socket
+    /// before it enters any namespace; a store path is no such bind.
+    #[test]
+    fn the_setup_stage_refuses_an_unconfined_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = |bind: &str| SandboxSpec {
+            binds_ro: vec![(PathBuf::from("/x"), PathBuf::from(bind))],
+            ..test_spec(dir.path())
+        };
+        assert_eq!(spec("/nix/store/x").unconfined(), None);
+        let status = fs::File::create(dir.path().join("status")).unwrap();
+        let socket = spec("/nix/var/nix/daemon-socket/socket");
+        let err = platform::stage::enter_and_exec(&socket, &status).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "refusing a build with the host's nix-daemon socket"
+        );
     }
 
     /// The derivation env is client-controlled (LD_PRELOAD, …) and must
