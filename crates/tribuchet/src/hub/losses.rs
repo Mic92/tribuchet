@@ -104,6 +104,10 @@ pub(super) async fn lost(
     let run = dispatch.run(before);
     // Its worker says it no longer has the started run: it ended.
     let ended = gone && run == Run::Started;
+    if ended {
+        // With no known cause: its key runs alone from now on.
+        state.lost.mark(&job.key);
+    }
     // A run started here may go on, or ended without an outcome: the
     // next dispatch settles which.
     let pending = run == Run::Started && dispatch.reached == Run::Started && !dispatch.resumed;
