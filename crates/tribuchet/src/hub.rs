@@ -128,7 +128,8 @@ impl Drop for CapsGuard {
 
 /// A dispatched build's place in the session.
 struct Route {
-    /// None once the session closed.
+    key: String,
+    /// None once the session closed or the worker lost the build.
     tx: Option<mpsc::Sender<worker_message::Msg>>,
     since: Instant,
     /// The worker sent more than a Need: the build has run or has ended.
@@ -145,22 +146,30 @@ struct Router {
 }
 
 impl Router {
-    fn register(&self, build_id: &str) -> mpsc::Receiver<worker_message::Msg> {
+    fn register(&self, job: &Job) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
         let route = Route {
+            key: job.key.clone(),
             tx: Some(tx),
             since: Instant::now(),
             started: false,
         };
-        self.builds
-            .lock()
-            .unwrap()
-            .insert(build_id.to_string(), route);
+        self.builds.lock().unwrap().insert(job.id.clone(), route);
         rx
     }
 
     fn unregister(&self, build_id: &str) -> Option<Route> {
         self.builds.lock().unwrap().remove(build_id)
+    }
+
+    /// The worker holds the builds `keys`, and no others: one that
+    /// started and is not among them will never have a result.
+    fn holds(&self, keys: &HashSet<String>) {
+        for (id, r) in self.builds.lock().unwrap().iter_mut() {
+            if r.started && !keys.contains(&r.key) && r.tx.take().is_some() {
+                tracing::warn!(id, "worker no longer holds the build");
+            }
+        }
     }
 
     fn close_all(&self) {
@@ -225,8 +234,9 @@ async fn route_loop(
             if let Some(held) = state.held.lock().unwrap().get_mut(&worker)
                 && !router.is_closed()
             {
-                *held = keys;
+                held.clone_from(&keys);
             }
+            router.holds(&keys);
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
@@ -389,7 +399,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id);
+        let in_rx = router.register(&job);
         tokio::spawn(supervise_job(
             state.clone(),
             worker_id,
@@ -425,7 +435,8 @@ async fn supervise_job(
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
-    let started = router.unregister(&job.id).is_some_and(|r| r.started);
+    let route = router.unregister(&job.id);
+    let started = route.as_ref().is_some_and(|r| r.started);
     // run_job counts the build verdict, and unlists a build nobody waits
     // for. Only session/hub-side errors reach the branches below.
     let listed = job.listing.lock().unwrap().is_some();
@@ -440,9 +451,10 @@ async fn supervise_job(
     // assignment is a build verdict: requeue so this worker (by dedupe
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
+    let gone = route.is_some_and(|r| r.tx.is_none());
     // take_job counts the run as lost if the worker does not resume it.
-    job.lost |= session_dead && started;
-    if session_dead || (!dispatched && job.attempts < MAX_JOB_ATTEMPTS) {
+    job.lost |= (session_dead || gone) && started;
+    if session_dead || gone || (!dispatched && job.attempts < MAX_JOB_ATTEMPTS) {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         if session_dead {
@@ -456,7 +468,7 @@ async fn supervise_job(
                 // A worker without Started only lists the build.
                 job.lost |= held.contains(&job.key);
             }
-        } else {
+        } else if !gone {
             job.attempts += 1;
         }
         state.requeue(job).await;
