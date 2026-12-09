@@ -387,11 +387,11 @@ async fn taken(state: &Arc<HubState>, how: Take) -> Option<(Job, CapsGuard)> {
     Some((job, worker))
 }
 
-/// The queued build, taken as `last` after dispatches taken and lost as
+/// The queued build, taken as `next` after dispatches taken and lost as
 /// `lost`: its genuine losses, losses in transport and whether a loss is
 /// pending; or, once it is no longer handed out, what its client was
 /// told last.
-async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bool), String> {
+async fn after_losses(lost: &[(Take, Said)], next: Take) -> Result<(u32, u32, bool), String> {
     let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
     let mut job = job(Arc::default());
     job.req.outputs = [("out".to_owned(), OUT.to_owned())].into();
@@ -404,7 +404,7 @@ async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bo
         let session = (worker.id, worker.caps.name.clone());
         lose_as(&state, job, said(s), session).await;
     }
-    if let Some((job, _)) = taken(&state, last).await {
+    if let Some((job, _)) = taken(&state, next).await {
         return Ok((job.attempts, job.transport_losses, job.loss.is_some()));
     }
     let mut told = None;

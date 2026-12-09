@@ -109,29 +109,19 @@ pub(super) async fn run_job(
             }
             m = recv(&mut in_rx) => m?,
         };
+        dispatch.heard(&m);
         match m {
             // The worker already holds this build (it survived a hub
             // restart). Its result arrives like any other. Its run may
             // go on whatever happens to this session.
-            worker_message::Msg::Resumed(r) => {
-                let run = if r.finished {
-                    Run::Finished
-                } else {
-                    Run::Started
-                };
-                (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
+            worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
             }
-            worker_message::Msg::Started(_) => {
-                dispatch.reached = dispatch.reached.max(Run::Started);
-            }
+            worker_message::Msg::Started(_) => {}
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => {
-                dispatch.staged = true;
-                staging.handle_need(n, out_tx).await?;
-            }
+            worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
