@@ -378,7 +378,10 @@ mod tests {
 
     use super::*;
     use crate::hub::state::{Job, Replay, WorkerCaps};
+    use crate::hub::worker_loop;
     use crate::proto::BuildRequest;
+    use crate::proto::Register;
+    use crate::proto::worker_message::Msg;
 
     #[test]
     fn worker_messages_are_counted_by_variant() {
@@ -447,6 +450,26 @@ mod tests {
         assert_eq!(get(), Some(1));
         drop(b);
         assert_eq!(get(), Some(0));
+    }
+
+    /// The Register that opens a session is a message from a worker,
+    /// counted with its encoded size like every later one.
+    #[tokio::test]
+    async fn the_register_of_a_session_is_counted() {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let (out_tx, _from_hub) = tokio::sync::mpsc::channel(1);
+        let (to_hub, in_rx) = tokio::sync::mpsc::channel(1);
+        // The worker's stream has ended: the session ends at once.
+        drop(to_hub);
+        let register = Register::default();
+        let first = Msg::Register(register.clone());
+        worker_loop(state.clone(), register, out_tx, in_rx).await;
+        let out = render(&state).await;
+        let line = "tribuchet_worker_messages_total{type=\"Register\"} 1";
+        assert!(out.lines().any(|x| x == line), "{out}");
+        let bytes = first.encoded_len();
+        let line = format!("tribuchet_worker_message_bytes_total{{type=\"Register\"}} {bytes}");
+        assert!(bytes > 0 && out.lines().any(|x| x == line), "{out}");
     }
 
     #[tokio::test]
