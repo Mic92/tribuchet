@@ -16,6 +16,7 @@ use tonic::Status;
 
 use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
+use crate::errors::Error;
 use crate::errors::{Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
@@ -49,8 +50,9 @@ pub(super) async fn run_job(
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
     *dispatched = true;
-    send(
+    send_assignment(
         out_tx,
+        &mut in_rx,
         hub_message::Msg::Assignment(BuildAssignment {
             build_id: job.id.clone(),
             system: req.system.clone(),
@@ -67,7 +69,8 @@ pub(super) async fn run_job(
             local_networking: req.local_networking,
         }),
     )
-    .await?;
+    .await
+    .map_err(|e| *e)?;
 
     stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
 
@@ -174,6 +177,22 @@ pub(super) async fn recv(
         .recv()
         .await
         .ok_or_else(|| err_msg("worker disconnected or went silent"))
+}
+
+/// Send a build its assignment. The worker may never make room for
+/// it. Until it has the assignment it sends nothing for the build, so
+/// `in_rx` only closes: the session is over, and the wait ends with
+/// that error. Room comes first, whatever `in_rx` holds.
+async fn send_assignment(
+    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
+    assignment: hub_message::Msg,
+) -> Result<(), Box<Error>> {
+    tokio::select! {
+        biased;
+        r = send(out_tx, assignment) => r.map_err(Box::new),
+        Err(e) = recv(in_rx) => Err(Box::new(e)),
+    }
 }
 
 async fn finish_relay(
