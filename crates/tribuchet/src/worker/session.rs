@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::build::{ActiveBuild, StagingStatus, Wake, validate_assignment};
@@ -56,7 +55,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         .max_decoding_message_size(MAX_MSG_SIZE)
         .max_encoding_message_size(MAX_MSG_SIZE);
 
-    let (out_tx, out_rx) = mpsc::channel::<WorkerMessage>(64);
+    let (out_tx, out) = chunkio::outbound();
     // Register must be the first message the hub reads; it fits in the
     // channel buffer, so queue it before the stream is consumed.
     out_tx
@@ -68,10 +67,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         })))
         .await?;
 
-    let mut inbound = client
-        .session(ReceiverStream::new(out_rx))
-        .await?
-        .into_inner();
+    let mut inbound = client.session(out).await?.into_inner();
     tracing::info!(hub = opts.hub, systems = ?opts.systems, "connected to hub");
     sd::notify_status(CONNECTED_STATUS);
 
