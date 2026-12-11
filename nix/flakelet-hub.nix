@@ -74,7 +74,8 @@
           config-dir = configDir;
         }
         # Dynamic external-builders: the hub rewrites the host's nix.conf
-        # fragment as workers come and go. The attach program lives in this
+        # fragment as workers come and go (a departed worker's systems stay
+        # for worker-grace-secs). The attach program lives in this
         # flakelet's closure, so generations keep it gc-rooted.
         // lib.optionalAttrs (options.nixConfigPath != null) {
           nix-config = {
