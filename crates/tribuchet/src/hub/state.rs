@@ -18,6 +18,7 @@ use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
 
+use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
@@ -94,6 +95,9 @@ pub(super) struct HubState {
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker name -> dedupe key -> the build last dispatched to that
+    /// worker under the key (strays)
+    pub(super) ran: StdMutex<HashMap<String, HashMap<String, Run>>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -184,6 +188,7 @@ impl HubState {
             started_at: Instant::now(),
             departed: StdMutex::default(),
             held: StdMutex::default(),
+            ran: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
