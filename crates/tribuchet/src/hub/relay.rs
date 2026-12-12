@@ -15,11 +15,12 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::metrics::Metrics;
+use super::naming::{drv_name, named_output};
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildRequest, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck,
+    attach_event, hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -119,16 +120,7 @@ pub(super) async fn run_job(
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
-                    tracing::info!(
-                        id = job.id,
-                        key = job.key,
-                        exit_code = res.exit_code,
-                        wall_ms = u.wall_ms,
-                        cpu_usec = u.cpu_usec,
-                        peak_memory_bytes = u.peak_memory_bytes,
-                        oom_killed = u.oom_killed,
-                        "build usage"
-                    );
+                    log_usage(job, &sess.worker, res.exit_code, u);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
@@ -219,6 +211,29 @@ async fn publish_worker_failure(
     Ok(())
 }
 
+/// The scratch path of the output a build is known by: `out`, else the
+/// first by name. Neither `id` nor `key` joins a usage line to a
+/// derivation; this path does.
+fn out_path(req: &BuildRequest) -> &str {
+    named_output(req).map_or("", |(_, path)| path.as_str())
+}
+
+fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
+    tracing::info!(
+        id = job.id,
+        key = job.key,
+        drv = drv_name(&job.req).unwrap_or_default(),
+        out_path = out_path(&job.req),
+        worker,
+        exit_code,
+        wall_ms = u.wall_ms,
+        cpu_usec = u.cpu_usec,
+        peak_memory_bytes = u.peak_memory_bytes,
+        oom_killed = u.oom_killed,
+        "build usage"
+    );
+}
+
 /// Tell the worker its result (and all output NARs) arrived intact,
 /// so it can stop keeping the build for redelivery. Best effort: a
 /// lost ack only means the worker holds the build dir until its TTL.
@@ -231,4 +246,137 @@ async fn ack_result(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job
         }),
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::Mutex;
+
+    use tracing::subscriber::DefaultGuard;
+
+    use super::*;
+    use crate::hub::worker_loop;
+    use crate::proto::{Register, WorkerMessage};
+
+    /// What a subscriber wrote.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Written {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl io::Write for Written {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A build with these outputs.
+    fn job(outputs: &[(&str, &str)]) -> Job {
+        Job {
+            id: "j".into(),
+            key: "k".into(),
+            req: BuildRequest {
+                outputs: outputs
+                    .iter()
+                    .map(|(o, p)| ((*o).to_owned(), (*p).to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+            tmp_dir_pack: Arc::new(Vec::new()),
+            features: vec![],
+            replay: Arc::new(Replay::default()),
+            listing: Mutex::default(),
+            attempts: 0,
+            queued_at: Instant::now(),
+        }
+    }
+
+    /// What this thread logs while the guard lives.
+    fn capture() -> (Written, DefaultGuard) {
+        let written = Written::default();
+        let sink = written.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (written, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// The usage line of a build with these outputs.
+    fn usage_line(outputs: &[(&str, &str)]) -> String {
+        let (written, _guard) = capture();
+        log_usage(&job(outputs), "", 0, &BuildUsage::default());
+        written.text()
+    }
+
+    /// The name is the session's, as in the `dispatching build` line. The
+    /// worker holds the build's key, so the hub assigns it unasked.
+    #[tokio::test]
+    async fn the_usage_line_names_the_worker_that_ran_the_build() {
+        let (written, _guard) = capture();
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let job = job(&[]);
+        let mut client = job.replay.subscribe().await;
+        let register = Register {
+            worker_name: "w1".into(),
+            resumable_keys: vec![job.key.clone()],
+            ..Default::default()
+        };
+        state.queue.lock().await.push_back(job);
+        let (out_tx, mut from_hub) = mpsc::channel(64);
+        let (to_hub, in_rx) = mpsc::channel(64);
+        tokio::spawn(worker_loop(state, register, out_tx, in_rx));
+        let assigned = from_hub.recv().await.expect("the session ended");
+        let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {
+            panic!("the hub's first message is not the assignment");
+        };
+        let result = BuildResult {
+            build_id: a.build_id,
+            exit_code: 1,
+            usage: Some(BuildUsage::default()),
+            ..Default::default()
+        };
+        let msg = Some(worker_message::Msg::Result(result));
+        to_hub.send(WorkerMessage { msg }).await.unwrap();
+        // The hub closes the client's stream when the build has ended.
+        while client.recv().await.is_some() {}
+        let log = written.text();
+        let usage = log.lines().find(|l| l.contains("build usage"));
+        assert!(
+            usage.is_some_and(|l| l.contains(r#"worker="w1" "#)),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn the_usage_line_names_the_output_path() {
+        let line = usage_line(&[("dev", "/nix/store/h-x-dev"), ("out", "/nix/store/h-x")]);
+        assert!(line.contains(r#"out_path="/nix/store/h-x" "#), "{line}");
+        let line = usage_line(&[("lib", "/nix/store/h-x-lib"), ("dev", "/nix/store/h-x-dev")]);
+        assert!(line.contains(r#"out_path="/nix/store/h-x-dev" "#), "{line}");
+        let line = usage_line(&[]);
+        assert!(line.contains(r#"out_path="" "#), "{line}");
+    }
+
+    #[test]
+    fn the_usage_line_names_the_derivation() {
+        let out = "/nix/store/00000000000000000000000000000000-hello-2.12";
+        let dev = "/nix/store/00000000000000000000000000000000-hello-2.12-dev";
+        let line = usage_line(&[("dev", dev), ("out", out)]);
+        assert!(line.contains(r#"drv="hello-2.12" "#), "{line}");
+        let line = usage_line(&[("dev", dev)]);
+        assert!(line.contains(r#"drv="hello-2.12" "#), "{line}");
+        let line = usage_line(&[]);
+        assert!(line.contains(r#"drv="" "#), "{line}");
+    }
 }
