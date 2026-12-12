@@ -16,7 +16,9 @@ use tokio::sync::mpsc;
 
 use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
 use crate::errors::chain;
-use crate::errors::{Result, err_ctx, err_msg};
+#[cfg(target_os = "macos")]
+use crate::errors::err_msg;
+use crate::errors::{Result, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
@@ -37,7 +39,7 @@ impl ActiveBuild {
     pub(in crate::worker) fn execute(
         &self,
         out_tx: &mpsc::Sender<WorkerMessage>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         #[cfg(target_os = "macos")]
         if requires_uid_range(&self.assignment) {
@@ -48,13 +50,7 @@ impl ActiveBuild {
         if self.reuse_outputs {
             return Ok(self.finish_reused());
         }
-        let socket =
-            self.ctx.agents.acquire().ok_or_else(|| {
-                err_msg("no free build agent (max-jobs exceeds the agent count?)")
-            })?;
-        let result = self.execute_on_agent(&socket, out_tx, timeout);
-        self.ctx.agents.release(socket);
-        result
+        self.execute_on_agent(out_tx, timeout)
     }
 
     /// Pack existing outputs without running a builder. Agent cleanup
@@ -66,7 +62,7 @@ impl ActiveBuild {
             recursive_nix: self.recursive_nix(),
             ..sandbox::SandboxSpec::default()
         };
-        let deadline = Instant::now() + Duration::from_mins(10);
+        let deadline = Some(Instant::now() + Duration::from_mins(10));
         let packed = tokio::runtime::Handle::current()
             .block_on(pack_outputs_and_extras(&self.dir, &spec, None, deadline));
         let (exit_code, error, outputs, extras) = match packed {
@@ -86,9 +82,8 @@ impl ActiveBuild {
 
     fn execute_on_agent(
         &self,
-        socket: &Path,
         out_tx: &mpsc::Sender<WorkerMessage>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         let a = &self.assignment;
         let outputs: Vec<String> = a.outputs.values().cloned().collect();
@@ -143,12 +138,14 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let build = agents::AgentBuild::start(
-            socket,
+        let (socket, build) = self.ctx.agents.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
+            timeout,
+            || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
+            || self.tell_waiting(),
         )?;
         drop(log_w);
         tracing::info!(
@@ -186,16 +183,22 @@ impl ActiveBuild {
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: unix_now() + timeout.as_secs(),
-            agent_socket: socket.to_path_buf(),
+            deadline_unix: deadline_at(unix_now(), timeout),
+            agent_socket: socket.clone(),
         };
         if let Err(e) = resume.persist(&self.dir) {
             tracing::warn!(id = a.build_id, "persisting resume state: {}", chain(&e));
         }
-        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), socket, build);
+        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), &socket, build);
         log_done.store(true, Ordering::Relaxed);
         let _ = tailer.join();
         Ok(fin)
+    }
+
+    /// No agent is free or reachable: say so.
+    fn tell_waiting(&self) {
+        let a = &self.assignment;
+        tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
@@ -241,6 +244,37 @@ impl ActiveBuild {
     }
 }
 
+/// When a build started at `now_unix` has run out the worker's
+/// `timeout`; none where the worker sets no limit.
+fn deadline_at(now_unix: u64, timeout: Option<Duration>) -> Option<u64> {
+    timeout.map(|t| now_unix + t.as_secs())
+}
+
+/// Whether a build has run out its time; never without a deadline.
+fn ran_out(deadline_unix: Option<u64>, now_unix: u64) -> bool {
+    deadline_unix.is_some_and(|d| now_unix >= d)
+}
+
+/// How long a finished build's outputs may take to pack: what is left
+/// of the build's time, ten minutes at least; no limit without a
+/// deadline.
+fn packing_time(deadline_unix: Option<u64>, now_unix: u64) -> Option<Duration> {
+    let left = Duration::from_secs(deadline_unix?.saturating_sub(now_unix));
+    Some(left.max(Duration::from_mins(10)))
+}
+
+/// How long Cleanup of an orphaned build may take: it has no record,
+/// so no deadline; it gets the packing time of a build started now,
+/// never less than a recorded build would. None without a limit.
+pub(in crate::worker) fn orphan_cleanup_time(limit: Option<Duration>) -> Option<Duration> {
+    let now = unix_now();
+    packing_time(deadline_at(now, limit), now)
+}
+
+#[cfg(test)]
+#[path = "no_limit_tests.rs"]
+mod no_limit_tests;
+
 /// Wait out a build running on an agent (fresh or re-adopted), pack
 /// its outputs, and have the agent clean up. Driven off the persisted
 /// `ResumeState` so fresh and adopted builds share one path.
@@ -254,11 +288,19 @@ pub(in crate::worker) fn supervise_agent(
     let log_path = dir.join("build.log");
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
-    let waiter = thread::spawn(move || build.wait_exit());
+    let build = Arc::new(build);
+    let waiter = thread::spawn({
+        let build = build.clone();
+        move || build.wait_exit()
+    });
+    // Set at the kill: from then the builder has AGENT_ANSWER to exit,
+    // or the worker stops waiting and the build fails.
+    let mut killed: Option<Instant> = None;
     let mut aborted: Option<String> = None;
     while !waiter.is_finished() {
         if aborted.is_none() {
-            let timed_out = (unix_now() >= st.deadline_unix).then(|| "build timed out".to_string());
+            let timed_out =
+                ran_out(st.deadline_unix, unix_now()).then(|| "build timed out".to_string());
             if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
                 aborted = Some(r);
                 if let Err(e) = agents::kill(socket, &st.build_id) {
@@ -268,7 +310,15 @@ pub(in crate::worker) fn supervise_agent(
                         chain(&e)
                     );
                 }
+                killed = Some(Instant::now());
             }
+        } else if killed.is_some_and(|at| at.elapsed() >= agents::AGENT_ANSWER) {
+            tracing::warn!(
+                id = st.build_id,
+                "the builder did not exit after its kill; the build fails"
+            );
+            build.close();
+            killed = None;
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -284,6 +334,9 @@ pub(in crate::worker) fn supervise_agent(
         }
     };
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
+    // Set when a bounded Finish or Cleanup found the agent unreachable:
+    // it may still be in that call, so it must not take the next build.
+    let mut hung = false;
     let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
         (1, reason, vec![], vec![])
     } else if code != 0 {
@@ -298,9 +351,11 @@ pub(in crate::worker) fn supervise_agent(
         // Finish makes the outputs (at their real store paths on
         // macOS, under the sandbox root on Linux) readable for
         // packing.
-        let remaining = Duration::from_secs(st.deadline_unix.saturating_sub(unix_now()));
-        let deadline = Instant::now() + remaining.max(Duration::from_mins(10));
-        let packed = agents::finish(socket, &st.build_id)
+        let within = packing_time(st.deadline_unix, unix_now());
+        let deadline = within.map(|t| Instant::now() + t);
+        let finished = agents::finish(socket, &st.build_id, within);
+        hung = within.is_some() && finished.as_ref().is_err_and(agents::unreachable);
+        let packed = finished
             .map_err(err_ctx("finishing the build on its agent"))
             .and_then(|()| {
                 tokio::runtime::Handle::current()
@@ -312,11 +367,22 @@ pub(in crate::worker) fn supervise_agent(
         }
     };
     // The agent removes its scratch dir and the scratch outputs
-    // (packing above already read them) and forgets the build.
-    if let Err(e) = agents::cleanup(socket, &st.build_id) {
+    // (packing above already read them) and forgets the build, within
+    // the packing time where the build has a limit.
+    let within = packing_time(st.deadline_unix, unix_now());
+    let cleaned = agents::cleanup(socket, &st.build_id, within);
+    hung |= within.is_some() && cleaned.as_ref().is_err_and(agents::unreachable);
+    if let Err(e) = cleaned {
         tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
     } else if let Err(e) = agents::shutdown(socket) {
         tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
+    }
+    // A hung agent goes to the rescan, which returns it once it
+    // answers; any other is free for the next build.
+    if hung {
+        ctx.agents.mark_down(socket);
+    } else {
+        ctx.agents.release(socket.to_path_buf());
     }
     FinishedBuild {
         exit_code,
