@@ -21,7 +21,7 @@ use super::chunkcache::ChunkCache;
 use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
-use super::{PeerAuth, WorkerSvc};
+use super::{PeerAuth, Pending, WorkerSvc};
 use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
@@ -165,21 +165,16 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         .await
         .map_err(err_ctx("binding worker listen address"))?,
     };
-    let mut builder = Server::builder();
+    let mut builder = chunkio::session_server();
     if let Some(tls) = tls {
         builder = builder.tls_config(tls)?;
     }
     let worker_server = builder
-        // Detect dead/half-open worker connections instead of relying on
-        // the workers' own traffic.
-        .http2_keepalive_interval(Some(Duration::from_secs(30)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(20)))
-        .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
-        .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
         .add_service(
             WorkerHubServer::new(WorkerSvc {
                 state: state.clone(),
                 auth: Arc::new(peer_auth),
+                pending: Pending::default(),
             })
             .max_decoding_message_size(MAX_MSG_SIZE)
             .max_encoding_message_size(MAX_MSG_SIZE),
