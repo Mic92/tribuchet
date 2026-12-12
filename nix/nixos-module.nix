@@ -143,9 +143,16 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Patch Nix so uid-range derivations reach the external builder
-          and so a declined build (no worker for the system) falls back
-          to a local build instead of failing.
+          Patch Nix so uid-range derivations reach the external builder,
+          so a declined build (no worker for the system) falls back to a
+          local build instead of failing, and so a build's `timeout` and
+          `max-silent-time` reach the worker, which counts them from the
+          start of the builder. Without that last patch Nix counts both
+          itself from the moment it hands the build over, so the time a
+          build waits for a worker counts against them. And so build.json
+          says whether Nix would build a declined build itself
+          (`canBuildLocally`): the hub declines a lost build only to the
+          clients whose Nix says so.
         '';
       };
       recursiveNix = lib.mkOption {
@@ -237,6 +244,8 @@ in
             lib.optionals hub.externalBuilders.patchNix [
               ./patches/external-builders-uid-range.patch
               ./patches/external-builders-decline-fallback.patch
+              ./patches/external-builders-timeouts.patch
+              ./patches/external-builders-can-build-locally.patch
             ]
             ++ lib.optional hub.externalBuilders.recursiveNix ./patches/recursive-nix-external-builders.patch;
         in
@@ -301,6 +310,12 @@ in
       environment.etc."tribuchet/hub.toml".source = hubToml;
       systemd.services.tribuchet-hub = {
         wantedBy = [ "multi-user.target" ];
+        # Requires= ties the hub to its socket, as the flakelet unit does:
+        # stopping or restarting the socket stops or restarts the hub,
+        # and starting the hub starts the socket. After= is the order
+        # systemd gives a socket's service anyway, written out.
+        requires = [ "tribuchet-hub.socket" ];
+        after = [ "tribuchet-hub.socket" ];
         restartTriggers = [ hubToml ];
         serviceConfig = {
           Type = "notify";
@@ -311,9 +326,12 @@ in
           RuntimeDirectoryPreserve = true;
           # staging chunk cache
           CacheDirectory = "tribuchet";
+          # the build record (state, not cache: the only copy)
+          StateDirectory = "tribuchet";
           Environment = [
             "RUST_LOG=info"
             "XDG_CACHE_HOME=/var/cache"
+            "XDG_STATE_HOME=/var/lib"
           ];
           WatchdogSec = "30";
           Restart = "on-failure";
