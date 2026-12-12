@@ -156,8 +156,14 @@ impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
             .get(system)
-            .is_some_and(|have| features.iter().all(|f| have.contains(f)))
+            .is_some_and(|have| !unserved(features) && features.iter().all(|f| have.contains(f)))
     }
+}
+
+/// Whether `features` require recursive-nix, which no worker supports
+/// though an older one may advertise it: no worker serves such a build.
+fn unserved(features: &[String]) -> bool {
+    features.iter().any(|f| f == "recursive-nix")
 }
 
 impl HubState {
@@ -378,6 +384,8 @@ impl HubState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod unserved;
 
     impl HubState {
         pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
