@@ -160,7 +160,11 @@ Import `tribuchet.nixosModules.default` (flake input
 
 The hub unit is socket-activated. The worker unit reloads instead of
 restarting on package or settings changes, so running builds survive
-deploys.
+deploys. Upgrade workers before or with the hub: a hub sends a
+fixed-output build only to a worker advertising `tribuchet-network`,
+which older workers never do, even with `/dev/net/tun`, so until an
+upgraded worker with `/dev/net/tun` registers every fixed-output build
+is declined to the client's Nix.
 
 ### macOS (nix-darwin)
 
@@ -234,24 +238,30 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services and
-abstract sockets are never reachable from there. On top of that the
-optional `fod-network` setting filters which destinations such builds
-may connect to. It lives in the worker's freeform settings, so with
+[presto-pasta] user-mode NAT; a Linux worker without it refuses them
+rather than run them in the host's network. Only a worker with it
+advertises `tribuchet-network`, which the hub requires for them, so a
+Linux worker without it and every macOS worker are sent none: with no
+worker that advertises it, the hub declines a fixed-output build to the
+client's Nix, as it declines any build no worker serves.
+The worker's loopback services, its
+abstract sockets and the addresses of its own interfaces are never
+reachable from there. A destination that is not public, or that is on
+a network one of the worker's interfaces is on, is reachable only where
+a rule allows it. The optional `fod-network` setting holds the rules
+and filters which destinations such builds may connect to. It lives in
+the worker's freeform settings, so with
 the NixOS module it is plain Nix:
 
 ```nix
 services.tribuchet-worker.settings.fod-network = {
-  # action when no rule matches (default: "allow")
+  # action when no rule matches a public destination (default: "allow")
   default = "allow";
 
   # ordered rules, first match wins
   rules = [
     {
-      action = "deny";
-      dst = "private"; # loopback, RFC 1918, link-local, ULA, CGNAT, ...
-    }
-    {
+      # a private destination needs a rule
       action = "allow";
       dst = "10.20.0.15"; # single IP or CIDR, IPv4 or IPv6
       ports = [ "443" ];
@@ -276,9 +286,11 @@ Without the module the same structure goes into worker.toml as a
 
 Each rule matches on the destination of a new outbound connection:
 
-- `dst`: `"any"`, `"private"` (everything non-public: loopback,
-  RFC 1918, link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
-  like `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
+  link-local, ULA, CGNAT, multicast, and any host on a network the
+  worker is on), a single IP, or a CIDR
+  like `"192.0.2.0/24"` or `"2001:db8::/32"`. No rule opens loopback
+  or an address of the worker itself.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
 - `ports`: destination ports, single (`"443"`) or inclusive ranges
   (`"8000-8999"`). Empty or omitted means any port.
