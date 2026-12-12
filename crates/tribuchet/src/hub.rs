@@ -27,6 +27,8 @@ use crate::proto::{
 };
 
 mod chunkcache;
+#[cfg(test)]
+mod loss_tests;
 mod metrics;
 mod relay;
 mod serve;
@@ -35,6 +37,7 @@ mod submit;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
+use crate::proto::DECLINE_EXIT_CODE;
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -45,6 +48,10 @@ use state::{HubState, Job, WorkerCaps};
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
+/// A session lost before the worker said a run of the job started, while
+/// it resumed a run, or while a run's result was delivered says nothing
+/// about the build: such losses are counted apart, to this cap.
+const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
 /// session and uses that as the worker name; mTLS mode trusts the
@@ -130,6 +137,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -345,10 +353,61 @@ async fn worker_loop(
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
-/// Run one dispatched job and settle it: finish, requeue or fail.
+/// Count a lost dispatch of `job`, in `transport` or against the attempt
+/// cap; past that count's cap, why the build is given up.
+fn count(job: &mut Job, transport: bool) -> Result<(), String> {
+    let (n, cap, how) = if transport {
+        (
+            &mut job.transport_losses,
+            MAX_TRANSPORT_LOSSES,
+            "in transport",
+        )
+    } else {
+        (&mut job.attempts, MAX_JOB_ATTEMPTS, "without a resume")
+    };
+    *n += 1;
+    if *n <= cap {
+        return Ok(());
+    }
+    Err(format!("build lost {n} times {how}"))
+}
+
+/// Give up a build lost too often, or one the hub cannot carry: neither
+/// is the build's own outcome, so its clients' Nix builds it. One with
+/// network is not declined, which would build it in the client host's
+/// network: it fails with `why`.
+async fn give_up(state: &HubState, job: &Job, why: String) {
+    if job.req.fixed_output {
+        tracing::warn!(id = job.id, "build failed: {why}");
+        Metrics::inc(&state.metrics.failed);
+        job.replay.publish(attach_event::Event::Error(why)).await;
+    } else {
+        decline(state, job, &why).await;
+    }
+    state.finish(job).await;
+}
+
+/// Hand a build back to its clients' Nix for `why`, as one no worker
+/// serves is: a lost run, or the hub's own failure, is no outcome of the
+/// build. Their output transfers are dropped first.
+async fn decline(state: &HubState, job: &Job, why: &str) {
+    tracing::warn!(id = job.id, "build declined: {why}");
+    Metrics::inc(&state.metrics.declined);
+    for path in job.req.outputs.values() {
+        let restart = attach_event::Event::OutputRestart(path.clone());
+        job.replay.publish(restart).await;
+    }
+    let why = format!("tribuchet: {why}; declining it\n");
+    let log = attach_event::Event::Log(why.into_bytes());
+    job.replay.publish(log).await;
+    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    job.replay.publish(exit).await;
+}
+
+/// Run one dispatched job and settle it: finish, requeue, decline or fail.
 async fn supervise_job(
     state: Arc<HubState>,
-    job: Job,
+    mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
@@ -356,7 +415,17 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    let mut started = false;
+    let res = run_job(
+        &state,
+        &job,
+        &out_tx,
+        in_rx,
+        sess,
+        &mut dispatched,
+        &mut started,
+    )
+    .await;
     router.unregister(&job.id);
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
@@ -365,28 +434,32 @@ async fn supervise_job(
         return;
     };
     let err = chain(&err);
-    // Neither a dead session nor a failure before the worker saw the
-    // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
-        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
-        Metrics::inc(&state.metrics.requeued);
-        state.requeue(job).await;
+    let why = if session_dead || !dispatched {
+        // Neither a dead session nor a failure before the worker saw the
+        // assignment is a build verdict: requeue so this worker (by dedupe
+        // key) or another one picks it up.
+        match count(&mut job, session_dead && !started) {
+            Ok(()) => {
+                tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+                Metrics::inc(&state.metrics.requeued);
+                state.requeue(job).await;
+                return;
+            }
+            Err(why) => why,
+        }
     } else {
-        tracing::warn!(id = job.id, "build failed: {err}");
-        Metrics::inc(&state.metrics.failed);
-        // The session is still up and may hold a half-staged or
-        // running build for this id. Cancel frees that slot.
-        let _ = send(
-            &out_tx,
-            hub_message::Msg::Cancel(CancelBuild {
-                build_id: job.id.clone(),
-                dedupe_key: job.key.clone(),
-            }),
-        )
-        .await;
-        job.replay.publish(attach_event::Event::Error(err)).await;
-        state.finish(&job).await;
-    }
+        err
+    };
+    // The session may still be up and hold a half-staged or running
+    // build for this id. Cancel frees that slot.
+    let _ = send(
+        &out_tx,
+        hub_message::Msg::Cancel(CancelBuild {
+            build_id: job.id.clone(),
+            dedupe_key: job.key.clone(),
+        }),
+    )
+    .await;
+    give_up(&state, &job, why).await;
 }
