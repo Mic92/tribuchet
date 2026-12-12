@@ -25,6 +25,9 @@ use crate::proto::{
 };
 use crate::sd;
 
+#[cfg(test)]
+mod takeover_tests;
+
 /// nix/flakelet-worker.nix greps the unit's StatusText for this.
 pub const CONNECTED_STATUS: &str = "connected to hub";
 
@@ -360,6 +363,8 @@ fn launch_build(
             out_tx: Some(out_tx.clone()),
             finished: None,
             delivering: false,
+            adoption: 0,
+            asked_by: None,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
