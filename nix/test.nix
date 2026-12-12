@@ -4,13 +4,43 @@
 {
   tribuchet,
   nixosModule,
-  # "builds", "nspawn" or "lifecycle": independent derivations
-  # instead of one long serial run, and only nspawn seeds the ~900 MB
-  # container closure into the VM stores.
+  # "builds", "nspawn", "lifecycle", or one whose tests are
+  # crates/tribuchet/tests/e2e/PHASE.rs and whose additions to the nodes,
+  # if any, tests/phase-PHASE.nix: independent derivations instead of one
+  # long serial run, and only nspawn seeds the ~900 MB container closure
+  # into the VM stores.
   phase,
 }:
-{ pkgs, lib, ... }:
+{
+  pkgs,
+  lib,
+  nodes,
+  ...
+}:
 let
+  upstreamPhase = lib.elem phase [
+    "builds"
+    "nspawn"
+    "lifecycle"
+  ];
+  phaseNodes =
+    let
+      f = ./tests + "/phase-${phase}.nix";
+    in
+    if builtins.pathExists f then import f { inherit pkgs lib; } else { };
+  # agents = "auto": one agent socket per core and a spare
+  inherit (nodes.worker.virtualisation) cores;
+  agents = cores + 1;
+  # A phase whose filter matches no test fails before any VM boots,
+  # instead of passing with "0 passed".
+  listed = lib.optionalString (!upstreamPhase) ''
+    import subprocess
+    listed = subprocess.run(
+        ["${tribuchet.e2eTests}/bin/tribuchet-e2e", "${phase}::", "--list"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert ": test\n" in listed, "no e2e test matches ${phase}::"
+  '';
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
@@ -198,11 +228,18 @@ in
           }
         '';
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.hub or { })
+        ];
         services.tribuchet-hub = {
           enable = true;
-          # keep the no-worker decline quick for the fallback subtest
-          settings.worker-grace-secs = 2;
+          settings = {
+            # keep the no-worker decline quick for the fallback subtest
+            worker-grace-secs = 2;
+            # the workers' max-jobs as the hub has them, at /workers
+            metrics-listen = "127.0.0.1:9437";
+          };
           externalBuilders = {
             enable = true;
             recursiveNix = true;
@@ -250,11 +287,14 @@ in
         # the memhog subtest relies on a plain memcg OOM kill
         boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 0;
         virtualisation.diskSize = 4096;
-        # agents = "auto": one agent per core
+        # agents = "auto": one build per core, and an agent more
         virtualisation.cores = 2;
         virtualisation.additionalPaths = nspawnPaths;
 
-        imports = [ nixosModule ];
+        imports = [
+          nixosModule
+          (phaseNodes.worker or { })
+        ];
         services.tribuchet-worker = {
           enable = true;
           package = tribuchet;
@@ -263,7 +303,6 @@ in
             hub = "https://hub:7437";
             cert = "/etc/tribuchet/tls/worker.crt";
             ca-cert = "/etc/tribuchet/tls/ca.crt";
-            max-jobs = 2;
             max-log-size = 1048576;
             # 2 GiB, exceeded only by the memhog subtest
             build-memory-max-bytes = 2147483648;
@@ -285,6 +324,7 @@ in
   };
 
   testScript = ''
+    ${listed}
     start_all()
     hub.wait_for_unit("multi-user.target")
     worker.wait_for_unit("multi-user.target")
@@ -307,9 +347,13 @@ in
         hub.succeed("systemctl start tribuchet-hub.socket")
         hub.succeed("systemctl start tribuchet-hub")
         worker.succeed("systemctl start tribuchet-worker")
-        # agents = "auto": the generator made one agent socket per core
-        worker.succeed("systemctl is-active tribuchet-agent@1.socket tribuchet-agent@2.socket")
-        worker.fail("systemctl is-active tribuchet-agent@3.socket")
+        # agents = "auto": the generator made one agent socket per core and
+        # a spare, and the hub has the worker's max-jobs, one per core
+        worker.succeed(
+            # one unit per call: with several, is-active succeeds if any is
+            "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@${toString agents}.socket"
+        )
+        worker.fail("systemctl is-active tribuchet-agent@${toString (agents + 1)}.socket")
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
@@ -319,6 +363,7 @@ in
             "test $(systemctl list-units --state=active --no-legend 'tribuchet-agent@*.service' | wc -l) = 0",
             timeout=30,
         )
+        hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)
 
     with subtest("worker sshd reachable for the harness backdoor"):
         hub.wait_for_unit("sshd.service")
@@ -354,6 +399,13 @@ in
     with subtest("NixOS container build"):
         subprocess.run(
             [e2e, "build_nspawn", "--nocapture"],
+            env=e2e_env, check=True,
+        )
+  ''
+  + lib.optionalString (!upstreamPhase) ''
+    with subtest("${phase}"):
+        subprocess.run(
+            [e2e, "${phase}::", "--nocapture", "--test-threads=1"],
             env=e2e_env, check=True,
         )
   ''
