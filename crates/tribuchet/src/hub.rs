@@ -257,6 +257,10 @@ async fn worker_loop(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<WorkerMessage>,
 ) {
+    // The Session handler took the Register off the stream; route_loop
+    // counts only what follows it.
+    let first = worker_message::Msg::Register(register.clone());
+    state.metrics.count_msg("Register", first.encoded_len());
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
@@ -342,6 +346,7 @@ async fn worker_loop(
     router.close_all();
     drop(caps_guard);
     state.fail_unservable().await;
+    Metrics::inc(&state.metrics.disconnected);
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
