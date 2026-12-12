@@ -40,6 +40,14 @@ pub struct BuildJson {
     /// Output name -> scratch store path. The same scratch paths must be
     /// populated on the client; Nix rewrites and registers them afterwards.
     pub outputs: BTreeMap<String, String>,
+    /// Nix's timeout and max-silent-time, 0 for none, which Nix leaves to
+    /// an external builder whose ready line says so
+    /// (nix/patches/external-builders-timeouts.patch); absent, Nix
+    /// enforces them itself.
+    #[serde(default)]
+    pub timeout: u64,
+    #[serde(default)]
+    pub max_silent_time: u64,
 }
 
 impl BuildJson {
@@ -146,5 +154,22 @@ mod tests {
         assert!(doc(&serde_json::json!({"__impure": "1"})).network_allowed(None));
         let attrs = serde_json::json!({"__impure": true});
         assert!(doc(&serde_json::json!({})).network_allowed(Some(&attrs)));
+    }
+
+    /// The build's timeouts are read under the keys a patched Nix writes
+    /// them; an unpatched Nix writes neither, which reads as none.
+    #[test]
+    fn timeouts_are_read_where_a_patched_nix_writes_them() {
+        let unpatched = doc(&serde_json::json!({}));
+        assert_eq!((unpatched.timeout, unpatched.max_silent_time), (0, 0));
+        let patched: BuildJson = serde_json::from_str(
+            r#"{"version": 1, "builder": "/bin/sh", "args": [], "env": {},
+                "topTmpDir": "/tmp/x", "tmpDirInSandbox": "/build",
+                "storeDir": "/nix/store", "system": "x86_64-linux",
+                "inputPaths": [], "outputs": {},
+                "timeout": 600, "maxSilentTime": 60}"#,
+        )
+        .unwrap();
+        assert_eq!((patched.timeout, patched.max_silent_time), (600, 60));
     }
 }
