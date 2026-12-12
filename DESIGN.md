@@ -53,6 +53,18 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    later: required features). A system no connected worker serves is
    rejected immediately; otherwise submitters block and Nix's max-jobs
    bounds parallelism.
+   The queue is kept in an order. A build is due when it entered the
+   queue less the running time learned to follow a build of its name,
+   and the build due earliest is first. The hub learns that time from
+   the builds that succeed: an input that an earlier build here made
+   was waited for, so the maker's name is followed by the running time
+   of the build that listed it and by what follows that build's name,
+   over a chain of distinct names. A build's own running time is not
+   counted. With nothing learned (a name never seen, a restarted hub,
+   an input the hub did not build) builds are taken in the order they
+   entered the queue. A later build goes before an earlier one only if
+   it enters within the difference of their learned times. A running
+   time here is the build's on a worker of speed factor 1.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
