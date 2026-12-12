@@ -39,10 +39,16 @@ let
     {
       agent-sockets-dir = workerUnits.agentSocketsDir;
     }
+    // lib.optionalAttrs (worker.handoffSocket != null) {
+      handoff-socket = toString worker.handoffSocket;
+      handoff-gid = config.users.groups.${hub.socketGroup}.gid or null;
+    }
     // worker.settings
   );
   attachWrapper = pkgs.writeShellScript "tribuchet-attach" ''
-    exec ${lib.getExe' hub.package "tribuchet"} attach "$1" --socket ${hub.socketPath}
+    exec ${lib.getExe' hub.package "tribuchet"} attach "$1" --socket ${hub.socketPath}${
+      lib.optionalString (worker.handoffSocket != null) " --handoff-socket ${worker.handoffSocket}"
+    }
   '';
 in
 {
@@ -143,9 +149,16 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Patch Nix so uid-range derivations reach the external builder
-          and so a declined build (no worker for the system) falls back
-          to a local build instead of failing.
+          Patch Nix so uid-range derivations reach the external builder,
+          so a declined build (no worker for the system) falls back to a
+          local build instead of failing, and so a build's `timeout` and
+          `max-silent-time` reach the worker, which counts them from the
+          start of the builder. Without that last patch Nix counts both
+          itself from the moment it hands the build over, so the time a
+          build waits for a worker counts against them. And so build.json
+          says whether Nix would build a declined build itself
+          (`canBuildLocally`): the hub declines a lost build only to the
+          clients whose Nix says so.
         '';
       };
       recursiveNix = lib.mkOption {
@@ -183,6 +196,18 @@ in
       type = lib.types.either lib.types.ints.positive (lib.types.enum [ "auto" ]);
       default = "auto";
       description = "Build agent count, or \"auto\" for one per CPU, decided at boot.";
+    };
+    handoffSocket = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = "/run/tribuchet-worker/handoff.sock";
+      description = ''
+        Serve dynamic-derivation producers (builder-rpc-v0) on this
+        worker: it hands each producer run's listener to the hub's attach
+        on this host over this socket, reachable by the hub's socket group,
+        and advertises builder-rpc-v0. Set it only on the hub's host,
+        where attach runs; this host's hub then hands it to attach.
+      '';
     };
     agentUidBase = lib.mkOption {
       type = lib.types.int;
@@ -237,6 +262,8 @@ in
             lib.optionals hub.externalBuilders.patchNix [
               ./patches/external-builders-uid-range.patch
               ./patches/external-builders-decline-fallback.patch
+              ./patches/external-builders-timeouts.patch
+              ./patches/external-builders-can-build-locally.patch
             ]
             ++ lib.optional hub.externalBuilders.recursiveNix ./patches/recursive-nix-external-builders.patch;
         in
@@ -301,6 +328,12 @@ in
       environment.etc."tribuchet/hub.toml".source = hubToml;
       systemd.services.tribuchet-hub = {
         wantedBy = [ "multi-user.target" ];
+        # Requires= ties the hub to its socket, as the flakelet unit does:
+        # stopping or restarting the socket stops or restarts the hub,
+        # and starting the hub starts the socket. After= is the order
+        # systemd gives a socket's service anyway, written out.
+        requires = [ "tribuchet-hub.socket" ];
+        after = [ "tribuchet-hub.socket" ];
         restartTriggers = [ hubToml ];
         serviceConfig = {
           Type = "notify";
@@ -311,9 +344,12 @@ in
           RuntimeDirectoryPreserve = true;
           # staging chunk cache
           CacheDirectory = "tribuchet";
+          # the build record (state, not cache: the only copy)
+          StateDirectory = "tribuchet";
           Environment = [
             "RUST_LOG=info"
             "XDG_CACHE_HOME=/var/cache"
+            "XDG_STATE_HOME=/var/lib"
           ];
           WatchdogSec = "30";
           Restart = "on-failure";
@@ -350,6 +386,46 @@ in
         tribuchet-worker = workerUnits.workerServiceConfig // {
           restartTriggers = [ workerToml ];
         };
+      };
+    })
+
+    (lib.mkIf (worker.enable && worker.handoffSocket != null) {
+      assertions = [
+        {
+          assertion = lib.hasPrefix "/run/" (toString worker.handoffSocket);
+          message = "services.tribuchet-worker.handoffSocket must be under /run/, its RuntimeDirectory.";
+        }
+        {
+          assertion = config.users.groups.${hub.socketGroup}.gid or null != null;
+          message = "the hub's socketGroup ${hub.socketGroup} needs a fixed gid for the handoff socket.";
+        }
+        (
+          let
+            socket = toString worker.handoffSocket;
+          in
+          {
+            # systemd normalises the directory; the check below compares strings
+            assertion = builtins.match ".*(//.*|/\\.\\.?(/.*)?|/)" socket == null;
+            message = "services.tribuchet-worker.handoffSocket ${socket} must be in normal form: no //, no . or .. component, no trailing /.";
+          }
+        )
+        (
+          let
+            own = dirOf (toString worker.handoffSocket);
+            hubs = "/run/${config.systemd.services.tribuchet-hub.serviceConfig.RuntimeDirectory or ""}";
+          in
+          {
+            # the worker's RuntimeDirectory is removed when it stops
+            assertion = own != hubs;
+            message = "services.tribuchet-worker.handoffSocket's directory ${own} is the hub's RuntimeDirectory ${hubs}, which would be removed with the worker.";
+          }
+        )
+      ];
+      # The handoff socket's directory, and the group it is given to.
+      systemd.services.tribuchet-worker.serviceConfig = {
+        RuntimeDirectory = lib.removePrefix "/run/" (dirOf (toString worker.handoffSocket));
+        RuntimeDirectoryMode = "0755";
+        SupplementaryGroups = [ hub.socketGroup ];
       };
     })
   ];
