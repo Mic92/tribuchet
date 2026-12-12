@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::mem;
 use std::os::unix::fs::FileExt;
 use std::panic;
 use std::path::PathBuf;
@@ -21,11 +22,13 @@ use crate::proto::{
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
-use crate::worker::{WorkerCtx, msg, remove_build_dir};
+use crate::worker::{CANCELLED, WorkerCtx, msg, remove_build_dir};
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
-/// entry would otherwise pin the build dir forever.
+/// entry would otherwise pin the build dir forever. A result the hub
+/// may still ask for (`awaited`) is kept; the TTL runs from its finish
+/// or from when the hub stopped awaiting it, whichever is later.
 pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
     const TTL: Duration = Duration::from_mins(5);
     tokio::spawn(async move {
@@ -37,8 +40,12 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
                 map.retain(|key, e| match &e.finished {
                     Some(fin)
                         if !e.delivering
+                            && !e.awaited
                             && Arc::strong_count(fin) == 1
-                            && fin.finished_at.elapsed() > TTL =>
+                            && (e.released)
+                                .map_or(fin.finished_at, |r| r.max(fin.finished_at))
+                                .elapsed()
+                                > TTL =>
                     {
                         expired.push((key.clone(), fin.dir.clone()));
                         false
@@ -68,6 +75,11 @@ pub(in crate::worker) struct ResumableBuild {
     /// build *finishes* may not be the one that assigned it. None for
     /// a freshly re-adopted build no session has assigned yet.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
+    /// The hub may still ask for the result. Set by an assignment;
+    /// cleared by the hub's Cancel and when that session returns.
+    pub(in crate::worker) awaited: bool,
+    /// When `awaited` was last cleared (release).
+    pub(in crate::worker) released: Option<Instant>,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
@@ -77,6 +89,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// The hub cancelled the run, which has not ended
+    /// (session::handle_cancel); an assignment voids that while the
+    /// run's loop has not taken the flag (adopt_assignment).
+    pub(in crate::worker) cancelled: bool,
 }
 
 impl ResumableBuild {
@@ -94,12 +110,38 @@ impl ResumableBuild {
             Self {
                 build_id,
                 out_tx: None,
+                awaited: false,
+                released: None,
                 finished,
                 delivering: false,
                 dir,
                 log_tail: None,
+                cancelled: false,
             },
         );
+    }
+
+    /// Its run was killed for the hub's Cancel: it holds no result.
+    pub(in crate::worker) fn killed_for_cancel(&self) -> bool {
+        self.finished.as_ref().is_some_and(|f| f.error == CANCELLED)
+    }
+
+    /// The hub no longer awaits the result: the reaper's TTL starts.
+    pub(in crate::worker) fn release(&mut self) {
+        if mem::take(&mut self.awaited) {
+            self.released = Some(Instant::now());
+        }
+    }
+
+    /// Session `tx` ended: every result held for it, awaited or released
+    /// by a Cancel since, is kept a TTL on from now.
+    pub(in crate::worker) fn release_held(ctx: &WorkerCtx, tx: &mpsc::Sender<WorkerMessage>) {
+        let now = Instant::now();
+        for e in ctx.resumable.lock().unwrap().values_mut() {
+            if e.out_tx.as_ref().is_some_and(|t| t.same_channel(tx)) {
+                (e.awaited, e.released) = (false, Some(now));
+            }
+        }
     }
 }
 
@@ -198,10 +240,16 @@ pub(in crate::worker) struct PackedOutput {
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
     {
         let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
+        if let Some(e) = map.get_mut(key).filter(|e| e.dir == fin.dir) {
             // build_id may have changed via a resume assignment meanwhile
             persist_finished(key, &e.build_id, &fin);
-            e.finished = Some(Arc::new(fin));
+            (e.finished, e.cancelled) = (Some(Arc::new(fin)), false);
+        } else {
+            // A run killed for a Cancel whose key an assignment took
+            // (adopt_assignment): no result, its dir goes.
+            drop(map);
+            remove_build_dir(&fin.dir);
+            return;
         }
     }
     // A cancel flag the abort loop did not get to consume (the build
