@@ -389,14 +389,14 @@ pub(in crate::worker) fn serve_chunks(
 
 /// Drop a build whose result the hub confirmed: only now is it safe
 /// to forget it, a result merely handed to a dying session would
-/// otherwise be lost and cost a rebuild. Matched by dedupe key (the
-/// stable identity); the ack's build_id may predate a concurrent
-/// resume that rotated the entry's id.
+/// otherwise be lost and cost a rebuild. Only for the build id of
+/// its latest adoption: an ack that predates a resume that rotated
+/// the entry's id leaves the result to the build that resumed it.
 pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id: &str) {
     let removed = {
         let mut map = ctx.resumable.lock().unwrap();
         match map.get(key) {
-            Some(e) if e.finished.is_some() => map.remove(key),
+            Some(e) if e.finished.is_some() && e.build_id == build_id => map.remove(key),
             _ => None,
         }
     };
