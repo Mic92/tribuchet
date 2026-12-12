@@ -157,6 +157,34 @@ authenticated transport).
   builder, sandbox dir) before using it in filesystem operations — a
   compromised hub does not get filesystem primitives on workers.
 
+## Placement
+
+The worker that asks takes the first queued build it can, in the
+queue's order, unless another connected worker that serves it has an
+idle slot (a free slot, not the one build a worker stages ahead while
+every slot is busy) and would be less full with it, or the asker has
+only that lookahead. That worker is woken, and takes it when it asks;
+the asker goes on to the next build (`hub/placement.rs`). A tie stays
+with the asker, and among the others goes to the one connected first.
+
+A worker's fullness is the cores its builds are expected to use, this
+one counted, over the cores it reported when it registered. Fullness
+counts only where every worker compared, each with an idle slot that
+serves the build, reported cores above 0; otherwise none is less full.
+A build counts against its worker, at what it was expected to use
+then, from its dispatch, just after the worker takes it from the
+queue, until it settles: a worker that asks in between ranks without
+it. After a hub restart the builds still running count against no
+worker until each is submitted again by its client and resumed by its
+worker; a worker registering again does not count them.
+
+What a build is expected to use comes from what builds of its key used
+(`hub/placement/used.rs`): its system and stem, the name less its
+versions and hashes (`ghc-9.14.1-with-packages` is `ghc-with-packages`,
+not the compiler's `ghc`). It is the median of the cores, CPU time over
+wall time, of the key's last 8 runs that succeeded with a wall time,
+or one core where the key has none.
+
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
