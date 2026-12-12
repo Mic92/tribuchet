@@ -1,9 +1,11 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
 use std::mem;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 use tokio::sync::{Mutex, mpsc};
+use tokio::time::Instant;
 use tonic::Status;
 
 const SUB_STALL: Duration = Duration::from_mins(1);
@@ -17,6 +19,15 @@ use crate::proto::{AttachEvent, attach_event};
 #[derive(Default)]
 pub(in crate::hub) struct Replay {
     inner: Mutex<ReplayInner>,
+    /// Since when it has had no client, and when its current run
+    /// started: kept across its dispatches (state/clientless.rs).
+    hold: StdMutex<Hold>,
+}
+
+#[derive(Default)]
+struct Hold {
+    clientless: Option<Instant>,
+    run: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -70,6 +81,7 @@ impl Replay {
     }
 
     pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.hold.lock().unwrap().clientless = None;
         let mut inner = self.inner.lock().await;
         if inner.overflowed {
             let (tx, rx) = mpsc::channel(1);
@@ -117,6 +129,33 @@ impl Replay {
     pub(in crate::hub) async fn has_subscribers(&self) -> bool {
         let inner = self.inner.lock().await;
         inner.subs.iter().any(|tx| !tx.is_closed())
+    }
+
+    /// Note whether the build has a client at the check at `now`: it has
+    /// had none since the first check that found none, across
+    /// dispatches, until a client subscribes again (clientless).
+    pub(in crate::hub) fn checked(&self, has_client: bool, now: Instant) {
+        let mut h = self.hold.lock().unwrap();
+        if has_client {
+            h.clientless = None;
+        } else {
+            h.clientless.get_or_insert(now);
+        }
+    }
+
+    /// Since when the build has had no client, as of the latest check.
+    pub(in crate::hub) fn clientless(&self) -> Option<Instant> {
+        self.hold.lock().unwrap().clientless
+    }
+
+    /// When the build's current run started, as of its dispatch at `now`:
+    /// a resume keeps the run, a fresh dispatch starts one.
+    pub(in crate::hub) fn run_since(&self, resumed: bool, now: Instant) -> Instant {
+        let mut h = self.hold.lock().unwrap();
+        match h.run {
+            Some(run) if resumed => run,
+            _ => *h.run.insert(now),
+        }
     }
 }
 

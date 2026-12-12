@@ -198,6 +198,17 @@ session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
 wait on disk until a worker starts again (or expire undelivered).
 
+A build with no attach client is kept while no waiting build wants its
+slot, however long. Under demand, one whose clients have
+all been gone 14 s is given up, the one with the least work sunk (its
+run time) first, and no more than the waiting builds can use, counted
+hub-wide (`hub/state/clientless.rs`); and one of a worker's, for each
+build with a client that placement left away from that worker's idle
+slot, or kept from it, only for its builds with no client (gone 14 s;
+`hub/placement.rs`). None that a worker holds from
+before a hub restart and no dispatch claims is given up: it runs to
+completion.
+
 ## Known limitations (MVP)
 
 * Workers run up to `max-jobs` concurrent builds over one session.
@@ -213,10 +224,8 @@ wait on disk until a worker starts again (or expire undelivered).
 * Results are kept until the hub acknowledges them, but log replay
   offsets advance when a chunk is handed to the session, so a few log
   lines in flight when a session dies are skipped on resume.
-* Cancellation is lazy: a dispatched build whose attach clients are
-  all gone is killed only after a grace period, and an abandoned
-  queued job is dropped when a worker would have picked it up, not
-  immediately.
+* An abandoned queued job is dropped when a worker would have picked
+  it up, not immediately.
 * Dedupe attaches duplicates to the first attempt, so a transient
   failure propagates to all attached submitters (same as Buck2's RE
   dedupe behaviour).
