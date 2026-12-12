@@ -351,12 +351,13 @@ fn send_chunks(
     Ok(())
 }
 
-/// Serve a NeedChunks for a finished build on a blocking thread.
+/// Serve a NeedChunks for a finished build on a blocking thread. The
+/// chunks go on the session's `bulk`, a failure on its control.
 pub(in crate::worker) fn serve_chunks(
     ctx: &Arc<WorkerCtx>,
     build_id: String,
     hashes: &[u8],
-    out_tx: mpsc::Sender<WorkerMessage>,
+    (out_tx, bulk): (mpsc::Sender<WorkerMessage>, mpsc::Sender<WorkerMessage>),
 ) {
     // holding the Arc keeps the reaper off the build dir
     let fin = ctx
@@ -373,7 +374,7 @@ pub(in crate::worker) fn serve_chunks(
     let hashes = hashes.to_vec();
     tokio::task::spawn_blocking(move || {
         let res = parse_hashes(&hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &out_tx));
+            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &bulk));
         if let Err(e) = res {
             let err = chain(&e);
             tracing::warn!(id = build_id, "sending output chunks failed: {err}");
