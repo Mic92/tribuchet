@@ -23,13 +23,14 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
-  kill in-flight builds. A build is cancelled when its `nix build`
-  goes away.
+  kill in-flight builds. A build whose `nix build` goes away is
+  cancelled once another build waits for its slot; a client that asks
+  again before that joins it.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.
@@ -199,7 +200,8 @@ Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
@@ -225,6 +227,9 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_build_peak_memory_bytes` | histogram | system | peak memory of a build |
 | `tribuchet_worker_messages_total` | counter | type | messages received from workers |
 | `tribuchet_worker_message_bytes_total` | counter | type | encoded bytes of those messages |
+| `tribuchet_hub_record_writing` | gauge | | 1 while the hub writes its build record |
+| `tribuchet_hub_record_uncommitted_rows` | gauge | | rows handed to the build record and not yet committed |
+| `tribuchet_hub_record_failed_commits_total` | counter | | commits of the build record that failed (their rows are kept) |
 
 `GET /workers` on the same port lists the connected workers as indented
 JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`
