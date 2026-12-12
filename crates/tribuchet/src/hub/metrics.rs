@@ -16,6 +16,8 @@ use crate::errors::{Result, err_ctx};
 use crate::proto::BuildUsage;
 
 mod histogram;
+#[cfg(test)]
+mod without_slots_tests;
 mod workers;
 use histogram::{BYTES, SECONDS, Series, bytes_f64, observe, render_histogram};
 use workers::{render_workers_json, wants_workers};
@@ -308,6 +310,7 @@ fn render_workers(out: &mut String, state: &HubState) {
         }
     }
     let connected = caps.len() as u64;
+    let without_slots = caps.values().filter(|c| c.max_jobs == 0).count() as u64;
     drop(caps);
 
     metric(
@@ -316,6 +319,13 @@ fn render_workers(out: &mut String, state: &HubState) {
         "gauge",
         "Workers with an open session.",
         connected,
+    );
+    metric(
+        out,
+        "tribuchet_workers_without_agents",
+        "gauge",
+        "Connected workers with no build slot: they reach none of their build agents.",
+        without_slots,
     );
     let _ = writeln!(
         out,
