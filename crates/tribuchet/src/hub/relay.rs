@@ -9,9 +9,11 @@ pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::metrics::Metrics;
@@ -23,8 +25,47 @@ use crate::proto::{
 };
 
 /// How long a dispatched build may run with no attach client listening
-/// before the hub cancels it on the worker.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// before the hub may cancel it on the worker for a build that waits.
+pub(super) const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// How long such a build is kept for a client that may come back while
+/// no build waits for its slot: as long as a worker keeps a finished
+/// build nobody resumed.
+pub(super) const KEEP: Duration = Duration::from_mins(5);
+
+/// Whether a build whose clients have been gone for `gone` is given up;
+/// `wanted`: a client's queued build waits for a slot of its session.
+pub(super) fn given_up(gone: Duration, wanted: bool) -> bool {
+    gone > CANCEL_GRACE && (wanted || gone > KEEP)
+}
+
+impl WorkerSession {
+    /// Whether this session's build keyed `key`, its clients gone, is
+    /// wanted given up past the grace: a client's queued build waits for
+    /// a slot here, or, by this worker's last heartbeat, it leads its CPU
+    /// arbiter while a build with a client is held frozen.
+    async fn wants_gone(&self, state: &HubState, key: &str) -> bool {
+        if self.wanted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let frozen: Vec<Arc<Replay>> = {
+            let frozen_by = state.frozen_by.lock().unwrap();
+            let inflight = state.inflight.lock().unwrap();
+            let own = self.worker_id.and_then(|w| frozen_by.get(&w));
+            own.filter(|(leader, _)| leader == key)
+                .into_iter()
+                .flat_map(|(_, keys)| keys)
+                .filter_map(|k| inflight.by_key.get(k).cloned())
+                .collect()
+        };
+        for replay in frozen {
+            if replay.has_subscribers().await {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
@@ -65,6 +106,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -87,9 +130,10 @@ pub(super) async fn run_job(
             _ = abandon_check.tick(), if !cancel_sent => {
                 if job.replay.has_subscribers().await {
                     abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
+                } else if given_up(
+                    abandoned_since.get_or_insert_with(Instant::now).elapsed(),
+                    sess.wants_gone(state, &job.key).await,
+                ) {
                     tracing::info!(id = job.id, "no attach client left; cancelling build");
                     job.unlist();
                     send(
