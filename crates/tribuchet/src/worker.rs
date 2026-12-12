@@ -160,6 +160,7 @@ impl WorkerCtx {
             Some(e) => {
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
+                e.awaited = true;
                 if let Some(t) = e.log_tail.take() {
                     // An earlier resume's tailer feeds a dead session.
                     // Only flag it (no join): it may be waiting on the
@@ -424,6 +425,39 @@ fn spawn_handover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WorkerCtx {
+        /// A context leasing builds to `agents`, every optional
+        /// feature off.
+        pub(in crate::worker) fn for_test(
+            state_dir: &Path,
+            max_jobs: usize,
+            agents: Vec<PathBuf>,
+        ) -> Arc<Self> {
+            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20).unwrap();
+            Arc::new(Self {
+                state_dir: state_dir.to_path_buf(),
+                sandbox_bin_sh: None,
+                secret_paths: vec![],
+                sandbox: false,
+                slots: Arc::new(Semaphore::new(max_jobs)),
+                slot_freed: Notify::new(),
+                resumable: Mutex::new(HashMap::new()),
+                emulators: HashMap::new(),
+                fod_isolation: false,
+                fod_network: NetPolicy::default(),
+                max_silent_time: Duration::ZERO,
+                max_log_size: 0,
+                build_memory_max_bytes: None,
+                recursive_nix: false,
+                agents: agents::AgentPool::new(agents),
+                cancelled: Mutex::new(HashSet::new()),
+                claims: build::Claims::default(),
+                import_jobs: 1,
+                chunks: Arc::new(Mutex::new(chunks)),
+            })
+        }
+    }
 
     #[test]
     fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
