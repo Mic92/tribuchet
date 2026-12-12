@@ -16,9 +16,7 @@ use crate::chunker::parse_hashes;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
-use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
-};
+use crate::proto::{BuildResult, BuildUsage, ChunkFrame, Manifest, WorkerMessage, worker_message};
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
@@ -140,9 +138,6 @@ pub(in crate::worker) struct FinishedBuild {
     pub(in crate::worker) usage: Usage,
     pub(in crate::worker) error: String,
     pub(in crate::worker) outputs: Vec<PackedOutput>,
-    /// Recursive-nix closure-delta paths the builder registered with
-    /// the worker daemon; empty for non-recursive builds.
-    pub(in crate::worker) extras: Vec<PackedExtra>,
     /// Build dir holding the chunk frames, removed after delivery.
     pub(in crate::worker) dir: PathBuf,
     pub(in crate::worker) finished_at: Instant,
@@ -163,33 +158,11 @@ fn recipe(chunks: &[OutChunk]) -> (Vec<u8>, Vec<u64>) {
     (hashes, sizes)
 }
 
-/// One closure-delta path: PathInfo from the worker daemon plus its chunks.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(in crate::worker) struct PackedExtra {
-    /// Absolute store path of the registered extra.
-    pub(in crate::worker) path: String,
-    pub(in crate::worker) frames_file: PathBuf,
-    pub(in crate::worker) chunks: Vec<OutChunk>,
-    pub(in crate::worker) nar_sha256: Vec<u8>,
-    pub(in crate::worker) nar_size: u64,
-    pub(in crate::worker) references: Vec<String>,
-    /// Existing daemon signatures (`name:base64`).
-    pub(in crate::worker) sigs: Vec<String>,
-    /// Absolute store path or empty.
-    pub(in crate::worker) deriver: String,
-    /// Content-address string or empty.
-    pub(in crate::worker) ca: String,
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(in crate::worker) struct PackedOutput {
     pub(in crate::worker) scratch: String,
     pub(in crate::worker) frames_file: PathBuf,
     pub(in crate::worker) chunks: Vec<OutChunk>,
-    /// Store paths the NAR references (intersection with the
-    /// candidate set: inputs, sibling outputs, proxy-added paths).
-    #[serde(default)]
-    pub(in crate::worker) references: Vec<String>,
 }
 
 /// Record a build's result in the registry (persisted for redelivery
@@ -223,7 +196,6 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
         usage: fin.usage,
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
-        extras: fin.extras.clone(),
     };
     let tmp = fin.dir.join("state.json.tmp");
     if let Ok(json) = serde_json::to_vec(&state)
@@ -252,7 +224,6 @@ pub(in crate::worker) fn execute_to_finished(
                 usage: Usage::default(),
                 error: e,
                 outputs: vec![],
-                extras: vec![],
                 dir: build.dir.clone(),
                 finished_at: Instant::now(),
             }
@@ -270,27 +241,6 @@ fn deliver(
         build_id: build_id.into(),
         exit_code: fin.exit_code,
         usage: Some(fin.usage.into()),
-        extras: fin
-            .extras
-            .iter()
-            .map(|e| {
-                let (hashes, sizes) = recipe(&e.chunks);
-                Manifest {
-                    build_id: String::new(),
-                    store_path: e.path.clone(),
-                    hashes,
-                    sizes,
-                    info: Some(PathInfoMsg {
-                        nar_sha256: e.nar_sha256.clone(),
-                        nar_size: e.nar_size,
-                        references: e.references.clone(),
-                        signatures: e.sigs.clone(),
-                        deriver: e.deriver.clone(),
-                        ca: e.ca.clone(),
-                    }),
-                }
-            })
-            .collect(),
         outputs: fin
             .outputs
             .iter()
@@ -311,18 +261,14 @@ fn deliver(
 }
 
 /// Answer the hub's Need: every needed chunk once, in recipe
-/// order across outputs then extras, then eof. Blocking.
+/// order across outputs, then eof. Blocking.
 fn send_chunks(
     fin: &FinishedBuild,
     build_id: &str,
     mut needed: HashSet<Hash>,
     out_tx: &mpsc::Sender<WorkerMessage>,
 ) -> Result<()> {
-    let files = fin
-        .outputs
-        .iter()
-        .map(|o| (&o.frames_file, &o.chunks))
-        .chain(fin.extras.iter().map(|e| (&e.frames_file, &e.chunks)));
+    let files = fin.outputs.iter().map(|o| (&o.frames_file, &o.chunks));
     for (path, chunks) in files {
         let f = fs::File::open(path).map_err(io_ctx("opening", path))?;
         for c in chunks {

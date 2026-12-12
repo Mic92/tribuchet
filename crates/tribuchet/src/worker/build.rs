@@ -428,7 +428,7 @@ pub(super) use validate::validate_assignment;
 mod import_pool;
 mod outputs;
 pub(super) use agent_exec::supervise_agent;
-pub(super) use outputs::pack_outputs_and_extras;
+pub(super) use outputs::pack_outputs;
 
 #[cfg(test)]
 mod tests {
