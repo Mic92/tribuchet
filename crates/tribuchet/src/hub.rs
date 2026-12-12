@@ -43,7 +43,8 @@ use state::{HubState, Job, WorkerCaps};
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-/// A worker-session loss requeues a job at most this many times.
+/// A job is requeued at most this many times, not counting a session
+/// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
@@ -335,6 +336,7 @@ async fn worker_loop(
             out_tx.clone(),
             in_rx,
             sess.clone(),
+            (worker_id, register.worker_name.clone()),
         ));
     }
     // Builds in flight fail through their closed router channels.
@@ -345,14 +347,42 @@ async fn worker_loop(
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
+/// The loss of a build with the session of the worker that ran it. The
+/// worker likely still runs it and re-registers shortly: until `until`,
+/// the build is kept for it.
+struct Loss {
+    /// Name the worker registers with, the identity a reconnect keeps.
+    worker: String,
+    /// Id of the session that died.
+    session: u64,
+    until: Instant,
+}
+
+impl Loss {
+    /// Within the grace and the worker is not back. Back means
+    /// registered with its held keys: from then on those route the job.
+    fn awaited(
+        &self,
+        workers: &HashMap<u64, WorkerCaps>,
+        holding: &HashMap<u64, HashSet<String>>,
+    ) -> bool {
+        Instant::now() < self.until
+            && !workers.iter().any(|(id, c)| {
+                *id != self.session && c.name == self.worker && holding.contains_key(id)
+            })
+    }
+}
+
 /// Run one dispatched job and settle it: finish, requeue or fail.
+/// `worker` is the session's id and worker name.
 async fn supervise_job(
     state: Arc<HubState>,
-    job: Job,
+    mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
+    worker: (u64, String),
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
@@ -365,13 +395,28 @@ async fn supervise_job(
         return;
     };
     let err = chain(&err);
-    // Neither a dead session nor a failure before the worker saw the
-    // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
+    // A dead session is no build verdict: requeue so this worker (by
+    // dedupe key) or another one picks it up. A live session's error is
+    // the hub's own: one before the send, the hub failing to prepare the
+    // assignment (an input it lacks, or its daemon refused), is never
+    // the worker's loss, and fails the build at once.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    // A session that died before the assignment was sent lost nothing
+    // its worker ever had: that requeue is not counted.
+    let counted = dispatched || !session_dead;
+    if !counted || (session_dead && job.attempts < MAX_JOB_ATTEMPTS) {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
+        job.attempts += u32::from(counted);
+        // A worker restart drops the session but not the build: keep
+        // it for that worker until it re-registers, or the grace ends,
+        // instead of running it a second time elsewhere.
+        let (session, worker) = worker;
+        job.loss = (session_dead && dispatched).then(|| Loss {
+            worker,
+            session,
+            until: Instant::now() + state.worker_grace,
+        });
         state.requeue(job).await;
     } else {
         tracing::warn!(id = job.id, "build failed: {err}");
@@ -390,3 +435,6 @@ async fn supervise_job(
         state.finish(&job).await;
     }
 }
+
+#[cfg(test)]
+mod tests;
