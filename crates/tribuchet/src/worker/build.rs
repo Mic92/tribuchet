@@ -18,13 +18,15 @@ use claims::{ClaimState, Claimed, Wait};
 pub(super) use claims::{Claims, Wake};
 use import_pool::{ImportHandle, ImportPool};
 
+use super::lease::Lease;
 use super::pins;
-use super::{DaemonConn, Slot, WorkerCtx, unix_now};
+use super::{DaemonConn, WorkerCtx, unix_now};
 use crate::chunkio::ChannelReader;
 use crate::errors::chain;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{BuildAssignment, MAX_RESEND_ROUNDS, Need, TmpDirArchive};
+use crate::report::Ticker;
 use crate::tmpdir::unpack_tmp_dir;
 
 /// Where staging of one build stands after a hub message.
@@ -41,7 +43,7 @@ pub(super) struct ActiveBuild {
     pub(super) dir: PathBuf, // state_dir/builds/<id>
     pub(super) ctx: Arc<WorkerCtx>,
     /// None while staged as lookahead beyond the free slots.
-    pub(super) slot: Option<Slot>,
+    pub(super) lease: Option<Lease>,
     /// Input store paths valid in /nix/store (bind-mount sources).
     inputs: HashSet<String>,
     /// Paths this build claimed and imports, removed at dispatch.
@@ -67,6 +69,8 @@ pub(super) struct ActiveBuild {
     pool: Option<ImportPool>,
     chunks: ChunkStaging,
     tmp_unpacker: Option<Unpacker>,
+    /// When its staging says where it stands.
+    report: Ticker,
 }
 
 fn store_base(store_path: &str) -> &str {
@@ -97,7 +101,7 @@ impl ActiveBuild {
             assignment,
             dir,
             ctx,
-            slot: None,
+            lease: None,
             inputs: HashSet::new(),
             pending: HashSet::new(),
             infos: HashMap::new(),
@@ -114,6 +118,7 @@ impl ActiveBuild {
             pool: None,
             chunks,
             tmp_unpacker: None,
+            report: Ticker::new(),
         })
     }
 
@@ -427,6 +432,8 @@ pub(super) use validate::validate_assignment;
 #[path = "build/import_pool.rs"]
 mod import_pool;
 mod outputs;
+#[path = "build/report.rs"]
+mod report;
 pub(super) use agent_exec::supervise_agent;
 pub(super) use outputs::pack_outputs_and_extras;
 
@@ -455,6 +462,7 @@ mod tests {
             store_dir: "/nix/store".into(),
             fixed_output: false,
             inputs: vec![],
+            ..Default::default()
         }
     }
 
