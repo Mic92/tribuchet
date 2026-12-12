@@ -71,7 +71,7 @@ pub struct Out {
 }
 
 impl Out {
-    fn combined(&self) -> String {
+    pub fn combined(&self) -> String {
         format!("{}{}", self.stdout, self.stderr)
     }
 }
@@ -194,6 +194,14 @@ pub fn succeed(node: Node, cmd: &str) -> String {
     succeed_t(node, cmd, 900)
 }
 
+/// Whether `cmd` exits 0 on `node`; a timeout or an ssh transport failure is
+/// a harness error, not a no.
+pub fn succeeds(node: Node, cmd: &str) -> bool {
+    let o = run(node, cmd);
+    check_transport(&o, node, cmd);
+    o.code == 0
+}
+
 /// Run `cmd`, asserting a non-zero *command* exit, returning combined output.
 pub fn fail(node: Node, cmd: &str) -> String {
     let o = run(node, cmd);
@@ -222,13 +230,26 @@ pub fn wait_until_succeeds(node: Node, cmd: &str, secs: u64) {
     }
 }
 
-/// `journalctl ... | grep -c pattern`, tolerating no matches. `grep -c` drains
+/// A unit's journal as plain lines, for a shell pipeline: `-a`, since
+/// journalctl may show a long line with colour escapes as "[blob data]", and
+/// the escapes dropped, so that a pattern can span a field.
+pub fn journal(unit: &str) -> String {
+    format!("journalctl -a -u {unit} | sed 's/\\x1b\\[[0-9;]*m//g'")
+}
+
+/// A shell test that `unit`'s journal has more than `n` lines matching
+/// `pattern`.
+pub fn more_than(unit: &str, pattern: &str, n: i64) -> String {
+    format!("[ $({} | grep -c '{pattern}') -gt {n} ]", journal(unit))
+}
+
+/// `journal(unit) | grep -c pattern`, tolerating no matches. `grep -c` drains
 /// the whole stream, so journalctl never gets SIGPIPE (unlike `grep -q`, which
 /// closes the pipe early and would trip `set -o pipefail`).
 pub fn count(node: Node, unit: &str, pattern: &str) -> i64 {
     succeed(
         node,
-        &format!("journalctl -u {unit} | grep -c '{pattern}' || true"),
+        &format!("{} | grep -c '{pattern}' || true", journal(unit)),
     )
     .trim()
     .parse()
@@ -253,6 +274,41 @@ pub fn wait_journal(node: Node, unit: &str, pattern: &str, secs: u64) {
         );
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// `frozen_ms` and `wall_ms` of the hub's last usage line of build `id`,
+/// the id its `build-<id>` cgroup is named by; -1 for one the line lacks.
+pub fn build_usage(id: &str) -> (i64, i64) {
+    let last = format!("grep 'build usage' | grep -F '{id}' | tail -n 1");
+    let line = succeed(
+        Node::Hub,
+        &format!("journalctl -u tribuchet-hub | {last} || true"),
+    );
+    let n = |key: &str| {
+        let v = line.split_whitespace().find_map(|w| w.strip_prefix(key));
+        v.and_then(|v| v.parse().ok()).unwrap_or(-1)
+    };
+    (n("frozen_ms="), n("wall_ms="))
+}
+
+/// Runs `cmd` on the hub in the background as the unit `unit`: its output
+/// in /tmp/`unit`.out, its pid in .pid, its exit status in .rc.
+pub fn submit(unit: &str, cmd: &str) {
+    succeed(
+        Node::Hub,
+        &format!(
+            "systemd-run --unit={unit} bash -lc '{cmd} > /tmp/{unit}.out 2>&1 & echo $! > /tmp/{unit}.pid; \
+             rc=0; wait $! || rc=$?; echo $rc > /tmp/{unit}.rc'"
+        ),
+    );
+}
+
+/// The exit status of `submit`'s `unit`, once it ended, within `secs`.
+pub fn ended(unit: &str, secs: u64) -> String {
+    wait_until_succeeds(Node::Hub, &format!("test -s /tmp/{unit}.rc"), secs);
+    succeed(Node::Hub, &format!("cat /tmp/{unit}.rc"))
+        .trim()
+        .to_owned()
 }
 
 pub fn write_file(node: Node, path: &str, content: &str) {
