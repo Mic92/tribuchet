@@ -71,7 +71,7 @@ pub struct Out {
 }
 
 impl Out {
-    fn combined(&self) -> String {
+    pub fn combined(&self) -> String {
         format!("{}{}", self.stdout, self.stderr)
     }
 }
@@ -253,6 +253,21 @@ pub fn wait_journal(node: Node, unit: &str, pattern: &str, secs: u64) {
         );
         thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// `frozen_ms` and `wall_ms` of the hub's last usage line of build `id`,
+/// the id its `build-<id>` cgroup is named by; -1 for one the line lacks.
+pub fn build_usage(id: &str) -> (i64, i64) {
+    let last = format!("grep 'build usage' | grep -F '{id}' | tail -n 1");
+    let line = succeed(
+        Node::Hub,
+        &format!("journalctl -u tribuchet-hub | {last} || true"),
+    );
+    let n = |key: &str| {
+        let v = line.split_whitespace().find_map(|w| w.strip_prefix(key));
+        v.and_then(|v| v.parse().ok()).unwrap_or(-1)
+    };
+    (n("frozen_ms="), n("wall_ms="))
 }
 
 pub fn write_file(node: Node, path: &str, content: &str) {
