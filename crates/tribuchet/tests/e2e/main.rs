@@ -22,6 +22,7 @@
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
 mod harness;
+mod history;
 
 use std::time::Instant;
 
@@ -371,6 +372,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");

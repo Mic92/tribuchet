@@ -130,6 +130,9 @@ pub(super) async fn run_job(
                         "build usage"
                     );
                 }
+                if let Some(u) = &res.usage {
+                    state.record.result(&state.used, req, res.exit_code, u);
+                }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
