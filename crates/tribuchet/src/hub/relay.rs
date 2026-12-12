@@ -4,6 +4,8 @@ mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
 use outputs::{deliver_outputs, parse_extras, verify_set};
 pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tonic::Status;
 
+use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
@@ -37,18 +40,20 @@ pub(super) async fn send(
 }
 
 /// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// `dispatch` gets what the worker said of the build's run, which settles
+/// a loss of the session (hub/losses.rs).
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
-    dispatched: &mut bool,
+    dispatch: &mut Dispatch,
 ) -> Result<()> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
-    *dispatched = true;
+    dispatch.sent = true;
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -65,6 +70,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -108,14 +115,27 @@ pub(super) async fn run_job(
         };
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
-            worker_message::Msg::Resumed(_) => {
+            // restart). Its result arrives like any other. Its run may
+            // go on whatever happens to this session.
+            worker_message::Msg::Resumed(r) => {
+                let run = if r.finished {
+                    Run::Finished
+                } else {
+                    Run::Started
+                };
+                (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+            }
+            worker_message::Msg::Started(_) => {
+                dispatch.reached = dispatch.reached.max(Run::Started);
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
+            worker_message::Msg::Need(n) => {
+                dispatch.staged = true;
+                staging.handle_need(n, out_tx).await?;
+            }
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -127,12 +147,15 @@ pub(super) async fn run_job(
                         cpu_usec = u.cpu_usec,
                         peak_memory_bytes = u.peak_memory_bytes,
                         oom_killed = u.oom_killed,
+                        frozen_ms = u.frozen_ms,
                         "build usage"
                     );
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
+                // The run succeeded: a loss from here on is its delivery's.
+                dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
@@ -162,6 +185,7 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 
