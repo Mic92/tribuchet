@@ -5,8 +5,14 @@ package tribuchet.v1;
 // Worker-facing service. Workers dial the hub and keep a long-lived
 // bidirectional stream open (NAT-friendly; the hub never dials workers).
 service WorkerHub {
-  // Single bidi stream multiplexing registration, heartbeats, build
-  // assignment, path negotiation, chunk transfer, logs and results.
+  // A worker's control: registration, heartbeats, assignments, cancels,
+  // Needs, logs, results and acks. Opened first, on a connection of its
+  // own, so that no chunk is ever queued ahead of it.
+  rpc Control(stream WorkerMessage) returns (stream HubMessage);
+  // The same worker's bulk, on a second connection: chunks, manifests and
+  // tmp dirs. Its first message is a Register carrying only the session
+  // of the worker's open Control. A Register without one (a worker
+  // predating Control) is refused.
   rpc Session(stream WorkerMessage) returns (stream HubMessage);
 }
 
@@ -30,10 +36,17 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // The build is staged and its run starts: sent before its builder
+    // is spawned. A Resumed stands for it on a resume.
+    Started started = 9;
   }
 }
 
 message Resumed {
+  string build_id = 1;
+}
+
+message Started {
   string build_id = 1;
 }
 
@@ -121,6 +134,9 @@ message Register {
   // Advisory capacity, summed across workers to size the max-jobs of
   // the generated nix.conf fragment. Not the RequestJob dispatch path.
   uint32 max_jobs = 4;
+  // Random, chosen by the worker per session: names its Control to its
+  // Session.
+  bytes session = 7;
 }
 
 message Heartbeat {
