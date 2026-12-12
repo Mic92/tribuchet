@@ -22,7 +22,7 @@ use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
 use super::{PeerAuth, WorkerSvc};
-use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
+use crate::config::{Auth, HubConfig, default_chunk_cache_dir, default_record};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::worker_hub_server::WorkerHubServer;
@@ -144,6 +144,9 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         cfg.nix_config.clone(),
         chunks,
     ));
+    // What the hub learned is the build record's fold, before it serves.
+    let record = cfg.placement.record.clone().unwrap_or_else(default_record);
+    state.record.open(&record, &state.used);
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 
@@ -232,12 +235,14 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
     };
     // No drain on SIGTERM: hub state is reconstructed by the
     // replacement instance from worker re-registration (resumable
-    // build keys) and attach resubmission (deterministic dedupe
-    // keys), so exiting immediately cancels nothing.
+    // build keys), attach resubmission (deterministic dedupe keys)
+    // and the build record, so exiting cancels nothing. The exit
+    // waits only for the record's last commit, and that for a bound.
     tokio::select! {
         res = servers => res.map(|_| ()),
         () = sd::stop_requested() => {
             tracing::info!("SIGTERM: exiting, builds resume against the replacement instance");
+            state.record.stop().await;
             Ok(())
         }
     }
