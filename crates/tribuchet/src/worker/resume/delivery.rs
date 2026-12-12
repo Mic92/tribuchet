@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,6 +70,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// a freshly re-adopted build no session has assigned yet.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
+    /// Held for its agent (resume::wait_for_agent), with the Adopt call
+    /// it waits on, which a cancel takes and shuts down to wake it.
+    pub(in crate::worker) adopting: bool,
+    pub(in crate::worker) adopt_call: Option<UnixStream>,
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
     pub(in crate::worker) delivering: bool,
@@ -77,6 +82,16 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// The hub cancelled the run, which has not ended
+    /// (session::handle_cancel); an assignment voids that while the
+    /// run's loop has not taken the flag (adopt_assignment).
+    pub(in crate::worker) cancelled: bool,
+    /// While it waits for a build agent (WorkerCtx::wait_for_agent), the
+    /// number of the wait's start or of a takeover during it, unique in
+    /// the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: Option<u64>,
+    /// The hub's name for this worker, from the latest assignment.
+    pub(in crate::worker) worker_name: String,
 }
 
 impl ResumableBuild {
@@ -95,9 +110,14 @@ impl ResumableBuild {
                 build_id,
                 out_tx: None,
                 finished,
+                adopting: false,
+                adopt_call: None,
                 delivering: false,
                 dir,
                 log_tail: None,
+                cancelled: false,
+                wait: None,
+                worker_name: String::new(),
             },
         );
     }
@@ -198,10 +218,16 @@ pub(in crate::worker) struct PackedOutput {
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
     {
         let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
+        if let Some(e) = map.get_mut(key).filter(|e| e.dir == fin.dir) {
             // build_id may have changed via a resume assignment meanwhile
             persist_finished(key, &e.build_id, &fin);
-            e.finished = Some(Arc::new(fin));
+            (e.finished, e.cancelled) = (Some(Arc::new(fin)), false);
+        } else {
+            // A run killed for a Cancel whose key an assignment took
+            // (adopt_assignment): no result, its dir goes.
+            drop(map);
+            remove_build_dir(&fin.dir);
+            return;
         }
     }
     // A cancel flag the abort loop did not get to consume (the build
@@ -240,7 +266,7 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
     panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))

@@ -180,9 +180,10 @@ pub struct WorkerConfig {
     pub cert: PathBuf,
     #[serde(default = "default_key")]
     pub key: PathBuf,
-    /// Kill builds running longer than this many seconds.
-    #[serde(default = "default_build_timeout")]
-    pub build_timeout_secs: u64,
+    /// Kill builds running longer than this many seconds; unset, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub build_timeout_secs: Option<u64>,
     /// Kill builds producing no log output for this many seconds
     /// (Nix's max-silent-time); 0 disables.
     #[serde(default)]
@@ -230,8 +231,9 @@ pub struct WorkerConfig {
     /// agent count bounds concurrent builds.
     #[serde(default)]
     pub agent_sockets: Vec<PathBuf>,
-    /// Directory whose `*.sock` entries are appended to agent-sockets at
-    /// startup, for hosts that size the agent count at boot.
+    /// Directory whose `*.sock` entries are appended to agent-sockets,
+    /// for hosts that size the agent count at boot. Sockets created
+    /// later join within 10 s.
     #[serde(default)]
     pub agent_sockets_dir: Option<PathBuf>,
     /// Number of agents the worker spawns and supervises itself, for
@@ -277,9 +279,6 @@ fn default_cert() -> PathBuf {
 fn default_key() -> PathBuf {
     "/var/lib/tribuchet/tls/worker.key".into()
 }
-fn default_build_timeout() -> u64 {
-    24 * 3600
-}
 fn default_import_jobs() -> u32 {
     4
 }
@@ -321,7 +320,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.hub, "https://hub:7437");
         assert_eq!(cfg.max_jobs, 2);
-        assert_eq!(cfg.build_timeout_secs, 24 * 3600);
+        assert_eq!(cfg.build_timeout_secs, None, "no limit by default");
+        let set: WorkerConfig = toml::from_str("hub = \"x\"\nbuild-timeout-secs = 600").unwrap();
+        assert_eq!(set.build_timeout_secs, Some(600));
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/tribuchet/worker"));
         assert_eq!(
             cfg.emulate.get("aarch64-linux"),
