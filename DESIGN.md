@@ -243,4 +243,7 @@ the analogue of the socket-activated NixOS unit), the worker's
 launchd daemon execs a stable symlink that activation flips before
 restarting the daemon, and one socket-activated agent daemon per
 build user runs the builds. Both hub and worker run as the
-unprivileged `_tribuchet` user.
+unprivileged `_tribuchet` user. Under systemd, hub and worker ping its
+watchdog only while the runtime's own timer fires (`sd.rs`), and
+tokio's eager driver hand-off keeps a task that blocks one runtime
+thread from stopping that timer (`rt.rs`).
