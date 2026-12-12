@@ -30,7 +30,7 @@ pub(in crate::worker) async fn pack_outputs_and_extras(
     dir: &Path,
     spec: &sandbox::SandboxSpec,
     pack_root: Option<&OwnedFd>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<PackedOutput>, Vec<PackedExtra>)> {
     let extra_candidates = if spec.recursive_nix {
         query_all_valid_paths()
@@ -69,7 +69,7 @@ fn pack_outputs(
     spec: &sandbox::SandboxSpec,
     pack_root: Option<&OwnedFd>,
     extra_candidates: &BTreeSet<harmonia_store_path::StorePath>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Vec<PackedOutput>> {
     let mut candidates = scan_candidates(&spec.store_inputs, &spec.outputs);
     candidates.extend(extra_candidates.iter().cloned());
@@ -114,7 +114,7 @@ async fn pack_extras(
     outputs: &[PackedOutput],
     store_inputs: &[String],
     spec_outputs: &[String],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Vec<PackedExtra>> {
     let known: BTreeSet<&str> = store_inputs
         .iter()
@@ -252,7 +252,7 @@ fn pack_one_nar(
     host_path: &Path,
     frames_path: &Path,
     scan: Option<ScanArgs>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<NarPackResult> {
     let mut sink = scan.map(|(c, s)| RefScanSink::new(c, s));
     let mut frames = FrameWriter {
@@ -264,7 +264,7 @@ fn pack_one_nar(
     let mut total = 0u64;
     chunk_store_path(host_path, |c| {
         // A builder can exit instantly leaving a multi-TB sparse output.
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(err_msg("build timed out"));
         }
         total += c.data.len() as u64;
@@ -365,6 +365,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::errors::chain;
 
     /// pack_one_nar finds references while chunking and drops self-paths.
     #[test]
@@ -382,10 +383,28 @@ mod tests {
             &host,
             &dir.path().join("out.frames"),
             Some((&candidates, self_sp.as_ref())),
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
         )?;
         assert_eq!(res.references, vec![input.to_string()]);
         assert_eq!(res.chunks.len(), 1);
         Ok(())
+    }
+
+    /// Packing past its deadline ends as timed out; packing has no
+    /// deadline where the build had no limit.
+    #[test]
+    fn packing_ends_at_its_deadline_and_has_none_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("out");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("data"), "data\n").unwrap();
+        let frames = dir.path().join("out.frames");
+        let pack = |deadline| {
+            let packed = pack_one_nar(&host, &frames, None, deadline);
+            packed.map(|p| p.chunks.len()).map_err(|e| chain(&e))
+        };
+        let late = pack(Some(Instant::now())).unwrap_err();
+        assert!(late.contains("build timed out"), "late: {late}");
+        assert_eq!(pack(None), Ok(1), "packing with no deadline");
     }
 }
