@@ -2,6 +2,8 @@
 //! agents after a worker restart.
 
 mod delivery;
+#[cfg(test)]
+mod reaper_tests;
 
 use std::fs;
 use std::io;
