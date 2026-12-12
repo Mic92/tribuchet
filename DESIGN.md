@@ -187,6 +187,13 @@ dedupe key routes it back to the worker holding the build, which
 resumes (or just re-delivers the finished result) instead of building
 again.
 
+A dispatched build lost with its worker's session is requeued. A loss
+the worker resumes costs the build nothing; the fourth genuine loss (a
+run that started, its worker back without it) or the
+thirteenth loss in transport (every other loss) gives the build up:
+it is handed back to its clients' Nix, or, if fixed-output (it has
+network), it fails (`hub/losses.rs`, `give_up` in `hub.rs`).
+
 Worker redeploys are plain unit restarts: builds run under the
 per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
