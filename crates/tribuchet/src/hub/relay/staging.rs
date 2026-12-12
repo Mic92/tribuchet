@@ -469,6 +469,7 @@ mod tests {
             req: BuildRequest::default(),
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
+            path: Duration::ZERO,
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
