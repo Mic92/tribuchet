@@ -17,7 +17,8 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildProfile, BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
@@ -105,12 +106,35 @@ impl ResumableBuild {
 
 /// What a build used; all 0 when unknown (adopted after an agent restart,
 /// no cgroup, setup failure).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::worker) struct Usage {
     pub(in crate::worker) wall_ms: u64,
     pub(in crate::worker) cpu_usec: u64,
     pub(in crate::worker) peak_memory_bytes: u64,
     pub(in crate::worker) oom_killed: bool,
+    /// How it ran, as the arbiter sampled it; None, and absent from a
+    /// delivery persisted before it was kept, where it was not sampled.
+    pub(in crate::worker) profile: Option<Profile>,
+}
+
+/// BuildProfile as the worker persists it with a delivery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::worker) struct Profile {
+    running_usec: Vec<u64>,
+    cpu_usec: Vec<u64>,
+    runnable_milli: Vec<u32>,
+    memory_bytes: Vec<u64>,
+}
+
+impl From<BuildProfile> for Profile {
+    fn from(p: BuildProfile) -> Self {
+        Self {
+            running_usec: p.running_usec,
+            cpu_usec: p.cpu_usec,
+            runnable_milli: p.runnable_milli,
+            memory_bytes: p.memory_bytes,
+        }
+    }
 }
 
 impl From<sandbox_proto::agent::ExitNotice> for Usage {
@@ -120,6 +144,7 @@ impl From<sandbox_proto::agent::ExitNotice> for Usage {
             cpu_usec: n.cpu_usec,
             peak_memory_bytes: n.peak_memory_bytes,
             oom_killed: n.oom_killed,
+            profile: None,
         }
     }
 }
@@ -131,6 +156,12 @@ impl From<Usage> for BuildUsage {
             cpu_usec: u.cpu_usec,
             peak_memory_bytes: u.peak_memory_bytes,
             oom_killed: u.oom_killed,
+            profile: u.profile.map(|p| BuildProfile {
+                running_usec: p.running_usec,
+                cpu_usec: p.cpu_usec,
+                runnable_milli: p.runnable_milli,
+                memory_bytes: p.memory_bytes,
+            }),
         }
     }
 }
@@ -220,7 +251,7 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
         dedupe_key: key.to_string(),
         build_id: build_id.to_string(),
         exit_code: fin.exit_code,
-        usage: fin.usage,
+        usage: Box::new(fin.usage.clone()),
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
         extras: fin.extras.clone(),
@@ -269,7 +300,7 @@ fn deliver(
     out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
         build_id: build_id.into(),
         exit_code: fin.exit_code,
-        usage: Some(fin.usage.into()),
+        usage: Some(fin.usage.clone().into()),
         extras: fin
             .extras
             .iter()
