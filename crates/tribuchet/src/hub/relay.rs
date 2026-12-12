@@ -9,9 +9,11 @@ pub(super) use staging::WorkerSession;
 use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::metrics::Metrics;
@@ -23,8 +25,19 @@ use crate::proto::{
 };
 
 /// How long a dispatched build may run with no attach client listening
-/// before the hub cancels it on the worker.
-const CANCEL_GRACE: Duration = Duration::from_secs(10);
+/// before the hub may cancel it on the worker for a build that waits.
+pub(super) const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// How long such a build is kept for a client that may come back while
+/// no build waits for its slot: as long as a worker keeps a finished
+/// build nobody resumed.
+pub(super) const KEEP: Duration = Duration::from_mins(5);
+
+/// Whether a build whose clients have been gone for `gone` is given up;
+/// `wanted`: a client's queued build waits for a slot of its session.
+pub(super) fn given_up(gone: Duration, wanted: bool) -> bool {
+    gone > CANCEL_GRACE && (wanted || gone > KEEP)
+}
 
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
@@ -87,9 +100,10 @@ pub(super) async fn run_job(
             _ = abandon_check.tick(), if !cancel_sent => {
                 if job.replay.has_subscribers().await {
                     abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
+                } else if given_up(
+                    abandoned_since.get_or_insert_with(Instant::now).elapsed(),
+                    sess.wanted.load(Ordering::Relaxed),
+                ) {
                     tracing::info!(id = job.id, "no attach client left; cancelling build");
                     job.unlist();
                     send(
