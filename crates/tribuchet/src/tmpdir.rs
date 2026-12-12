@@ -71,8 +71,7 @@ fn read_file(r: &mut impl Read) -> Result<Option<TmpDirFile>, Error> {
 }
 
 /// zstd stream of the regular files directly inside `path`. Anything
-/// else (subdirectories, symlinks, the recursive-nix socket) is
-/// skipped.
+/// else (subdirectories, symlinks, sockets) is skipped.
 pub fn pack_zstd_dir(path: &Path) -> Result<Vec<u8>, Error> {
     let dir = open(
         path,
