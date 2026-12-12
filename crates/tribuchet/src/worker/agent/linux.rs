@@ -20,7 +20,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::{env, slice, thread};
 
 use rustix::io::{FdFlags, fcntl_setfd};
@@ -39,7 +38,7 @@ use sandbox_proto::agent::StartRequest;
 use super::{Build, Options, cgroup, make_readable, msg, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
-use crate::netpolicy::NetPolicy;
+use crate::netpolicy::{NetPolicy, own_addresses};
 use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
@@ -212,9 +211,7 @@ fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
     };
     let Some(tap) = fds.next() else { return };
     let net = presto_pasta::Config {
-        allow_flow: Some(Arc::new(move |d: &presto_pasta::FlowDst| {
-            policy.allows(d.proto, d.ip, d.port)
-        })),
+        allow_flow: Some(policy.flow_filter(own_addresses)),
         ..presto_pasta::Config::default()
     };
     let mut presto = presto_pasta::Presto::new(net, tap);
