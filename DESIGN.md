@@ -53,6 +53,44 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    later: required features). A system no connected worker serves is
    rejected immediately; otherwise submitters block and Nix's max-jobs
    bounds parallelism.
+   The queue is kept in an order. A build is due when it entered the
+   queue less the running time learned to follow a build of its name,
+   and the build due earliest is first. The hub learns that time from
+   the builds that succeed: an input that an earlier build here made
+   was waited for, so the maker's name is followed by the running time
+   of the build that listed it and by what follows that build's name,
+   over a chain of distinct names. A build's own running time is not
+   counted. With nothing learned (a name never seen, a restarted hub,
+   an input the hub did not build) builds are taken in the order they
+   entered the queue. A later build goes before an earlier one only if
+   it enters within the difference of their learned times. Each
+   dispatch logs the build's `path` and `waited` beside `expect_below`
+   (the same learned time). The hub exports by system the time learned
+   to follow each name something follows, a minute to a day
+   (`tribuchet_hub_below_seconds`), so that this bound can be watched,
+   and counts the succeeded runs with and without an input a run here
+   made (`tribuchet_hub_dependants_matched_total`, `_unmatched_total`):
+   one without teaches nothing, as behind a floating content-addressed
+   producer, whose scratch path is not its final one, or one this hub
+   did not run.
+   A request names its client: build.json's `client` where the Nix
+   writing it says, else the nix-daemon connection that runs attach
+   (Nix starts an external builder from the process serving the
+   connection that asked for the build), by boot, pid and start time.
+   The hub logs it as `owner` on the queueing line. It is not part of
+   the build: a client of another name joins a build in flight, and an
+   assignment does not carry it. Each dispatch logs the build's
+   `share`: the least, over the clients still waiting for it, of the
+   client's dominant share (Dominant Resource Fairness, Ghodsi et al.,
+   NSDI 2011), the cores the builds routed to workers hold for it, the
+   build itself not counted, over the connected workers' cores. A
+   routed build holds for the clients waiting for it when it was
+   taken, each once; the clients no request names are one client.
+   Share is not in the order: behind nix-grpc-store, which opens a
+   nix-daemon connection per build, each build is its own client and
+   holds nothing while it waits, so a client the hub can name would
+   wait behind every one of them. It can enter the order once
+   nix-grpc-store forwards each build's originating client.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
