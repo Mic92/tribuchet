@@ -24,6 +24,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
+#[path = "state/unservable.rs"]
+mod unservable;
 
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
@@ -341,7 +343,7 @@ impl HubState {
     }
 
     /// Returns the latest deadline a kept job is still waiting for.
-    async fn fail_unservable_now(&self) -> Option<Instant> {
+    async fn fail_unservable_now(self: &Arc<Self>) -> Option<Instant> {
         let mut queue = self.queue.lock().await;
         let mut kept = VecDeque::with_capacity(queue.len());
         let mut failed = Vec::new();
@@ -356,21 +358,11 @@ impl HubState {
                 Servability::Never => failed.push(j),
             }
         }
+        failed.iter().for_each(Job::unlist); // out of the queue: no submission joins it
         *queue = kept;
         drop(queue);
-        for job in failed {
-            tracing::warn!(
-                id = job.id,
-                "failing queued build: last capable worker left"
-            );
-            job.replay
-                .publish(attach_event::Event::Error(format!(
-                    "no connected worker builds for system {}",
-                    job.req.system
-                )))
-                .await;
-            self.finish(&job).await;
-        }
+        // Spawned before any await: each ends even if the caller is dropped.
+        let _ = tokio::spawn(self.clone().fail_each(failed)).await;
         due
     }
 }
@@ -387,7 +379,7 @@ mod tests {
         }
     }
 
-    fn queued(system: &str, replay: Arc<Replay>) -> Job {
+    pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         Job {
             id: "j1".into(),
             key: "k1".into(),
