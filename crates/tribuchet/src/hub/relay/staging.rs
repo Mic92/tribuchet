@@ -3,18 +3,20 @@
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_remote::DaemonStore as _;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
-use super::serve::{compute_recipe, serve_need};
+use super::serve::{Waits, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -28,11 +30,16 @@ use crate::proto::{
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
 
+mod report;
+#[cfg(test)]
+mod report_tests;
+
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
-    /// One job serves chunks at a time so imports see earlier shared
-    /// inputs as valid and fetch only their delta.
-    pub(super) serving: Semaphore,
+    /// One permit: the Need that sends the next chunk frame. A path is
+    /// asked for by one build only; the others wait on its claim
+    /// (spec/staging.qnt).
+    sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
 }
@@ -40,14 +47,25 @@ pub(in crate::hub) struct WorkerSession {
 impl WorkerSession {
     pub(in crate::hub) fn new() -> Self {
         Self {
-            serving: Semaphore::new(1),
+            sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// The right to send one chunk frame. tokio's Semaphore hands permits
+    /// out in the order asked, so a session's Needs send a frame each in
+    /// turn, and a small Need waits one frame per Need ahead of it. One
+    /// chunk sender at a time then waits for room on the session's
+    /// channel: a late manifest, which loses its place there whenever
+    /// run_job drops `progress`, stands behind that one sender and not
+    /// behind one for every Need in service.
+    pub(super) async fn send_permit(&self) -> SemaphorePermit<'_> {
+        self.sends.acquire().await.expect("never closed")
     }
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -64,7 +82,25 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
+    /// Needs that named chunks and were served whole, the chunks sent
+    /// for them and what those chunks' frames waited for, logged once,
+    /// when the worker says the build starts, else as the staging ends:
+    /// a worker sends a Need for each late manifest. The waits count the
+    /// frames of a Need still served too (serve.rs send_frame, report.rs).
+    needs: usize,
+    chunks: usize,
+    waits: Arc<Mutex<Waits>>,
+    /// Needs the worker sent, the first included (report.rs).
+    received: usize,
+    summed: bool,
     first_need: bool,
+    report: report::Ticker,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        self.summarize();
+    }
 }
 
 impl<'a> Staging<'a> {
@@ -80,8 +116,31 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
+            needs: 0,
+            chunks: 0,
+            waits: Arc::default(),
+            received: 0,
+            summed: false,
             first_need: true,
+            report: report::Ticker::new(),
         }
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked.
+    pub(super) fn summarize(&mut self) {
+        if !mem::replace(&mut self.summed, true) {
+            let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+            let (permit_us, send_us) = self.waits_us();
+            tracing::info!(id, needs, chunks, permit_us, send_us, "needs served");
+        }
+    }
+
+    /// The frames' permit and send waits so far, in µs: waits shorter
+    /// than a millisecond show.
+    fn waits_us(&self) -> (u64, u64) {
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let waits = self.waits.lock().unwrap();
+        (us(waits.permit), us(waits.stream))
     }
 
     /// Inputs for the assignment: a manifest where the recipe is
@@ -152,7 +211,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                self.chunks += r?;
+                self.needs += 1;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -170,9 +230,9 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
+        let waits = self.waits.clone();
         self.serving = Some(Box::pin(async move {
-            let _permit = sess.serving.acquire().await.expect("never closed");
-            serve_need(cache, job, &sent, needed, &out_tx).await?;
+            let served = serve_need(cache, job, &sent, needed, &out_tx, sess, &waits).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -182,6 +242,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| served)
         }));
     }
 
@@ -195,6 +256,7 @@ impl<'a> Staging<'a> {
                 return Err(err_msg(format!("worker requested unoffered path {p}")));
             }
         }
+        self.received += 1;
         let first = self.first_need;
         self.update_known(&n.paths);
         self.first_need = false;
@@ -258,7 +320,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,
@@ -433,7 +495,7 @@ mod tests {
         }
     }
 
-    fn info(path: &str, refs: &[&str]) -> Info {
+    pub(super) fn info(path: &str, refs: &[&str]) -> Info {
         sized(path, refs, 0)
     }
 
@@ -462,7 +524,7 @@ mod tests {
         assert_eq!(seq(&ordered), vec![dep, lib]);
     }
 
-    fn test_job() -> Job {
+    pub(super) fn test_job() -> Job {
         Job {
             id: "0123456789abcdef0123456789abcdef".into(),
             key: "k".into(),
@@ -524,3 +586,6 @@ mod tests {
         assert_eq!(ordered.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod serving_tests;
