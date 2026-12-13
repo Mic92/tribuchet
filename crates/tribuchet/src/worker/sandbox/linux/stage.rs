@@ -88,7 +88,13 @@ pub fn setup_stage() -> ! {
 
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 4;
 
-fn enter_and_exec(spec: &SandboxSpec, status_file: &fs::File) -> io::Result<Infallible> {
+pub(in crate::worker::sandbox) fn enter_and_exec(
+    spec: &SandboxSpec,
+    status_file: &fs::File,
+) -> io::Result<Infallible> {
+    if let Some(why) = spec.unconfined() {
+        return Err(io::Error::other(format!("refusing a build {why}")));
+    }
     // The agent placed this process in the build cgroup before the
     // spec arrived on stdin; CLONE_NEWCGROUP below roots the namespace
     // there.
