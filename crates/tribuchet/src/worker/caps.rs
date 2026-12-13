@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::WorkerCtx;
 use crate::config::WorkerConfig;
-use crate::proto::{BuildAssignment, SystemCaps};
+use crate::proto::{BuildAssignment, NETWORK, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
 /// builder as in-namespace root (containers, systemd-nspawn).
@@ -48,14 +48,30 @@ fn kvm_usable(dev: &Path) -> bool {
 /// Per-system capability list for Register; native systems get the
 /// full feature set, emulated ones only the baseline.
 pub(super) fn system_caps(opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<SystemCaps> {
-    let native = local_features(true, opts);
-    let emulated = local_features(false, opts);
+    caps_of(opts, &|s| ctx.emulators.contains_key(s), ctx.fod_isolation)
+}
+
+/// system_caps of a worker that emulates the systems `emulated` says,
+/// and, whatever the system, NETWORK where a build with network gets a
+/// network of its own (`fod_isolation`).
+fn caps_of(
+    opts: &WorkerConfig,
+    emulated: &dyn Fn(&str) -> bool,
+    fod_isolation: bool,
+) -> Vec<SystemCaps> {
+    let [native, foreign] = [true, false].map(|is_native| {
+        let mut features = local_features(is_native, opts);
+        if fod_isolation {
+            features.push(NETWORK.to_owned());
+        }
+        features
+    });
     opts.systems
         .iter()
         .map(|s| SystemCaps {
             system: s.clone(),
-            features: if ctx.emulators.contains_key(s) {
-                emulated.clone()
+            features: if emulated(s.as_str()) {
+                foreign.clone()
             } else {
                 native.clone()
             },
@@ -75,6 +91,22 @@ pub fn host_system() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NETWORK is advertised for every system, emulated or not, just
+    /// where a build with network gets a network of its own.
+    #[test]
+    fn network_is_advertised_where_a_build_with_network_gets_its_own() {
+        let opts: WorkerConfig =
+            toml::from_str("hub = \"x\"\nsystems = [\"x86_64-linux\", \"aarch64-linux\"]").unwrap();
+        let advertised = |fod_isolation| {
+            let caps = caps_of(&opts, &|s| s == "aarch64-linux", fod_isolation);
+            caps.iter()
+                .map(|c| c.features.contains(&NETWORK.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(advertised(true), [true, true]);
+        assert_eq!(advertised(false), [false, false]);
+    }
 
     #[test]
     fn uid_range_detection() {

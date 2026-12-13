@@ -60,7 +60,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         return Ok(DECLINE_EXIT_CODE);
     }
     let attrs = build.attrs();
-    let fixed_output = build.network_allowed(attrs.as_ref());
+    let told = build.fixed_output(attrs.as_ref());
+    let fixed_output = sends_fixed_output(told);
     let required_features = required_system_features(&build.env, attrs.as_ref());
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
     tracing::info!(fixed_output, system = %build.system, "submitting build");
@@ -104,7 +105,12 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         )
         .await?
         {
-            Outcome::Done(code) => return Ok(code),
+            Outcome::Done(code) => {
+                if let Some(hint) = untold_hint(told, code) {
+                    eprintln!("tribuchet: {hint}");
+                }
+                return Ok(code);
+            }
             Outcome::Retry(e) => {
                 attempts += 1;
                 if attempts > RECONNECT_ATTEMPTS {
@@ -119,6 +125,27 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         }
     }
 }
+
+/// Whether attach sends a build build_json `told` of as fixed-output:
+/// only one at the path of the hash it declares (BuildJson::fixed_output).
+fn sends_fixed_output(told: Option<bool>) -> bool {
+    told == Some(true)
+}
+
+/// The line for the log of a build that ended with `code`, as
+/// fixed_output `told` it: one declaring a hash it is not at gets no
+/// network (DESIGN.md, Known limitations), whether its builder ran or a
+/// worker failed first. Nix checks its output's hash only after attach
+/// exits, so whatever its code, but a decline, which Nix then builds.
+fn untold_hint(told: Option<bool>, code: i32) -> Option<&'static str> {
+    let hint = "tribuchet gives it no network: it found its output not at a path it derives \
+                from the outputHash it declares (as under --check, --rebuild or --repair); it \
+                derives none for git hashing or a hash it cannot read (DESIGN.md)";
+    (told == Some(false) && code != DECLINE_EXIT_CODE).then_some(hint)
+}
+
+#[cfg(test)]
+mod fod_tests;
 
 enum Outcome {
     Done(i32),

@@ -203,12 +203,13 @@ in
           max-log-size = 67108864;
           emulate.aarch64-linux = "''${pkgs.pkgsStatic.qemu-user}/bin/qemu-aarch64";
           # flow policy for the fixed-output build network:
-          # ordered rules, first match wins, then `default`
+          # ordered rules, first match wins, then `default` for a
+          # public destination; a private one needs a rule
           fod-network = {
             default = "allow";
             rules = [
               {
-                action = "deny";
+                action = "allow";
                 dst = "10.0.0.0/8";
               }
               {
