@@ -3,16 +3,17 @@
 //! socket, with file descriptors attached via SCM_RIGHTS. gRPC cannot
 //! carry fds, hence the separate protocol.
 
-use std::io::{self, IoSlice, IoSliceMut, Read, Write};
+use std::io::{self, IoSlice, IoSliceMut, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::result;
 
 use prost::Message;
+use rustix::io::Errno;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+    SendAncillaryMessage, SendFlags, recvmsg, send, sendmsg,
 };
 
 use crate::agent::{self, call, reply};
@@ -20,6 +21,15 @@ use crate::agent::{self, call, reply};
 /// Peers are worker and agent on the same host; anything bigger than
 /// this is a corrupted length prefix, not a real message.
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Flags for every send on a socket whose peer may be gone: EPIPE, not
+/// SIGPIPE, whatever the socket's origin. On Apple std sets
+/// SO_NOSIGPIPE only on sockets it creates, not from pair or accept.
+#[cfg(not(target_vendor = "apple"))]
+pub const NO_SIGPIPE: SendFlags = SendFlags::NOSIGNAL;
+// rustix lacks NOSIGNAL for Apple; XNU honours it (sys/socket.h).
+#[cfg(target_vendor = "apple")]
+pub const NO_SIGPIPE: SendFlags = SendFlags::from_bits_retain(libc::MSG_NOSIGNAL.cast_unsigned());
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -65,13 +75,16 @@ fn send_message(sock: &UnixStream, body: &impl Message, fds: &[RawFd]) -> Result
     if !borrowed.is_empty() && !cmsg.push(SendAncillaryMessage::ScmRights(&borrowed)) {
         return Err(Error::TooManyFds);
     }
-    let sent = sendmsg(sock, &iov, &mut cmsg, SendFlags::empty())
+    let mut sent = sendmsg(sock, &iov, &mut cmsg, NO_SIGPIPE)
         .map_err(io::Error::from)
         .map_err(ioerr("sending message"))?;
-    if sent < buf.len() {
-        (&mut &*sock)
-            .write_all(&buf[sent..])
-            .map_err(ioerr("sending message"))?;
+    // The rest with the same flags: std's write passes none on Apple.
+    while sent < buf.len() {
+        match send(sock, &buf[sent..], NO_SIGPIPE) {
+            Ok(n) => sent += n,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(ioerr("sending message")(e.into())),
+        }
     }
     Ok(())
 }
@@ -165,9 +178,9 @@ pub fn recv_reply(sock: &UnixStream) -> Result<(reply::Reply, Vec<OwnedFd>)> {
 mod tests {
     use super::*;
     use crate::agent::{AdoptRequest, ERROR_BUSY, StartReply};
-    use std::fs;
     use std::os::fd::AsRawFd;
-    use std::thread;
+    use std::process::Command;
+    use std::{env, fs, thread};
 
     #[test]
     fn call_roundtrip_with_fds() {
@@ -259,5 +272,33 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap();
         drop(a);
         assert!(recv_reply(&b).is_err());
+    }
+
+    /// With SIGPIPE at its default action, a send to a closed peer is an
+    /// EPIPE error, not death. The send runs in a child process, which
+    /// that death would take down instead of the test runner.
+    #[test]
+    fn a_send_to_a_closed_peer_is_an_error_not_sigpipe() {
+        const CHILD: &str = "SANDBOX_PROTO_SIGPIPE_CHILD";
+        if env::var_os(CHILD).is_some() {
+            // SAFETY: sets the default action; no handler runs.
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            let (a, b) = UnixStream::pair().unwrap();
+            drop(b);
+            let Err(Error::Io { source, .. }) = send_error(&a, "gone") else {
+                panic!("the send did not fail with an I/O error");
+            };
+            assert_eq!(source.raw_os_error(), Some(libc::EPIPE));
+            return;
+        }
+        let status = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "framing::tests::a_send_to_a_closed_peer_is_an_error_not_sigpipe",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child: {status}");
     }
 }

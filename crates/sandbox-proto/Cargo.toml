@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 prost.workspace = true
 thiserror.workspace = true
 rustix = { workspace = true, features = ["net"] }

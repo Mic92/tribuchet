@@ -10,8 +10,8 @@ use rustix::mount::{
     mount_bind_recursive, mount_change, mount_remount, move_mount, open_tree, unmount,
 };
 use rustix::net::{
-    AddressFamily, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags,
-    SocketType, recv, sendmsg, socket_with,
+    AddressFamily, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SocketFlags, SocketType,
+    recv, sendmsg, socket_with,
 };
 use rustix::process::{
     DumpableBehavior, Gid, Pid, Resource, Rlimit, Uid, WaitOptions, getrlimit, pivot_root,
@@ -23,6 +23,7 @@ use rustix::thread::{
     LinkNameSpaceType, UnshareFlags, move_into_link_name_space, set_thread_gid, set_thread_groups,
     set_thread_uid, unshare_unsafe,
 };
+use sandbox_proto::framing::NO_SIGPIPE;
 use std::convert::Infallible;
 use std::ffi::CString;
 use std::fmt::Display;
@@ -208,13 +209,8 @@ fn attach_net(sock: &OwnedFd) -> io::Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut cmsg = SendAncillaryBuffer::new(&mut space);
     cmsg.push(SendAncillaryMessage::ScmRights(&fds));
-    sendmsg(
-        sock,
-        &[io::IoSlice::new(b"tap")],
-        &mut cmsg,
-        SendFlags::empty(),
-    )
-    .map_err(ioerr("sending tap fd"))?;
+    sendmsg(sock, &[io::IoSlice::new(b"tap")], &mut cmsg, NO_SIGPIPE)
+        .map_err(ioerr("sending tap fd"))?;
     let mut ack = [0u8; 2];
     match recv(sock, &mut ack, RecvFlags::empty()) {
         Ok((n, _)) if n > 0 => Ok(()),

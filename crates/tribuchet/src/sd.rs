@@ -162,6 +162,13 @@ fn launchd_socket_fds(name: &str) -> Result<Vec<RawFd>, Error> {
     let out = unsafe { slice::from_raw_parts(fds, cnt) }.to_vec();
     // launch_activate_socket allocates the fd array with malloc.
     unsafe { libc::free(fds.cast()) };
+    // Accepted sockets inherit SO_NOSIGPIPE from the listener (XNU
+    // sonewconn); std and mio set it only on sockets they create.
+    for &fd in &out {
+        // SAFETY: launchd passed this fd; it stays open here.
+        let sock = unsafe { BorrowedFd::borrow_raw(fd) };
+        rustix::net::sockopt::set_socket_nosigpipe(sock, true).map_err(io::Error::from)?;
+    }
     Ok(out)
 }
 
