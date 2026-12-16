@@ -1,5 +1,8 @@
 //! Build submission: request validation, dedupe keys, the AttachHub service.
 
+#[cfg(test)]
+mod decline_note;
+
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
@@ -125,10 +128,22 @@ pub(super) struct AttachSvc {
 
 type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
 
+/// What a declined client reads in its build's log. Without it a
+/// client whose Nix cannot build the derivation either is left with a
+/// bare exit code; the reason was in the hub's journal alone.
+fn decline_note(system: &str, features: &[String]) -> String {
+    let mut what = format!("system {system}");
+    if !features.is_empty() {
+        what = format!("{what} with the required features {}", features.join(", "));
+    }
+    format!("tribuchet: no connected worker builds for {what}; the hub declines the build\n")
+}
+
 impl AttachSvc {
     /// Block until a worker can serve `system`+`features`, or return a
-    /// decline stream (single exit-code event, so a patched Nix falls
-    /// back to a local build). `None` means a worker is now available.
+    /// decline stream (a note for the build's log, then the exit code,
+    /// so a patched Nix falls back to a local build). `None` means a
+    /// worker is now available.
     /// Platforms we never expect to see decline without any wait.
     async fn await_capable_worker(
         &self,
@@ -138,7 +153,11 @@ impl AttachSvc {
         let decline = || {
             tracing::info!(system, "no capable worker; declining");
             Metrics::inc(&self.state.metrics.declined);
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let note = decline_note(system, features).into_bytes();
+            let _ = tx.try_send(Ok(AttachEvent {
+                event: Some(attach_event::Event::Log(note)),
+            }));
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
