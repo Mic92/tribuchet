@@ -47,11 +47,14 @@ fn try_connect_now(path: &Path) -> io::Result<UnixStream> {
         net::SocketFlags::CLOEXEC,
         None,
     )?;
-    // macOS has no SOCK_CLOEXEC; std sets the flag afterwards too.
+    // As std's Socket::new_raw: no SOCK_CLOEXEC on macOS, so the flag
+    // is set afterwards, and SO_NOSIGPIPE keeps writes from raising SIGPIPE.
     #[cfg(not(target_os = "linux"))]
     let fd = {
         let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        #[cfg(target_vendor = "apple")]
+        net::sockopt::set_socket_nosigpipe(&fd, true)?;
         fd
     };
     ioctl_fionbio(&fd, true)?;
