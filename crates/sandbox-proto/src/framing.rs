@@ -295,14 +295,17 @@ mod tests {
             assert_eq!(source.raw_os_error(), Some(libc::EPIPE));
             return;
         }
-        let status = Command::new(env::current_exe().unwrap())
+        let child = Command::new(env::current_exe().unwrap())
             .args([
                 "--exact",
                 "framing::tests::a_send_to_a_closed_peer_is_an_error_not_sigpipe",
             ])
             .env(CHILD, "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "child: {status}");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "child: {}", child.status);
+        // A renamed test would match nothing and pass by running none.
+        assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
     }
 }
