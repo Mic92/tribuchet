@@ -5,9 +5,10 @@
 //! At startup the agent creates a user namespace mapping in-ns
 //! 0..65536 to its uid block. Writing another namespace's uid_map
 //! needs CAP_SETUID in the parent namespace, so the agent unit runs
-//! with AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN; the
-//! setuid/setgid caps are dropped right after the write, CAP_CHOWN
-//! stays for handing each build cgroup to its mapped root uid.
+//! with AmbientCapabilities=CAP_SETUID CAP_SETGID CAP_CHOWN
+//! CAP_SYS_RESOURCE; the setuid/setgid caps are dropped right after the
+//! write, CAP_CHOWN stays for handing each build cgroup to its mapped
+//! root uid, CAP_SYS_RESOURCE for each build's oom_score_adj floor.
 //! Sandboxed builds join that namespace via the worker's setup
 //! stage, spawned here.
 
@@ -32,7 +33,7 @@ use rustix::net::{
 use rustix::process::getuid;
 use rustix::process::{Gid, Pid, PidfdFlags, Uid, pidfd_open};
 use rustix::thread::{
-    LinkNameSpaceType, move_into_link_name_space, set_thread_gid, set_thread_uid,
+    CapabilitySet, LinkNameSpaceType, move_into_link_name_space, set_thread_gid, set_thread_uid,
 };
 use sandbox_proto::agent::StartRequest;
 
@@ -111,10 +112,7 @@ pub(super) fn stage_tmp_dir(
         .map_err(io_ctx("setting permissions on", scratch_root))?;
     let exe = env::current_exe()?;
     let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
-    let status = Command::new(exe)
-        .arg(FS_HELPER_ARG)
-        .arg(ns_path)
-        .arg("unpack")
+    let status = fs_helper(&exe, &ns_path, "unpack")
         .arg(build_dir)
         .stdin(Stdio::from(fs::File::from(pack)))
         .status()?;
@@ -314,16 +312,21 @@ fn run_in_userns(confinement: &Confinement, op: &str, paths: &[PathBuf]) -> Resu
         .ok_or_else(|| msg("no pre-mapped user namespace"))?;
     let exe = env::current_exe()?;
     let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
-    let status = Command::new(exe)
-        .arg(FS_HELPER_ARG)
-        .arg(ns_path)
-        .arg(op)
-        .args(paths)
-        .status()?;
+    let status = fs_helper(&exe, &ns_path, op).args(paths).status()?;
     if !status.success() {
         return Err(msg(format!("userns fs helper exited with {status}")));
     }
     Ok(())
+}
+
+/// The command of the re-exec'd helper. Its memory follows the files
+/// of a build (one queued path per directory entry of the outputs), so
+/// it gives up the agent's OOM protection as a builder does.
+fn fs_helper(exe: &Path, ns_path: &Path, op: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg(FS_HELPER_ARG).arg(ns_path).arg(op);
+    sandbox::unprotect_from_oom(&mut cmd);
+    cmd
 }
 
 /// Entry point of the re-exec'd helper: joins the agent's user
@@ -377,11 +380,13 @@ pub fn fs_helper_stage() -> ! {
 }
 
 /// Confinement hook of the direct-exec path (no sandbox spec):
-/// seatbelt-profile requests have no Linux equivalent there.
-pub(super) fn confine(_cmd: &mut Command, req: &StartRequest, _build_dir: &str) -> Result<()> {
+/// seatbelt-profile requests have no Linux equivalent there; the
+/// builder gives up the agent's OOM protection as a sandboxed one does.
+pub(super) fn confine(cmd: &mut Command, req: &StartRequest, _build_dir: &str) -> Result<()> {
     if !req.profile.is_empty() {
         return Err(msg("seatbelt profiles are only supported on macOS"));
     }
+    sandbox::unprotect_from_oom(cmd);
     Ok(())
 }
 
@@ -412,21 +417,33 @@ impl Userns {
     }
 }
 
-/// Drop the agent's capabilities down to CAP_CHOWN; only handing the
-/// build cgroups to their mapped root uid still needs privilege after
-/// the map write.
+/// Drop the agent's capabilities down to CAP_CHOWN, which hands the
+/// build cgroups to their mapped root uid, and CAP_SYS_RESOURCE if the
+/// unit granted it, which lets a build reset its oom_score_adj floor
+/// (sandbox::unprotect_from_oom).
 fn drop_caps() -> Result<()> {
     rustix::thread::clear_ambient_capability_set().map_err(err_ctx("clearing the ambient set"))?;
+    let granted = rustix::thread::capabilities(None)
+        .map_err(err_ctx("reading the capability sets"))?
+        .permitted;
+    let keep = kept_caps(granted);
     rustix::thread::set_capabilities(
         None,
         rustix::thread::CapabilitySets {
-            effective: rustix::thread::CapabilitySet::CHOWN,
-            permitted: rustix::thread::CapabilitySet::CHOWN,
+            effective: keep,
+            permitted: keep,
             inheritable: rustix::thread::CapabilitySet::empty(),
         },
     )
     .map_err(err_ctx("reducing the capability sets"))?;
     Ok(())
+}
+
+/// What the agent keeps of the capabilities it was started with. An
+/// agent the worker spawned has no CAP_SYS_RESOURCE (agent_spawn.rs),
+/// and asking for a capability that was not granted fails.
+fn kept_caps(granted: CapabilitySet) -> CapabilitySet {
+    CapabilitySet::CHOWN | (granted & CapabilitySet::SYS_RESOURCE)
 }
 
 /// systemd-activated listener (the socket unit's fd), or None when not
@@ -529,5 +546,42 @@ mod tests {
         let err = spawn_builder(&confinement, &req, dir.path(), dir.path(), &log).unwrap_err();
         assert!(err.to_string().contains("refusing an unsandboxed build"));
         Ok(())
+    }
+
+    #[test]
+    fn the_agent_keeps_sys_resource_only_where_granted() {
+        let spawned = CapabilitySet::SETUID | CapabilitySet::SETGID | CapabilitySet::CHOWN;
+        assert_eq!(kept_caps(spawned), CapabilitySet::CHOWN);
+        assert_eq!(
+            kept_caps(spawned | CapabilitySet::SYS_RESOURCE),
+            CapabilitySet::CHOWN | CapabilitySet::SYS_RESOURCE
+        );
+        assert_eq!(
+            kept_caps(CapabilitySet::all()),
+            kept_caps(spawned | CapabilitySet::SYS_RESOURCE)
+        );
+    }
+
+    /// The filesystem helper does not keep its agent's OOM score. `sh`
+    /// stands in for the helper binary: it runs the script that is named
+    /// like the helper's first argument.
+    #[test]
+    fn the_fs_helper_does_not_keep_its_agents_oom_score() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "read -r adj </proc/self/oom_score_adj; echo adj=$adj; \
+                      [ \"$adj\" = 0 ] || ! (echo 0 >/proc/self/oom_score_adj) 2>/dev/null";
+        fs::write(dir.path().join(FS_HELPER_ARG), script).unwrap();
+        let (own, out) = sandbox::at_oom_score_1000(|| {
+            fs_helper(Path::new("/bin/sh"), Path::new("ns"), "op")
+                .current_dir(dir.path())
+                .output()
+        });
+        let out = out.unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "the helper kept its agent's score: {said}"
+        );
+        assert_eq!(own, "1000", "the agent's own score moved");
     }
 }
