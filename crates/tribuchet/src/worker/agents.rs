@@ -27,6 +27,7 @@ use sandbox_proto::agent::{
 use sandbox_proto::framing;
 
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
+use crate::fsutil::io_ctx;
 use crate::sockpath;
 
 /// How long the worker waits on an agent call it bounds (Status,
@@ -148,7 +149,7 @@ impl AgentPool {
     pub(super) fn start(
         &self,
         req: &StartRequest,
-        tmp_pack: &fs::File,
+        tmp_pack: &Path,
         log: &fs::File,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
@@ -165,7 +166,16 @@ impl AgentPool {
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            match AgentBuild::start(&socket, req, tmp_pack, log) {
+            // Its own file offset per attempt: an agent that died
+            // partway through reading the pack has advanced the last one.
+            let pack = match fs::File::open(tmp_pack) {
+                Ok(pack) => pack,
+                Err(e) => {
+                    self.release(socket);
+                    return Err(io_ctx("opening", tmp_pack)(e).into());
+                }
+            };
+            match AgentBuild::start(&socket, req, &pack, log) {
                 Ok(build) => return Ok((socket, build)),
                 Err(e) if unreachable(&e) => {
                     tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));

@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashMap;
+use std::io::Read;
 use std::os::fd::IntoRawFd;
 use std::{env, thread};
 
@@ -124,15 +125,14 @@ fn start_skips_unreachable_agents() -> Result<()> {
     let pool = AgentPool::new(sockets);
     let build_id = "00000000000000000000000000000002";
     let req = start_request(build_id, "true".into(), vec![]);
-    let pack = fs::File::open(&pack_path)?;
     let log = fs::File::create(dir.path().join("build.log"))?;
-    let (socket, build) = pool.start(&req, &pack, &log, || false, || {})?;
+    let (socket, build) = pool.start(&req, &pack_path, &log, || false, || {})?;
     assert_eq!(socket, live);
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert_eq!(pool.down_sockets(), vec![dead, stale, missing]);
     assert_eq!(pool.usable(), 1);
     pool.release(live.clone());
-    let busy = pool.start(&req, &pack, &log, || false, || {});
+    let busy = pool.start(&req, &pack_path, &log, || false, || {});
     assert!(busy.is_err());
     assert_eq!(pool.usable(), 1);
     cleanup(&live, build_id)
@@ -148,14 +148,13 @@ fn start_waits_for_an_agent() -> Result<()> {
     let pool = AgentPool::new(vec![socket.clone()]);
     let build_id = "00000000000000000000000000000003";
     let req = start_request(build_id, "true".into(), vec![]);
-    let pack = fs::File::open(&pack_path)?;
     let log = fs::File::create(dir.path().join("build.log"))?;
-    let Err(e) = pool.start(&req, &pack, &log, || true, || {}) else {
+    let Err(e) = pool.start(&req, &pack_path, &log, || true, || {}) else {
         panic!("started on an unreachable agent");
     };
     assert_eq!(chain(&e), "build cancelled");
     thread::scope(|s| {
-        let started = s.spawn(|| pool.start(&req, &pack, &log, || false, || {}));
+        let started = s.spawn(|| pool.start(&req, &pack_path, &log, || false, || {}));
         thread::sleep(Duration::from_millis(1500));
         assert!(!started.is_finished(), "the build did not wait");
         spawn_agent(&socket, dir.path().join("down"))?;
@@ -165,6 +164,33 @@ fn start_waits_for_an_agent() -> Result<()> {
         assert_eq!(build.wait_exit()?.exit_code, 0);
         cleanup(&socket, build_id)
     })
+}
+
+/// An agent that reads part of the pack and then drops the call: the
+/// next agent still unpacks the whole pack.
+#[test]
+fn a_retry_reads_the_pack_from_its_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (live, pack_path) = spawn_test_agent(dir.path())?;
+    let partial = dir.path().join("partial.sock");
+    let listener = sockpath::bind(&partial)?;
+    let reader = thread::spawn(move || -> Result<()> {
+        let (conn, _) = listener.accept()?;
+        let (_, fds) = framing::recv_call(&conn)?;
+        let mut pack = fs::File::from(fds.into_iter().next().unwrap());
+        pack.read_exact(&mut [0; 4])?;
+        Ok(())
+    });
+    let pool = AgentPool::new(vec![live.clone(), partial.clone()]);
+    let build_id = "00000000000000000000000000000004";
+    let req = start_request(build_id, "true".into(), vec![]);
+    let log = fs::File::create(dir.path().join("build.log"))?;
+    let (socket, build) = pool.start(&req, &pack_path, &log, || false, || {})?;
+    reader.join().unwrap()?;
+    assert_eq!(socket, live);
+    assert_eq!(build.wait_exit()?.exit_code, 0);
+    assert_eq!(pool.down_sockets(), vec![partial]);
+    cleanup(&live, build_id)
 }
 
 /// The generated seatbelt profile, applied by a real agent: the

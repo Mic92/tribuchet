@@ -19,7 +19,6 @@ use crate::errors::chain;
 #[cfg(target_os = "macos")]
 use crate::errors::err_msg;
 use crate::errors::{Result, err_ctx};
-use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
 #[cfg(target_os = "linux")]
@@ -140,8 +139,7 @@ impl ActiveBuild {
             .open(self.dir.join("build.log"))?;
         let (socket, build) = self.ctx.agents.start(
             &req,
-            &fs::File::open(self.dir.join("top.tmpdir.zst"))
-                .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
+            &self.dir.join("top.tmpdir.zst"),
             &log_w,
             || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
             || self.tell_waiting(),
