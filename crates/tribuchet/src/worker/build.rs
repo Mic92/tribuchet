@@ -417,6 +417,8 @@ impl ActiveBuild {
 
 #[path = "build/agent_exec.rs"]
 mod agent_exec;
+#[cfg(test)]
+mod agent_exec_tests;
 #[path = "build/chunks.rs"]
 mod chunks;
 #[path = "build/claims.rs"]

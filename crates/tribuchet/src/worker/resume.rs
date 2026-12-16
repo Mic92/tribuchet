@@ -19,7 +19,8 @@ use crate::fsutil::io_ctx;
 
 pub(super) use delivery::{
     FinishedBuild, OutChunk, PackedExtra, PackedOutput, ResumableBuild, Usage, ack_delivery,
-    execute_to_finished, record_finished, serve_chunks, spawn_resumable_reaper, try_deliver,
+    execute_to_finished, persist_finished, record_finished, serve_chunks, spawn_resumable_reaper,
+    try_deliver,
 };
 
 /// Pick up builds a previous worker instance left behind: still
@@ -114,8 +115,10 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
     }
 }
 
-/// Clean up agent builds without an on-disk record, left by a Start
-/// that raced the previous worker's shutdown. They fail every later
+/// Clean up builds that agents in the pool still hold: one without an
+/// on-disk record, left by a Start that raced the previous worker's
+/// shutdown, or one whose record is a finished result, left by a
+/// worker stopped before the agent's Cleanup. They fail every later
 /// Start on their agent with Busy. Runs after adoption, so adopted
 /// agents are already out of the pool. The query activates every agent,
 /// so idle ones are told to exit again.
