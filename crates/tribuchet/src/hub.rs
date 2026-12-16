@@ -27,6 +27,8 @@ use crate::proto::{
 };
 
 mod chunkcache;
+#[cfg(test)]
+mod departure;
 mod metrics;
 mod relay;
 mod serve;
@@ -84,12 +86,14 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        // Remember the platform so a build for it briefly waits for the
+        // worker to reconnect instead of declining immediately. First:
+        // once the worker is out of the connected set, only this record
+        // keeps another task from finding its platform unservable.
+        self.state.record_departed(self.caps.clone());
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
     }
 }
 
