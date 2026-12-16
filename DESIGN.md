@@ -192,7 +192,10 @@ per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
 dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
-results. The hub covers the
+results. A worker runs min(`max-jobs`, reachable agents) builds. The
+builds it adopts all count, also those past that bound: it starts no
+new build until fewer run.
+The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
