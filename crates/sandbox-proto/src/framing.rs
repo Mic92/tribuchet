@@ -75,9 +75,13 @@ fn send_message(sock: &UnixStream, body: &impl Message, fds: &[RawFd]) -> Result
     if !borrowed.is_empty() && !cmsg.push(SendAncillaryMessage::ScmRights(&borrowed)) {
         return Err(Error::TooManyFds);
     }
-    let mut sent = sendmsg(sock, &iov, &mut cmsg, NO_SIGPIPE)
-        .map_err(io::Error::from)
-        .map_err(ioerr("sending message"))?;
+    let mut sent = loop {
+        match sendmsg(sock, &iov, &mut cmsg, NO_SIGPIPE) {
+            Ok(n) => break n,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(ioerr("sending message")(e.into())),
+        }
+    };
     // The rest with the same flags: std's write passes none on Apple.
     while sent < buf.len() {
         match send(sock, &buf[sent..], NO_SIGPIPE) {
