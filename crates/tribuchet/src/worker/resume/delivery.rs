@@ -1,6 +1,9 @@
 //! Finished-result persistence and delivery: results survive worker
 //! restarts and dropped hub sessions until the hub acknowledges them.
 
+#[cfg(test)]
+mod result_gone;
+
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -14,10 +17,11 @@ use tokio::sync::mpsc;
 use super::BuildState;
 use crate::chunker::parse_hashes;
 use crate::chunkstore::Hash;
-use crate::errors::{Result, chain, err_msg};
+use crate::errors::{Error, Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, ResultGone, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
@@ -359,32 +363,70 @@ pub(in crate::worker) fn serve_chunks(
     out_tx: mpsc::Sender<WorkerMessage>,
 ) {
     // holding the Arc keeps the reaper off the build dir
-    let fin = ctx
+    let held = ctx
         .resumable
         .lock()
         .unwrap()
-        .values()
-        .find(|e| e.build_id == build_id)
-        .and_then(|e| e.finished.clone());
-    let Some(fin) = fin else {
-        tracing::warn!(id = build_id, "chunk request for an unknown build");
-        return;
-    };
-    let hashes = hashes.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let res = parse_hashes(&hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &out_tx));
-        if let Err(e) = res {
-            let err = chain(&e);
-            tracing::warn!(id = build_id, "sending output chunks failed: {err}");
-            let _ = out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
-                build_id,
-                exit_code: 1,
-                error: format!("worker could not serve output chunks: {err}"),
-                ..Default::default()
-            })));
+        .iter()
+        .find(|(_, e)| e.build_id == build_id)
+        .and_then(|(key, e)| Some((key.clone(), e.finished.clone()?)));
+    let (ctx, hashes) = (ctx.clone(), hashes.to_vec());
+    tokio::task::spawn_blocking(move || answer_need(&ctx, held, build_id, &hashes, &out_tx));
+}
+
+/// Send the chunks of `held`, or ResultGone where there is no result
+/// or its frames cannot be read. A result that cannot be read is
+/// forgotten first, so no later assignment of its key adopts it again.
+/// Any other failure leaves the result and is answered as a failed
+/// build, as before.
+fn answer_need(
+    ctx: &WorkerCtx,
+    held: Option<(String, Arc<FinishedBuild>)>,
+    build_id: String,
+    hashes: &[u8],
+    out_tx: &mpsc::Sender<WorkerMessage>,
+) {
+    if let Some((key, fin)) = held {
+        let res = parse_hashes(hashes)
+            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), out_tx));
+        match res {
+            Ok(()) => return,
+            Err(Error::Io(e)) => {
+                tracing::warn!(id = build_id, "sending output chunks failed: {e}");
+                forget(ctx, &key, &fin);
+            }
+            // The request is at fault, or the session closed: the
+            // result is sound and stays, answered as before.
+            Err(e) => {
+                let err = chain(&e);
+                tracing::warn!(id = build_id, "sending output chunks failed: {err}");
+                let _ = out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
+                    build_id,
+                    exit_code: 1,
+                    error: format!("worker could not serve output chunks: {err}"),
+                    ..Default::default()
+                })));
+                return;
+            }
         }
-    });
+    } else {
+        tracing::warn!(id = build_id, "chunk request for an unknown build");
+    }
+    let gone = worker_message::Msg::ResultGone(ResultGone { build_id });
+    let _ = out_tx.blocking_send(msg(gone));
+}
+
+/// Drop `fin` from the registry, with its build dir, if `key` still
+/// holds it.
+fn forget(ctx: &WorkerCtx, key: &str, fin: &Arc<FinishedBuild>) {
+    let removed = {
+        let mut map = ctx.resumable.lock().unwrap();
+        let held = map.get(key).and_then(|e| e.finished.as_ref());
+        held.is_some_and(|f| Arc::ptr_eq(f, fin)) && map.remove(key).is_some()
+    };
+    if removed {
+        remove_build_dir(&fin.dir);
+    }
 }
 
 /// Drop a build whose result the hub confirmed: only now is it safe

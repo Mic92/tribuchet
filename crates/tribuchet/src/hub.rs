@@ -29,12 +29,14 @@ use crate::proto::{
 mod chunkcache;
 mod metrics;
 mod relay;
+#[cfg(test)]
+mod result_gone;
 mod serve;
 mod state;
 mod submit;
 pub use serve::run;
 
-use crate::errors::{Result, chain};
+use crate::errors::{Error, Result, chain};
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -130,6 +132,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::ResultGone(g) => Some(&g.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -364,12 +367,14 @@ async fn supervise_job(
         state.finish(&job).await;
         return;
     };
+    // No finished result under the build's id: the run is lost.
+    let gone = matches!(err, Error::ResultGone);
     let err = chain(&err);
-    // Neither a dead session nor a failure before the worker saw the
-    // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
+    // Neither a dead session, a lost result nor a failure before the
+    // worker saw the assignment is a build verdict: requeue so this
+    // worker (by dedupe key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    if (session_dead || !dispatched || gone) && job.attempts < MAX_JOB_ATTEMPTS {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         state.requeue(job).await;
