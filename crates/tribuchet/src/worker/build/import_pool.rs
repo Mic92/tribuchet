@@ -15,9 +15,8 @@ use tokio::task::spawn_blocking;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::StreamReader;
 
-use super::chunks::feed_import;
+use super::chunks::{Located, feed_import};
 use super::claims::Wake;
-use crate::chunker::Recipe;
 use crate::chunkstore::ChunkStore;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_ctx, err_msg};
@@ -48,7 +47,7 @@ impl ImportHandle {
 pub(super) struct ImportJob {
     pub(super) info: ValidPathInfo,
     pub(super) store: Arc<Mutex<ChunkStore>>,
-    pub(super) recipe: Recipe,
+    pub(super) recipe: Vec<Located>,
     pub(super) result: oneshot::Sender<ImportOutcome>,
     pub(super) wake: (mpsc::UnboundedSender<Wake>, Wake),
 }
