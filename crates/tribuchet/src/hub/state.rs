@@ -34,9 +34,9 @@ type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 /// streams chunks forever grows root-hub memory without bound.
 const MAX_REPLAY_BYTES: usize = 256 * 1024 * 1024;
 
-/// Per-subscriber channel headroom beyond the buffered backlog. A
-/// stalled attach client is dropped once it falls this far behind
-/// instead of buffering the whole build a second time.
+/// Per-subscriber channel headroom beyond the buffered backlog: how far
+/// a subscriber's reader runs ahead of what the client has read. A
+/// stalled attach client is dropped once the replay buffer is full.
 const SUB_CHANNEL_SLACK: usize = 1024;
 
 pub(super) struct Job {
