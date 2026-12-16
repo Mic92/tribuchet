@@ -23,6 +23,9 @@ use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
 
+#[cfg(test)]
+mod tests;
+
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
 /// entry would otherwise pin the build dir forever.
@@ -196,11 +199,17 @@ pub(in crate::worker) struct PackedOutput {
 /// across worker generations) and start delivering it. Shared by the
 /// normal execute path and re-adopted builds.
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
-    {
-        let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
-            // build_id may have changed via a resume assignment meanwhile
-            persist_finished(key, &e.build_id, &fin);
+    // build_id may have changed via a resume assignment meanwhile
+    let build_id = {
+        let map = ctx.resumable.lock().unwrap();
+        map.get(key).map(|e| e.build_id.clone())
+    };
+    // Written under no lock, so no assignment, cancel or heartbeat
+    // waits on the disk. The reaper and an ack remove only builds that
+    // have their result, so neither takes this one before it is set.
+    if let Some(build_id) = build_id {
+        persist_finished(key, &build_id, &fin);
+        if let Some(e) = ctx.resumable.lock().unwrap().get_mut(key) {
             e.finished = Some(Arc::new(fin));
         }
     }
