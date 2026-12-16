@@ -110,7 +110,9 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   unreachable. The worker's `[fod-network]` setting adds an ordered
   allow/deny rule list (destination CIDR or the `private` keyword,
   protocol, ports/port ranges; first match wins) evaluated for every
-  outbound connection of such builds.
+  outbound connection of such builds. Without a matching rule only a
+  public destination off the worker's own networks is reachable; the
+  worker's own addresses never are.
 * macOS: no mount namespace, but inputs already live at their real
   /nix/store paths thanks to the daemon import. The worker leases each
   build to a per-uid agent (`tribuchet agent`, a socket-activated
