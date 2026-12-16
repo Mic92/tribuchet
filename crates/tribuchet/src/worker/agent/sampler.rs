@@ -61,7 +61,7 @@ mod tests {
 
     #[test]
     fn samples_once_even_when_stopped_at_once() {
-        let s = PeakSampler::start(Duration::from_mins(1), || 7);
+        let s = PeakSampler::start(Duration::from_millis(5), || 7);
         assert_eq!(s.finish(), 7);
     }
 }
