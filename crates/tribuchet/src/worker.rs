@@ -203,8 +203,12 @@ fn hostname() -> String {
 }
 
 /// Remove a build dir. Only worker-owned staging and packing files
-/// live here; the build's own files sit in agent scratch.
+/// live here; the build's own files sit in agent scratch. Its
+/// state.json goes first: a worker stopped part-way leaves the rest
+/// to the next start's sweep (sweep_state_dir), not a build to adopt.
 pub(super) fn remove_build_dir(dir: &Path) {
+    // A failure that matters also fails the removal below, which warns.
+    let _ = fs::remove_file(dir.join("state.json"));
     if let Err(e) = fs::remove_dir_all(dir) {
         tracing::warn!("cleaning up {}: {e}", dir.display());
     }
@@ -423,6 +427,8 @@ fn spawn_handover() {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -435,5 +441,20 @@ mod tests {
         assert!(!state.path().join("builds/deadbeef").exists());
         assert!(state.path().join("builds/adopt").exists());
         Ok(())
+    }
+
+    /// A build dir's state.json goes before the rest of it. Seen
+    /// through a symlink: removing the tree only unlinks it, so the
+    /// file behind it is gone only if it was removed first.
+    #[test]
+    fn remove_build_dir_removes_the_state_first() {
+        let state = tempfile::tempdir().unwrap();
+        let build = state.path().join("build");
+        fs::create_dir(&build).unwrap();
+        fs::write(build.join("state.json"), "{}").unwrap();
+        let link = state.path().join("link");
+        symlink(&build, &link).unwrap();
+        remove_build_dir(&link);
+        assert!(!build.join("state.json").exists());
     }
 }
