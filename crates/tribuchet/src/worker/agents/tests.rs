@@ -105,21 +105,38 @@ fn agent_runs_a_build_end_to_end() -> Result<()> {
     Ok(())
 }
 
+/// Darwin refuses to set a timeout on a connection the agent already
+/// closed (EINVAL); nothing on it can block, so that is no error.
+/// Every other failure to bound a call still is.
+#[test]
+fn a_closed_connection_has_nothing_to_bound() {
+    let shut_down = io::Error::from_raw_os_error(libc::EINVAL);
+    assert!(unless_shut_down(Err(shut_down)).is_ok());
+    let bad_fd = io::Error::from_raw_os_error(libc::EBADF);
+    assert!(unless_shut_down(Err(bad_fd)).is_err());
+    let (conn, _peer) = UnixStream::pair().unwrap();
+    let zero = conn.set_read_timeout(Some(Duration::ZERO));
+    assert!(unless_shut_down(zero).is_err());
+}
+
 /// Only the agent's reply to Adopt is waited for a bounded time. The
-/// lease it returns waits for the build's exit, however late.
+/// lease it returns for a running build waits for the build's exit,
+/// however late.
 #[test]
 fn an_adopted_lease_has_no_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
     let build_id = "00000000000000000000000000000004";
-    let req = start_request(build_id, "true".into(), vec![]);
+    let req = start_request(build_id, "exec sleep 600".into(), vec![]);
     let pack = fs::File::open(&pack_path).unwrap();
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
-    let started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
-    assert_eq!(started.wait_exit().unwrap().exit_code, 0);
-    let (adopted, _) = AgentBuild::adopt(&socket, build_id).unwrap();
+    let _started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    let (adopted, exit) = AgentBuild::adopt(&socket, build_id).unwrap();
+    assert_eq!(exit, None);
     assert_eq!(adopted.conn.read_timeout().unwrap(), None);
     assert_eq!(adopted.conn.write_timeout().unwrap(), None);
+    kill(&socket, build_id).unwrap();
+    adopted.wait_exit().unwrap();
     cleanup(&socket, build_id).unwrap();
 }
 
