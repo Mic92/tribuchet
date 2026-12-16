@@ -36,12 +36,22 @@ pub(super) enum StagingStatus {
 
 type Unpacker = (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<Result<()>>);
 
+/// What the daemon said of a build's inputs: its connection, which
+/// holds the temp roots, each offered path with whether it is valid,
+/// and (macOS) whether every output is.
+type Checked = (DaemonConn, Vec<(String, bool)>, bool);
+/// A negotiation's build id, its build's `run`, and its answer.
+pub(super) type Negotiation = (String, Arc<()>, Result<Checked>);
+
 pub(super) struct ActiveBuild {
     pub(super) assignment: BuildAssignment,
     pub(super) dir: PathBuf, // state_dir/builds/<id>
     pub(super) ctx: Arc<WorkerCtx>,
     /// None while staged as lookahead beyond the free slots.
     pub(super) slot: Option<Slot>,
+    /// Tells this build from another of the same id: a negotiation
+    /// answers the build it was started for.
+    pub(super) run: Arc<()>,
     /// Input store paths valid in /nix/store (bind-mount sources).
     inputs: HashSet<String>,
     /// Paths this build claimed and imports, removed at dispatch.
@@ -59,7 +69,7 @@ pub(super) struct ActiveBuild {
     /// Needs with hashes the hub has not answered with eof yet.
     needs_outstanding: u32,
     /// Daemon connection; carries this build's temp roots, so it must
-    /// outlive the build.
+    /// outlive the build. None until negotiated.
     daemon: Option<DaemonConn>,
     /// macOS: all outputs are already valid in the shared store.
     reuse_outputs: bool,
@@ -98,6 +108,7 @@ impl ActiveBuild {
             dir,
             ctx,
             slot: None,
+            run: Arc::new(()),
             inputs: HashSet::new(),
             pending: HashSet::new(),
             infos: HashMap::new(),
@@ -117,12 +128,34 @@ impl ActiveBuild {
         })
     }
 
-    /// Pin and check the inputs, take inline manifests, and answer
-    /// with the first Need listing every path this build imports.
-    pub(super) async fn negotiate(&mut self) -> Result<(Option<Need>, StagingStatus)> {
+    /// Pin and check the inputs with the daemon, apart from the build:
+    /// the session loop runs it and reads the hub meanwhile.
+    pub(super) fn negotiation(&self) -> impl Future<Output = Negotiation> + Send + 'static {
+        let inputs = self.assignment.inputs.iter();
+        let offered: Vec<String> = inputs.map(|m| m.store_path.clone()).collect();
+        let outputs: Vec<String> = self.assignment.outputs.values().cloned().collect();
+        let (id, run) = (self.assignment.build_id.clone(), self.run.clone());
+        async move { (id, run, Self::check_inputs(&offered, &outputs).await) }
+    }
+
+    /// Take what the daemon said of the inputs and the inline
+    /// manifests, and answer with the first Need listing every path
+    /// this build imports.
+    pub(super) fn negotiated(
+        &mut self,
+        checked: Result<Checked>,
+    ) -> Result<(Option<Need>, StagingStatus)> {
+        let (daemon, offered, reuse_outputs) = checked?;
+        let mut missing = Vec::new();
+        for (p, valid) in offered {
+            if valid {
+                self.inputs.insert(p);
+            } else if self.claim(&p) {
+                missing.push(p);
+            }
+        }
+        (self.daemon, self.reuse_outputs) = (Some(daemon), reuse_outputs);
         let inputs = mem::take(&mut self.assignment.inputs);
-        let offered: Vec<String> = inputs.iter().map(|m| m.store_path.clone()).collect();
-        let missing = self.check_inputs(&offered).await?;
         let mut hashes = Vec::new();
         for m in inputs {
             if m.info.is_some() {
@@ -140,8 +173,12 @@ impl ActiveBuild {
         Ok((Some(need), self.try_complete()))
     }
 
-    async fn check_inputs(&mut self, offered: &[String]) -> Result<Vec<String>> {
+    async fn check_inputs(offered: &[String], outputs: &[String]) -> Result<Checked> {
         let store_dir = StoreDir::default();
+        // A test may stand in for the daemon: it holds the negotiation
+        // here, or fails it.
+        #[cfg(test)]
+        tests::stand_in().await.map_err(err_msg)?;
         let mut daemon = DaemonClient::builder()
             .connect_daemon()
             .await
@@ -212,29 +249,27 @@ impl ActiveBuild {
                 .await
                 .map_err(err_ctx("re-querying valid paths"))?;
         }
-        let mut missing = Vec::new();
-        for (p, sp) in parsed {
-            if valid.contains(&sp) {
-                self.inputs.insert(p.clone());
-            } else if self.claim(p) {
-                missing.push(p.clone());
-            }
-        }
-        if cfg!(target_os = "macos") {
-            self.reuse_outputs = self.check_outputs(&mut daemon, &store_dir).await?;
-        }
-        self.daemon = Some(daemon);
-        Ok(missing)
+        let checked = parsed
+            .into_iter()
+            .map(|(p, sp)| (p.clone(), valid.contains(&sp)))
+            .collect();
+        let mac = cfg!(target_os = "macos");
+        let reuse = mac && Self::check_outputs(&mut daemon, &store_dir, outputs).await?;
+        Ok((daemon, checked, reuse))
     }
 
     /// macOS builds write into the real store and cleanup deletes the
     /// outputs, so existing ones can't be built over. Another builder
     /// sharing the store may have produced them: reuse if all are
     /// valid, reject if any exists unregistered.
-    async fn check_outputs(&self, daemon: &mut DaemonConn, store_dir: &StoreDir) -> Result<bool> {
+    async fn check_outputs(
+        daemon: &mut DaemonConn,
+        store_dir: &StoreDir,
+        outputs: &[String],
+    ) -> Result<bool> {
         let mut set = StorePathSet::new();
         let mut exists = false;
-        for p in self.assignment.outputs.values() {
+        for p in outputs {
             let sp = store_dir
                 .parse(p)
                 .map_err(err_ctx(format!("output {p:?} is not a store path")))?;
@@ -374,10 +409,12 @@ impl ActiveBuild {
         Ok(None)
     }
 
-    /// Staging finishes once the tmp dir is unpacked, every pending
-    /// path is imported and every waited-on claim settled.
+    /// Staging finishes once the tmp dir is unpacked, the daemon has
+    /// answered, every pending path is imported and every waited-on
+    /// claim settled.
     fn try_complete(&self) -> StagingStatus {
         let busy = !self.tmp_dir_done
+            || self.daemon.is_none()
             || !self.pending.is_empty()
             || !self.imports.is_empty()
             || !self.waits.is_empty();
@@ -431,10 +468,38 @@ pub(super) use agent_exec::supervise_agent;
 pub(super) use outputs::pack_outputs_and_extras;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
 
+    use tokio::sync::oneshot;
+
     use super::*;
+
+    /// A negotiation in the hands of a test standing in for the daemon:
+    /// dropping it fails the negotiation.
+    pub(in crate::worker) type Held = oneshot::Sender<()>;
+
+    thread_local! {
+        /// Where the negotiations run on this thread go instead of to
+        /// the daemon, while a test stands in for it.
+        pub(in crate::worker) static STAND_IN: RefCell<Option<mpsc::UnboundedSender<Held>>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Hands the negotiation to the thread's stand-in, if there is one,
+    /// and fails when the stand-in drops it.
+    pub(super) async fn stand_in() -> Result<(), &'static str> {
+        let Some(stand_in) = STAND_IN.with_borrow(Clone::clone) else {
+            return Ok(());
+        };
+        let (held, dropped) = oneshot::channel();
+        let _ = stand_in.send(held);
+        let _ = dropped.await;
+        Err(STOOD_DOWN)
+    }
+
+    pub(in crate::worker) const STOOD_DOWN: &str = "the daemon's stand-in dropped the negotiation";
 
     fn base_assignment() -> BuildAssignment {
         BuildAssignment {

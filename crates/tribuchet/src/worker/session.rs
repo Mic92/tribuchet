@@ -1,5 +1,8 @@
 //! Hub session: connect, register, and drive the per-build message loop.
 
+#[cfg(test)]
+mod negotiate_tests;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
-use super::build::{ActiveBuild, StagingStatus, Wake, validate_assignment};
+use super::build::{ActiveBuild, Negotiation, StagingStatus, Wake, validate_assignment};
 use super::caps::system_caps;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
@@ -110,6 +113,8 @@ async fn session_loop(
     let mut ready: VecDeque<String> = VecDeque::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<Wake>();
+    // Builds' negotiations with the daemon: the loop reads the hub meanwhile.
+    let mut negotiations = tokio::task::JoinSet::<Negotiation>::new();
     declare_capacity(active, &ready, &env).await?;
     loop {
         let m = tokio::select! {
@@ -137,6 +142,16 @@ async fn session_loop(
                 }
                 continue;
             }
+            Some(done) = negotiations.join_next() => {
+                let (id, run, checked) = done?;
+                // An answer for a build cancelled meanwhile, or whose id
+                // was assigned again, is dropped with its connection.
+                if let Some(build) = active.get_mut(&id).filter(|b| Arc::ptr_eq(&b.run, &run)) {
+                    let res = build.negotiated(checked);
+                    advance_staging(active, &mut ready, &id, res, &env).await?;
+                }
+                continue;
+            }
             m = inbound.message() => {
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
@@ -145,8 +160,7 @@ async fn session_loop(
         match m {
             hub_message::Msg::Assignment(a) => {
                 if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
-                    let res = active.get_mut(&id).unwrap().negotiate().await;
-                    advance_staging(active, &mut ready, &id, res, &env).await?;
+                    negotiations.spawn(active[&id].negotiation());
                 }
                 declare_capacity(active, &ready, &env).await?;
             }
