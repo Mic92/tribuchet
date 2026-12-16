@@ -249,13 +249,16 @@ impl AgentPool {
 /// socket unit leaves its file behind (RemoveOnStop=no). `connect` is
 /// the only step of an agent call that yields a context-wrapped
 /// io::Error. Or the connection dropped unanswered: the agent service
-/// failed. An error the agent replies with is not this.
+/// failed. Or a bounded call found its backlog full (WouldBlock). An
+/// error the agent replies with is not this.
 pub(super) fn unreachable(e: &Error) -> bool {
     match e {
         Error::Context { source, .. } => source.downcast_ref::<io::Error>().is_some_and(|e| {
             matches!(
                 e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::WouldBlock
             )
         }),
         Error::Framing(framing::Error::ConnectionClosed | framing::Error::Io { .. }) => true,
@@ -330,17 +333,22 @@ impl AgentBuild {
 }
 
 fn connect(socket: &Path) -> Result<UnixStream> {
-    sockpath::connect(socket).map_err(err_ctx(format!(
+    sockpath::connect(socket).map_err(connecting(socket))
+}
+
+fn connecting(socket: &Path) -> impl FnOnce(io::Error) -> Error {
+    err_ctx(format!(
         "connecting to the build agent at {}",
         socket.display()
-    )))
+    ))
 }
 
 /// A connection whose reads and writes give up after AGENT_ANSWER,
 /// for calls the agent answers at once. A timeout is a framing I/O
-/// error, which `unreachable` counts.
+/// error, which `unreachable` counts. The connect does not wait for an
+/// accept: a listener with a full backlog is unreachable as well.
 fn connect_bounded(socket: &Path) -> Result<UnixStream> {
-    let conn = connect(socket)?;
+    let conn = sockpath::connect_now(socket).map_err(connecting(socket))?;
     bound(&conn, Some(AGENT_ANSWER))?;
     Ok(conn)
 }

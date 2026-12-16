@@ -8,7 +8,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Mutex;
 
-use rustix::io::Errno;
+use rustix::io::{Errno, ioctl_fionbio};
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
 
 static CWD_LOCK: Mutex<()> = Mutex::new(());
 
@@ -24,6 +25,39 @@ pub fn connect(path: &Path) -> io::Result<UnixStream> {
         Err(e) if too_long(&e) => in_parent_dir(path, |p| UnixStream::connect(p)),
         res => res,
     }
+}
+
+/// Like `connect`, but never waits for the listener to accept: a full
+/// backlog fails at once, with WouldBlock on Linux (unix_stream_connect
+/// in net/unix/af_unix.c) and ConnectionRefused on macOS (unp_connect).
+/// Neither returns EINPROGRESS for a Unix stream socket. The stream
+/// comes back blocking.
+pub fn connect_now(path: &Path) -> io::Result<UnixStream> {
+    match try_connect_now(path) {
+        Err(e) if too_long(&e) => in_parent_dir(path, try_connect_now),
+        res => res,
+    }
+}
+
+fn try_connect_now(path: &Path) -> io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // macOS has no SOCK_CLOEXEC; std sets the flag afterwards too.
+    #[cfg(not(target_os = "linux"))]
+    let fd = {
+        let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        fd
+    };
+    ioctl_fionbio(&fd, true)?;
+    net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    ioctl_fionbio(&fd, false)?;
+    Ok(UnixStream::from(fd))
 }
 
 fn too_long(e: &io::Error) -> bool {
@@ -59,7 +93,11 @@ mod tests {
         let sock = deep.join("agent.sock");
         assert!(sock.as_os_str().len() > 104);
         let listener = bind(&sock).unwrap();
-        let client = thread::spawn(move || connect(&sock).unwrap());
+        let client = thread::spawn(move || {
+            connect(&sock).unwrap();
+            connect_now(&sock).unwrap()
+        });
+        listener.accept().unwrap();
         listener.accept().unwrap();
         client.join().unwrap();
     }

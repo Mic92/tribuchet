@@ -2,7 +2,8 @@ use super::*;
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::IntoRawFd;
-use std::{env, thread};
+use std::os::unix::thread::JoinHandleExt;
+use std::{env, mem, ptr, thread};
 
 use crate::tmpdir::pack_zstd_dir;
 use crate::worker::agent;
@@ -191,6 +192,41 @@ fn a_retry_reads_the_pack_from_its_start() -> Result<()> {
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert_eq!(pool.down_sockets(), vec![partial]);
     cleanup(&live, build_id)
+}
+
+extern "C" fn interrupt(_: libc::c_int) {}
+
+/// A live listener that never accepts, its backlog full: the probe
+/// counts it unreachable rather than waiting in connect. The probe
+/// thread is signalled until it returns, so a connect that waits fails
+/// with EINTR instead of hanging the test.
+#[test]
+fn a_probe_does_not_wait_on_a_full_backlog() -> Result<()> {
+    // SAFETY: an empty handler; without SA_RESTART a waiting connect
+    // returns EINTR.
+    unsafe {
+        let mut action: libc::sigaction = mem::zeroed();
+        action.sa_sigaction = interrupt as libc::sighandler_t;
+        assert_eq!(libc::sigaction(libc::SIGURG, &action, ptr::null_mut()), 0);
+    }
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("wedged.sock");
+    let listener = sockpath::bind(&socket)?;
+    rustix::net::listen(&listener, 1).map_err(io::Error::from)?;
+    let mut queued = Vec::new();
+    while let Ok(conn) = sockpath::connect_now(&socket) {
+        queued.push(conn);
+    }
+    let probe = thread::spawn(move || current_build(&socket));
+    while !probe.is_finished() {
+        // SAFETY: the thread is not joined yet, so its handle is valid.
+        unsafe { libc::pthread_kill(probe.as_pthread_t(), libc::SIGURG) };
+    }
+    let Err(e) = probe.join().unwrap() else {
+        panic!("a wedged listener answered");
+    };
+    assert!(unreachable(&e), "{}", chain(&e));
+    Ok(())
 }
 
 /// The generated seatbelt profile, applied by a real agent: the
