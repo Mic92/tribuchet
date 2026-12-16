@@ -356,6 +356,7 @@ impl HubState {
                 Servability::Never => failed.push(j),
             }
         }
+        failed.iter().for_each(Job::unlist); // out of the queue: no submission joins it
         *queue = kept;
         drop(queue);
         for job in failed {
@@ -387,7 +388,7 @@ mod tests {
         }
     }
 
-    fn queued(system: &str, replay: Arc<Replay>) -> Job {
+    pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         Job {
             id: "j1".into(),
             key: "k1".into(),
