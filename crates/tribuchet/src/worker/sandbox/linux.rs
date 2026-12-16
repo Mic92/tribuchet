@@ -1,11 +1,10 @@
 //! Linux sandbox implementation: namespaces, bind mounts, pivot_root.
 
-use std::env;
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs, io, mem, ptr};
 
 use super::{SandboxSpec, binfmt};
 
@@ -213,4 +212,36 @@ pub fn setup_error_detail(spec: &SandboxSpec) -> Option<String> {
     fs::read_to_string(setup_error_file(&spec.root))
         .ok()
         .filter(|s| !s.is_empty())
+}
+
+/// Signal state the builder starts with, as std's Command and Nix's
+/// libmain (on macOS) give a child: these at the default action and none
+/// blocked. The setup stage is a Rust main, which ignores SIGPIPE, and
+/// execve would pass that on.
+fn reset_signals() -> io::Result<()> {
+    for sig in [
+        libc::SIGCHLD,
+        libc::SIGHUP,
+        libc::SIGINT,
+        libc::SIGPIPE,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGTRAP,
+    ] {
+        // SAFETY: installs the default action, no handler.
+        if unsafe { libc::signal(sig, libc::SIG_DFL) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: sigemptyset initializes the set before sigprocmask reads it.
+    let rc = unsafe {
+        let mut none: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &raw const none, ptr::null_mut())
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }

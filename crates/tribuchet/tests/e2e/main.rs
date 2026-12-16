@@ -116,6 +116,35 @@ fn build_passasfile() {
 }
 
 #[test]
+fn build_signals_start_at_default() {
+    // The builder records its own ignored and blocked signal sets: SIGPIPE
+    // must not be ignored (else `cmd | head` ends differently) and none blocked.
+    let expr = format!(
+        r#"derivation {{
+  name = "tt-signals";
+  system = "x86_64-linux";
+  builder = builtins.storePath "{bash}" + "/bin/bash";
+  args = [ "-c" "while read -r k v; do case $k in SigIgn:|SigBlk:) echo $k $v;; esac; done < /proc/self/status > $out" ];
+}}
+"#,
+        bash = bash(),
+    );
+    write_file(Node::Hub, "/root/signals.nix", &expr);
+    let out = succeed(Node::Hub, "nix-build /root/signals.nix --no-out-link");
+    let status = succeed(Node::Hub, &format!("cat {}", out.trim()));
+    let mask = |key: &str| {
+        let line = status.lines().find(|l| l.starts_with(key)).unwrap();
+        u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap()
+    };
+    assert_eq!(
+        mask("SigIgn:") & (1 << (13 - 1)),
+        0,
+        "SIGPIPE ignored: {status}"
+    );
+    assert_eq!(mask("SigBlk:"), 0, "signals blocked: {status}");
+}
+
+#[test]
 fn build_symlink_input() {
     // A store object that is itself a symlink must stay a symlink
     // inside the sandbox.

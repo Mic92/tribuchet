@@ -36,7 +36,9 @@ use std::process::exit;
 use std::{env, mem, ptr};
 
 use super::super::{SandboxSpec, binfmt};
-use super::{create_mount_points, exit_status_file, setup_error_file, write_skeleton};
+use super::{
+    create_mount_points, exit_status_file, reset_signals, setup_error_file, write_skeleton,
+};
 
 use crate::fsutil::io_ctx;
 
@@ -128,6 +130,7 @@ fn enter_and_exec(spec: &SandboxSpec, status_file: &fs::File) -> io::Result<Infa
         .map(|(k, v)| CString::new(format!("{k}={v}")))
         .collect::<Result<_, _>>()
         .map_err(|_| io::Error::other("NUL in builder environment"))?;
+    reset_signals()?;
     // Fds the setup stage still holds (error file, leased namespace)
     // must not leak into the builder.
     unsafe {
