@@ -196,6 +196,17 @@ fn a_retry_reads_the_pack_from_its_start() -> Result<()> {
 
 extern "C" fn interrupt(_: libc::c_int) {}
 
+/// Puts back the SIGURG disposition found before the test, also when
+/// it panics.
+struct RestoreSigurg(libc::sigaction);
+
+impl Drop for RestoreSigurg {
+    fn drop(&mut self) {
+        // SAFETY: reinstalls the disposition sigaction handed back.
+        unsafe { libc::sigaction(libc::SIGURG, &self.0, ptr::null_mut()) };
+    }
+}
+
 /// A live listener that never accepts, its backlog full: the probe
 /// counts it unreachable rather than waiting in connect. The probe
 /// thread is signalled until it returns, so a connect that waits fails
@@ -204,11 +215,13 @@ extern "C" fn interrupt(_: libc::c_int) {}
 fn a_probe_does_not_wait_on_a_full_backlog() -> Result<()> {
     // SAFETY: an empty handler; without SA_RESTART a waiting connect
     // returns EINTR.
-    unsafe {
+    let _restore = unsafe {
         let mut action: libc::sigaction = mem::zeroed();
         action.sa_sigaction = interrupt as libc::sighandler_t;
-        assert_eq!(libc::sigaction(libc::SIGURG, &action, ptr::null_mut()), 0);
-    }
+        let mut found: libc::sigaction = mem::zeroed();
+        assert_eq!(libc::sigaction(libc::SIGURG, &action, &mut found), 0);
+        RestoreSigurg(found)
+    };
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("wedged.sock");
     let listener = sockpath::bind(&socket)?;
