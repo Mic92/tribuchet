@@ -46,13 +46,16 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
                     _ => true,
                 });
             }
-            for (key, dir) in expired {
-                remove_build_dir(&dir);
-                tracing::warn!(
-                    key,
-                    "dropping undelivered build result (no resume within TTL)"
-                );
-            }
+            // Removing files blocks: keep it off the runtime's workers.
+            tokio::task::spawn_blocking(move || {
+                for (key, dir) in expired {
+                    remove_build_dir(&dir);
+                    tracing::warn!(
+                        key,
+                        "dropping undelivered build result (no resume within TTL)"
+                    );
+                }
+            });
         }
     });
 }
