@@ -10,11 +10,11 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_remote::DaemonStore as _;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
-use super::serve::{compute_recipe, serve_need};
+use super::serve::{Waits, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -30,9 +30,10 @@ const KNOWN_CAP: usize = 1 << 18;
 
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
-    /// One job serves chunks at a time so imports see earlier shared
-    /// inputs as valid and fetch only their delta.
-    pub(super) serving: Semaphore,
+    /// One permit: the Need that sends the next chunk frame. A path is
+    /// asked for by one build only; the others wait on its claim
+    /// (spec/staging.qnt).
+    sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
 }
@@ -40,14 +41,25 @@ pub(in crate::hub) struct WorkerSession {
 impl WorkerSession {
     pub(in crate::hub) fn new() -> Self {
         Self {
-            serving: Semaphore::new(1),
+            sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// The right to send one chunk frame. tokio's Semaphore hands permits
+    /// out in the order asked, so a session's Needs send a frame each in
+    /// turn, and a small Need waits one frame per Need ahead of it. One
+    /// chunk sender at a time then waits for room on the session's
+    /// channel: a late manifest, which loses its place there whenever
+    /// run_job drops `progress`, stands behind that one sender and not
+    /// behind one for every Need in service.
+    pub(super) async fn send_permit(&self) -> SemaphorePermit<'_> {
+        self.sends.acquire().await.expect("never closed")
     }
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<(usize, Waits)>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -64,7 +76,22 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
+    /// Needs that named chunks and were served whole, the chunks sent
+    /// for them and what those chunks' frames waited for, logged once,
+    /// as the staging ends: a worker sends a Need for each late manifest.
+    needs: usize,
+    chunks: usize,
+    waits: Waits,
     first_need: bool,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
+        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(id, needs, chunks, permit_ms, stream_ms, "needs served");
+    }
 }
 
 impl<'a> Staging<'a> {
@@ -80,6 +107,9 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
+            needs: 0,
+            chunks: 0,
+            waits: Waits::default(),
             first_need: true,
         }
     }
@@ -152,7 +182,11 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                let (chunks, waits) = r?;
+                self.chunks += chunks;
+                self.needs += 1;
+                self.waits.permit += waits.permit;
+                self.waits.stream += waits.stream;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -171,8 +205,7 @@ impl<'a> Staging<'a> {
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
         self.serving = Some(Box::pin(async move {
-            let _permit = sess.serving.acquire().await.expect("never closed");
-            serve_need(cache, job, &sent, needed, &out_tx).await?;
+            let served = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -182,6 +215,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| served)
         }));
     }
 
@@ -258,7 +292,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<(usize, Waits)> {
     match f {
         Some(f) => f.await,
         None => pending().await,
@@ -433,7 +467,7 @@ mod tests {
         }
     }
 
-    fn info(path: &str, refs: &[&str]) -> Info {
+    pub(super) fn info(path: &str, refs: &[&str]) -> Info {
         sized(path, refs, 0)
     }
 
@@ -462,7 +496,7 @@ mod tests {
         assert_eq!(seq(&ordered), vec![dep, lib]);
     }
 
-    fn test_job() -> Job {
+    pub(super) fn test_job() -> Job {
         Job {
             id: "0123456789abcdef0123456789abcdef".into(),
             key: "k".into(),
@@ -524,3 +558,6 @@ mod tests {
         assert_eq!(ordered.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod serving_tests;
