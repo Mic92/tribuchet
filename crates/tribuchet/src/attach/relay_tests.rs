@@ -4,6 +4,7 @@
 use std::os::fd::AsRawFd;
 use std::result::Result as StdResult;
 use std::sync::Mutex;
+use std::sync::mpsc::channel as std_channel;
 use std::time::Duration;
 use std::{fs, future, thread};
 
@@ -278,6 +279,34 @@ fn each_producers_attach_has_an_id_of_its_own() {
     assert_ne!(a, b, "two attaches share an id");
 }
 
+/// A fetch hangs up its side once the listener is in, and returns only
+/// once the worker let go of its copy. A fetch that kept its side open
+/// fails here once the worker's WAIT passed. One that returned without
+/// waiting fails only when it outruns the worker's report, which nothing
+/// here can force: the worker reports only after the hang-up, and a
+/// waiting fetch returns only after the report.
+#[test]
+fn a_fetch_hangs_up_and_returns_once_the_worker_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("handoff.sock");
+    let server = StdListener::bind(&path).unwrap();
+    let run = StdListener::bind(dir.path().join("run.sock")).unwrap();
+    let (report, reported) = std_channel();
+    thread::spawn(move || {
+        let (conn, _) = server.accept().unwrap();
+        conn.set_read_timeout(Some(WAIT)).unwrap();
+        let _ = framing::recv_call(&conn);
+        let fds = [run.as_raw_fd()];
+        let _ = framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &fds);
+        let hung_up = io::Read::read_to_end(&mut &conn, &mut Vec::new()).is_ok();
+        drop(run);
+        report.send(hung_up).unwrap();
+    });
+    drop(fetch(&path, vec![1; 16]).unwrap());
+    let let_go = reported.try_recv();
+    assert_eq!(let_go, Ok(true), "hung up, then waited for the worker");
+}
+
 /// A handoff socket in `dir` that hands the listener at each of `runs`
 /// to the request with its token.
 fn handoff_server(dir: &Path, runs: Vec<(Vec<u8>, PathBuf)>) -> PathBuf {
@@ -296,6 +325,9 @@ fn handoff_server(dir: &Path, runs: Vec<(Vec<u8>, PathBuf)>) -> PathBuf {
                 Some(l) => {
                     let fd = l.as_raw_fd();
                     let _ = framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &[fd]);
+                    // As the worker's (handoff.rs): closed once the fetch
+                    // hung up.
+                    let _ = io::Read::read_to_end(&mut &conn, &mut Vec::new());
                 }
                 None => drop(framing::send_error(&conn, "no such run")),
             }
@@ -423,6 +455,7 @@ async fn a_relay_ready_replayed_with_the_held_token_keeps_the_listener() {
                 Some(l) => {
                     let fds = [l.as_raw_fd()];
                     let _ = framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &fds);
+                    let _ = io::Read::read_to_end(&mut &conn, &mut Vec::new());
                 }
                 None => drop(framing::send_error(&conn, "handed off already")),
             }
