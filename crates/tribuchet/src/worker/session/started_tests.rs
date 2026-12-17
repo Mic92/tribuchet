@@ -154,6 +154,11 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     let mut ctx = WorkerCtx::for_test(tmp.path(), 1, vec![socket]).unwrap();
     let handoffs = Arc::new(Handoffs::default());
     Arc::get_mut(&mut ctx).unwrap().handoffs = Some(handoffs.clone());
+    // A seatbelt profile is made only for a sandboxed worker.
+    #[cfg(target_os = "macos")]
+    {
+        Arc::get_mut(&mut ctx).unwrap().sandbox = true;
+    }
     ctx.cancelled.lock().unwrap().insert("k".into());
     let mut a = producer();
     let out = "/nix/store/00000000000000000000000000000000-out";
@@ -167,9 +172,16 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     };
     assert_eq!(req.rpc_socket.as_deref(), Some(".nix-socket"), "its socket");
     assert!(req.outputs.is_empty(), "outputs asked: {:?}", req.outputs);
-    let spec = req.sandbox_json.as_deref().unwrap();
-    let spec: serde_json::Value = serde_json::from_str(spec).unwrap();
-    assert_eq!(spec["outputs"], serde_json::json!([]), "the spec's outputs");
+    // Nor does its confinement let it write one: Linux's sandbox spec
+    // lists no outputs; macOS sends a seatbelt profile and no spec.
+    #[cfg(target_os = "linux")]
+    {
+        let spec = req.sandbox_json.as_deref().unwrap();
+        let spec: serde_json::Value = serde_json::from_str(spec).unwrap();
+        assert_eq!(spec["outputs"], serde_json::json!([]), "the spec's outputs");
+    }
+    #[cfg(target_os = "macos")]
+    assert!(!req.profile.contains(out), "the profile allows an output");
     assert!(!handoffs.lapsed("k", &dir), "its listener is not held");
     let state = fs::read_to_string(dir.join("state.json")).unwrap();
     let Ok(BuildState::Running(st)) = serde_json::from_str(&state) else {
