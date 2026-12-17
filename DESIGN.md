@@ -44,8 +44,9 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
    outputs, tmp dir archive size capped) and dedupes by a hash of the
-   request. Nix derives the scratch outputs deterministically from
-   the drvPath, so submissions of the same derivation hash identically:
+   request but its client's limits. Nix derives the scratch outputs
+   deterministically from the drvPath, so submissions of the same
+   derivation hash identically:
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
@@ -66,7 +67,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    `/build`. Logs stream back live through hub to the shim's stdout/stderr
    (Nix shows them as ordinary build output).
 5. On success the worker chunks every scratch output's NAR (bounded in
-   size and by the build deadline) and announces the chunk manifests.
+   size and by the build deadline, where the build has one) and
+   announces the chunk manifests.
    The hub requests the chunks its cache lacks and assembles each NAR,
    checking every chunk's BLAKE3 against the manifest as it relays. The shim unpacks into a temp
    path next to each scratch path and renames into place only after the
@@ -192,7 +194,21 @@ per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
 dirs. The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
-results. The hub covers the
+results. A worker runs min(`max-jobs`, reachable agents) builds. The
+builds it adopts all count, also those past that bound: it starts no
+new build until fewer run. An agent that takes the Adopt call and does
+not answer it within 7 s does not hold up the worker's start. A build
+with a deadline keeps its key, its slot and its agent until the agent
+answers or the deadline passes; one without is dropped like a build
+its agent no longer has. A hub cancel of a held build fails it at
+once; it is killed once its agent answers, unless its key was assigned
+again meanwhile. An agent answers Adopt and Status at once
+whatever Kill or Finish it runs (each on a thread of its own; Kill,
+Finish and Cleanup take turns, so no kill sweep kills another's
+helper), and once a Start has registered its build. It does not while
+a Start stages its build, while it runs a Cleanup, or for up to 10 s
+behind a client that connects and sends nothing.
+The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
