@@ -53,6 +53,7 @@ pub(super) async fn run_job(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
             build_id: job.id.clone(),
+            worker_name: sess.worker.clone(),
             system: req.system.clone(),
             builder: req.builder.clone(),
             args: req.args.clone(),
@@ -65,6 +66,8 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
         }),
     )
     .await?;
@@ -85,6 +88,7 @@ pub(super) async fn run_job(
                 continue;
             }
             _ = abandon_check.tick(), if !cancel_sent => {
+                staging.report_if_due();
                 if job.replay.has_subscribers().await {
                     abandoned_since = None;
                 } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
@@ -112,6 +116,7 @@ pub(super) async fn run_job(
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
             }
+            worker_message::Msg::Started(_) => staging.summarize(),
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
@@ -162,6 +167,7 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 

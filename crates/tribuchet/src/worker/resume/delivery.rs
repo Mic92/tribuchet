@@ -17,11 +17,16 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, Started, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
+use crate::worker::lease::Lease;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
+
+#[cfg(test)]
+mod started_tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -77,6 +82,13 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// It waits for a build agent (WorkerCtx::wait_for_agent).
+    pub(in crate::worker) waiting_for_agent: bool,
+    /// The number of its latest wait's start or end or takeover during a
+    /// wait, unique in the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: u64,
+    /// The hub's name for this worker, from the latest assignment.
+    pub(in crate::worker) worker_name: String,
 }
 
 impl ResumableBuild {
@@ -98,6 +110,9 @@ impl ResumableBuild {
                 delivering: false,
                 dir,
                 log_tail: None,
+                waiting_for_agent: false,
+                wait: 0,
+                worker_name: String::new(),
             },
         );
     }
@@ -233,16 +248,32 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
     }
 }
 
+/// Tell the hub a run of the build starts, then run it.
+fn start_run<T>(
+    build_id: &str,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let build_id = build_id.into();
+    let started = msg(worker_message::Msg::Started(Started { build_id }));
+    // A session gone by now misses it; the build runs on.
+    drop(out_tx.blocking_send(started));
+    run()
+}
+
 /// Run a build to a FinishedBuild, whatever happens: errors and even
 /// panics become a failed result. Nothing else reports it -- the
 /// JoinHandle is dropped, so a leaked panic would leave the registry
 /// entry unfinished and the client waiting forever.
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
+    lease: &mut Lease,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let execute = || build.execute(lease, out_tx, timeout);
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(execute));
+    start_run(&build.assignment.build_id, out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
