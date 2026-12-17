@@ -119,6 +119,27 @@ fn a_closed_connection_has_nothing_to_bound() {
     assert!(unless_shut_down(zero).is_err());
 }
 
+/// `bound` on a connection its peer left: macOS shuts it down both ways
+/// (unp_disconnect) and refuses the timeouts there with EINVAL; Linux
+/// sets them, so on Linux this passes with or without `unless_shut_down`.
+#[test]
+fn bounding_a_connection_whose_peer_left_succeeds() {
+    let (conn, peer) = UnixStream::pair().unwrap();
+    drop(peer);
+    bound(&conn, Some(AGENT_ANSWER)).unwrap();
+    bound(&conn, None).unwrap();
+}
+
+/// Kills the build when dropped, so a test that fails early leaves no
+/// builder running.
+struct KillOnDrop<'a>(&'a Path, &'a str);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = kill(self.0, self.1);
+    }
+}
+
 /// Only the agent's reply to Adopt is waited for a bounded time. The
 /// lease it returns for a running build waits for the build's exit,
 /// however late.
@@ -131,6 +152,7 @@ fn an_adopted_lease_has_no_bound() {
     let pack = fs::File::open(&pack_path).unwrap();
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
     let _started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    let _killed = KillOnDrop(&socket, build_id);
     let (adopted, exit) = AgentBuild::adopt(&socket, build_id).unwrap();
     assert_eq!(exit, None);
     assert_eq!(adopted.conn.read_timeout().unwrap(), None);
