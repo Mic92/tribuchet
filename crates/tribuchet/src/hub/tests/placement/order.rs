@@ -332,7 +332,9 @@ async fn first_taken_of_a_leaf_and_a_later_lib(state: &Arc<HubState>) -> String 
     let w = full(state);
     let mut client = attach(state).await;
     let _leaf = submit(&mut client, request("leaf-1", &[])).await;
+    state.pushed_past(0).await;
     let _lib = submit(&mut client, request("lib-2", &[])).await;
+    state.pushed_past(1).await;
     let first = take(state, &w).await.expect("two builds are queued");
     first.req.outputs["out"].clone()
 }

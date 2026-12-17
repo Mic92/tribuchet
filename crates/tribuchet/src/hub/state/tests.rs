@@ -1,3 +1,5 @@
+use tokio::time::timeout;
+
 use super::*;
 
 impl HubState {
@@ -5,6 +7,29 @@ impl HubState {
         let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
         let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
         Self::new(worker_grace, None, Arc::new(cache))
+    }
+
+    /// Once the queue holds more than `before` builds. An answered
+    /// submission is pushed by a task of its own, after its sources
+    /// lookup, which then wakes the queue's waiters. The lookup ends by
+    /// DAEMON_ANSWER from its own start, which may precede this wait's by
+    /// a round trip: twice that bound outlasts any push that comes.
+    pub(in crate::hub) async fn pushed_past(&self, before: usize) {
+        let queued = async {
+            loop {
+                let pushed = self.notify.notified();
+                tokio::pin!(pushed);
+                pushed.as_mut().enable();
+                if self.queue.lock().await.len() > before {
+                    return;
+                }
+                pushed.await;
+            }
+        };
+        assert!(
+            timeout(2 * DAEMON_ANSWER, queued).await.is_ok(),
+            "not queued"
+        );
     }
 }
 

@@ -2,10 +2,6 @@ use super::*;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use tokio::time::timeout;
-
-use crate::hub::relay::DAEMON_ANSWER as ANSWER;
-
 /// 32-char base32 hash part for synthetic store paths.
 const H: &str = "00000000000000000000000000000000";
 
@@ -119,17 +115,11 @@ fn hub(workers: &[&WorkerCaps]) -> AttachSvc {
     AttachSvc { state }
 }
 
-/// `req` admitted by `svc`, once its build is queued: the push
-/// follows the sources lookup, which `sources::of` ends by ANSWER.
+/// `req` admitted by `svc`, once its build is queued.
 async fn queued(svc: &AttachSvc, req: BuildRequest) -> Response<BuildStream> {
     let before = svc.state.queue.lock().await.len();
     let admitted = svc.admit(req, Vec::new()).await.unwrap();
-    let pushed = async {
-        while svc.state.queue.lock().await.len() == before {
-            tokio::task::yield_now().await;
-        }
-    };
-    assert!(timeout(ANSWER, pushed).await.is_ok(), "not queued");
+    svc.state.pushed_past(before).await;
     admitted
 }
 
