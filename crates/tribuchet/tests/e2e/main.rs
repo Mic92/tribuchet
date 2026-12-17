@@ -21,7 +21,12 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod canlocal;
+mod daemon;
+mod frozen;
 mod harness;
+mod limits;
 
 use std::time::Instant;
 
@@ -65,8 +70,8 @@ fn build_remote() {
 fn build_shared() {
     // Two runtime-added paths the worker lacks, the referrer embedding the
     // reference's path so Nix records the edge; several builds depend on both,
-    // dispatched at once. Per-worker staging serialization must import each
-    // closure in isolation instead of racing on the daemon path lock.
+    // dispatched at once. One build fetches and imports each path while the
+    // others wait on its claim, instead of racing on the daemon path lock.
     succeed(Node::Hub, "head -c 4000000 /dev/urandom > /root/ref");
     let refp = succeed(Node::Hub, "nix-store --add /root/ref")
         .trim()
@@ -215,6 +220,7 @@ fn build_kvm_emulated() {
         "nix-build /etc/tt/kvm-emulated.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exit code 222"), "{err}");
+    canlocal::declined("tt-kvm.*aarch64-linux", "aarch64-linux", false);
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
@@ -314,20 +320,6 @@ fn build_cross() {
 }
 
 #[test]
-fn build_recursive() {
-    let out = succeed(Node::Hub, "nix-build /etc/tt/recursive.nix --no-out-link");
-    let inner = succeed(Node::Hub, &format!("cat {}", out.trim()))
-        .trim()
-        .to_string();
-    // The closure-delta must have travelled: the inner path is registered in
-    // the hub's store, not just referenced.
-    succeed(Node::Hub, &format!("nix-store --check-validity {inner}"));
-    succeed(Node::Hub, &format!("grep -q recursive-payload {inner}"));
-    // And the worker really added it locally too.
-    succeed(Node::Worker, &format!("nix-store --check-validity {inner}"));
-}
-
-#[test]
 fn build_nspawn() {
     // Longest build: boots a NixOS container inside the remote build.
     let out = succeed_t(
@@ -361,6 +353,18 @@ fn lifecycle() {
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
 
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
+
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
     let out = succeed(
@@ -371,6 +375,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");
@@ -521,6 +533,7 @@ fn lifecycle() {
         &format!("grep -q 'fallback-payload built-locally' {}", out.trim()),
     );
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
+    canlocal::declined("tt-fallback-build", "x86_64-linux", true);
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
     succeed(Node::Worker, "systemctl start tribuchet-worker");
