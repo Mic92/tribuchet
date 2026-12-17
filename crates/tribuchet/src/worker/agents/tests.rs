@@ -131,12 +131,15 @@ fn bounding_a_connection_whose_peer_left_succeeds() {
 }
 
 /// Kills the build when dropped, so a test that fails early leaves no
-/// builder running.
+/// builder running; within AGENT_ANSWER, so a wedged agent fails the
+/// test rather than hanging it.
 struct KillOnDrop<'a>(&'a Path, &'a str);
 
 impl Drop for KillOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = kill(self.0, self.1);
+        let build_id = self.1.into();
+        let call = call::Call::Kill(KillRequest { build_id });
+        let _ = connect_bounded(self.0).and_then(|conn| control_on(&conn, call));
     }
 }
 
