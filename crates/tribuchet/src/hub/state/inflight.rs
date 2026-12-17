@@ -9,7 +9,7 @@ use super::Replay;
 
 #[derive(Default)]
 pub(in crate::hub) struct Inflight {
-    /// Dedupe key (hash of the full request) -> replay buffer.
+    /// Dedupe key (hash of the request but its limits) -> replay buffer.
     pub(in crate::hub) by_key: HashMap<String, Arc<Replay>>,
     /// Scratch output paths of in-flight jobs. Different requests naming
     /// the same scratch path would unpack into the same destination.
