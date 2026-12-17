@@ -115,12 +115,11 @@ fn hub(workers: &[&WorkerCaps]) -> AttachSvc {
     AttachSvc { state }
 }
 
-/// `req` admitted by `svc`, once its build is queued: the push
-/// follows the sources lookup, which `sources::of` ends by ANSWER.
+/// `req` admitted by `svc`, once its build is queued.
 async fn queued(svc: &AttachSvc, req: BuildRequest) -> Response<BuildStream> {
     let before = svc.state.queue.lock().await.len();
     let admitted = svc.admit(req, Vec::new()).await.unwrap();
-    pushed_past(&svc.state, before).await;
+    svc.state.pushed_past(before).await;
     admitted
 }
 
