@@ -36,13 +36,17 @@ use rustix::thread::{
 };
 use sandbox_proto::agent::StartRequest;
 
-use super::{Build, Options, cgroup, make_readable, msg, spawn_plain, stage_scratch};
+use super::{Build, Options, cgroup, make_readable, msg, rpc, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
+use sandbox_proto::framing;
+
+#[cfg(test)]
+mod linux_tests;
 
 /// Argv[1] marker of the re-exec'd userns filesystem helper.
 pub const FS_HELPER_ARG: &str = "__agent_fs";
@@ -124,6 +128,37 @@ pub(super) fn stage_tmp_dir(
     Ok(())
 }
 
+/// A producer's listener `name` in `build_dir` (rpc.rs). With a user
+/// namespace the userns helper binds it as in-ns root, the uid its builder
+/// runs as, and sends it back over a socketpair.
+pub(super) fn rpc_listener(
+    confinement: &Confinement,
+    build_dir: &Path,
+    name: &str,
+) -> io::Result<OwnedFd> {
+    let Some(userns) = &confinement.userns else {
+        return rpc::listen(build_dir, name);
+    };
+    let (ours, theirs) = UnixStream::pair()?;
+    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd).map_err(io::Error::other)?;
+    let status = Command::new(env::current_exe()?)
+        .args([
+            FS_HELPER_ARG.as_ref(),
+            ns_path.as_os_str(),
+            "listen".as_ref(),
+        ])
+        .args([build_dir.as_os_str(), name.as_ref()])
+        .stdout(Stdio::from(OwnedFd::from(theirs)))
+        .status()?;
+    if !status.success() {
+        let e = format!("userns listen helper exited with {status}");
+        return Err(io::Error::other(e));
+    }
+    let (_, mut fds) = framing::recv_reply(&ours).map_err(io::Error::other)?;
+    fds.pop()
+        .ok_or_else(|| io::Error::other("the userns helper sent no listener"))
+}
+
 /// Spawn the build inside the pre-mapped user namespace. Only a
 /// dev-mode agent (no --uid-base) may exec directly: on a confined
 /// agent a spec-less Start would be an unsandboxed escape.
@@ -193,6 +228,17 @@ pub(super) fn spawn_builder(
         sandbox::send_spec_to(&spec, w)?;
     }
     Ok((child, Some(spec.root)))
+}
+
+/// The handle on the build's cgroup.freeze the worker gets with `lease`
+/// (cgroup::freeze_handle); none where the build has no cgroup.
+pub(super) fn freeze_handle(
+    confinement: &Confinement,
+    build_id: &str,
+    lease: &UnixStream,
+) -> Option<fs::File> {
+    let base = confinement.cgroup_base.as_ref()?;
+    Some(cgroup::freeze_handle(base, build_id, lease)?.0)
 }
 
 /// Per-build network forwarder: receive the tap fd the setup stage
@@ -346,6 +392,19 @@ pub fn fs_helper_stage() -> ! {
             let _ = unsafe { libc::kill(-1, libc::SIGKILL) };
             return Ok(());
         }
+        if op.to_str() == Some("listen") {
+            set_thread_gid(Gid::from_raw(0)).map_err(err_ctx("setgid 0 in the ns"))?;
+            set_thread_uid(Uid::from_raw(0)).map_err(err_ctx("setuid 0 in the ns"))?;
+            let (dir, name) = (args.next(), args.next().and_then(|n| n.into_string().ok()));
+            let (Some(dir), Some(name)) = (dir, name) else {
+                return Err(msg("listen needs a build dir and a name"));
+            };
+            let listener = rpc::listen(Path::new(&dir), &name)?;
+            let out = UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?);
+            let empty = sandbox_proto::agent::reply::Reply::Empty(sandbox_proto::agent::Empty {});
+            framing::send_reply(&out, empty, &[listener.as_raw_fd()])?;
+            return Ok(());
+        }
         if op.to_str() == Some("unpack") {
             // Become in-ns root so the unpacked files belong to the
             // uid block instead of the agent's unmapped uid.
@@ -451,13 +510,17 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
     || 0
 }
 
-/// CPU microseconds and peak memory bytes of the build. The cgroup covers
-/// every process of the build. Only namespace builds have one, so a
-/// direct-exec build, or a host without a delegated cgroup, falls back to
-/// the reaped builder's rusage.
-pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64)) -> (u64, u64) {
+/// CPU microseconds, peak memory bytes and frozen microseconds of the
+/// build. The cgroup covers every process of the build. Only namespace
+/// builds have one, so a direct-exec build, or a host without a delegated
+/// cgroup, falls back to the reaped builder's rusage and no frozen time.
+pub(super) fn usage(
+    confinement: &Confinement,
+    build_id: &str,
+    rusage: (u64, u64),
+) -> (u64, u64, u64) {
     let Some(base) = &confinement.cgroup_base else {
-        return rusage;
+        return (rusage.0, rusage.1, 0);
     };
     let u = cgroup::usage(&base.join(format!("build-{build_id}")));
     (
@@ -467,6 +530,7 @@ pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64
         } else {
             rusage.1
         },
+        u.frozen_usec,
     )
 }
 
