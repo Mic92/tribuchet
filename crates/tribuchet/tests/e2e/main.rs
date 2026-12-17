@@ -117,8 +117,9 @@ fn build_passasfile() {
 
 #[test]
 fn build_signals_start_at_default() {
-    // The builder records its own ignored and blocked signal sets: SIGPIPE
-    // must not be ignored (else `cmd | head` ends differently) and none blocked.
+    // The builder records its own ignored and blocked signal sets. Only the
+    // SIGPIPE bit is checked: bash ignores SIGQUIT itself. The unit test of
+    // reset_signals covers the other signals and the mask.
     let expr = format!(
         r#"derivation {{
   name = "tt-signals";
