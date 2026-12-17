@@ -20,6 +20,7 @@ use crate::proto::{
     BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
 };
 use crate::worker::build::ActiveBuild;
+use crate::worker::lease::Lease;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
 
@@ -77,6 +78,13 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// It waits for a build agent (WorkerCtx::wait_for_agent).
+    pub(in crate::worker) waiting_for_agent: bool,
+    /// The number of its latest wait's start or end or takeover during a
+    /// wait, unique in the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: u64,
+    /// The hub's name for this worker, from the latest assignment.
+    pub(in crate::worker) worker_name: String,
 }
 
 impl ResumableBuild {
@@ -98,6 +106,9 @@ impl ResumableBuild {
                 delivering: false,
                 dir,
                 log_tail: None,
+                waiting_for_agent: false,
+                wait: 0,
+                worker_name: String::new(),
             },
         );
     }
@@ -239,10 +250,12 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
 /// entry unfinished and the client waiting forever.
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
+    lease: &mut Lease,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let run = || build.execute(lease, out_tx, timeout);
+    panic::catch_unwind(panic::AssertUnwindSafe(run))
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
