@@ -1,6 +1,6 @@
 //! The handoff socket: the worker's half.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 use super::*;
 use crate::proto::BuildAssignment;
@@ -18,7 +18,7 @@ fn served(dir: &Path) -> (Arc<Handoffs>, u64, PathBuf) {
     let path = dir.join("handoff.sock");
     serve(&path, None, handoffs.clone()).unwrap();
     let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir);
@@ -37,16 +37,18 @@ fn fetch(path: &Path, token: &[u8]) -> Result<u64, String> {
     framing::send_call(&conn, req, &[]).unwrap();
     let (_, mut fds) = framing::recv_reply(&conn).map_err(|e| e.to_string())?;
     let fd = fds.pop().ok_or("no listener")?;
-    Ok(fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    Ok(fs::metadata(format!("/dev/fd/{}", fd.as_raw_fd()))
         .unwrap()
         .ino())
 }
 
-/// The fds of this process that are the socket `inode`.
+/// The fds of this process that are the socket `inode`. /dev/fd lists
+/// them on Linux (through /proc) and on macOS, which has no /proc; a
+/// stat there is the socket's own on both.
 fn copies(inode: u64) -> usize {
-    let name = format!("socket:[{inode}]");
-    (fs::read_dir("/proc/self/fd").unwrap().flatten())
-        .filter(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == name))
+    (fs::read_dir("/dev/fd").unwrap().flatten())
+        .filter_map(|f| fs::metadata(f.path()).ok())
+        .filter(|m| m.file_type().is_socket() && m.ino() == inode)
         .count()
 }
 
@@ -123,7 +125,7 @@ fn the_deadline_closes_an_unfetched_listener() {
     let handoffs = Handoffs::default();
     let path = dir.path().join("rpc.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
@@ -175,7 +177,7 @@ fn a_request_before_the_run_is_ready_waits_for_it() {
     let (asked, ended) = (early(TOKEN), early(&[2; 16]));
     thread::sleep(Duration::from_millis(200));
     let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
