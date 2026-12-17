@@ -1,6 +1,7 @@
 //! The handoff socket: the worker's half.
 
-use std::os::unix::fs::MetadataExt;
+use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
 use super::*;
 use crate::proto::BuildAssignment;
@@ -18,7 +19,7 @@ fn served(dir: &Path) -> (Arc<Handoffs>, u64, PathBuf) {
     let path = dir.join("handoff.sock");
     serve(&path, None, handoffs.clone()).unwrap();
     let listener = UnixListener::bind(dir.join("rpc.sock")).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir);
@@ -26,7 +27,8 @@ fn served(dir: &Path) -> (Arc<Handoffs>, u64, PathBuf) {
 }
 
 /// What the handoff socket at `path` answers `token` with: a listener's
-/// inode, or the error; no answer within 30 s is an error too.
+/// inode, once the fetch hung up and the worker closed its end, or the
+/// error; no answer within 30 s is an error too.
 fn fetch(path: &Path, token: &[u8]) -> Result<u64, String> {
     let conn = UnixStream::connect(path).unwrap();
     conn.set_read_timeout(Some(Duration::from_secs(30)))
@@ -37,16 +39,21 @@ fn fetch(path: &Path, token: &[u8]) -> Result<u64, String> {
     framing::send_call(&conn, req, &[]).unwrap();
     let (_, mut fds) = framing::recv_reply(&conn).map_err(|e| e.to_string())?;
     let fd = fds.pop().ok_or("no listener")?;
-    Ok(fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    conn.shutdown(Shutdown::Write).unwrap();
+    let rest = io::Read::read(&mut &conn, &mut [0u8]).map_err(|e| e.to_string())?;
+    assert_eq!(rest, 0, "the worker answered more");
+    Ok(fs::metadata(format!("/dev/fd/{}", fd.as_raw_fd()))
         .unwrap()
         .ino())
 }
 
-/// The fds of this process that are the socket `inode`.
+/// The fds of this process that are the socket `inode`. /dev/fd lists
+/// them on Linux (through /proc) and on macOS, which has no /proc; a
+/// stat there is the socket's own on both.
 fn copies(inode: u64) -> usize {
-    let name = format!("socket:[{inode}]");
-    (fs::read_dir("/proc/self/fd").unwrap().flatten())
-        .filter(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == name))
+    (fs::read_dir("/dev/fd").unwrap().flatten())
+        .filter_map(|f| fs::metadata(f.path()).ok())
+        .filter(|m| m.file_type().is_socket() && m.ino() == inode)
         .count()
 }
 
@@ -60,16 +67,46 @@ fn handoff_needs_the_runs_token_and_happens_once() {
     assert!(wrong.contains(NO_SUCH_RUN), "{wrong}");
     assert!(!dir.path().join(HANDED_OFF).exists());
     assert_eq!(fetch(&path, TOKEN), Ok(inode));
-    // Recorded on the serving thread, after its copy is gone.
-    let recorded = (0..500).any(|_| {
-        thread::sleep(Duration::from_millis(10));
-        dir.path().join(HANDED_OFF).exists()
-    });
+    let recorded = dir.path().join(HANDED_OFF).exists();
     assert!(recorded, "the handoff was not recorded");
     assert_eq!(copies(inode), 0, "the worker kept a copy");
     let again = fetch(&path, TOKEN).unwrap_err();
     assert!(again.contains("handed off already"), "{again}");
     assert!(!handoffs.lapsed(KEY, dir.path()), "a handed-off run lapsed");
+}
+
+/// The worker keeps its copy of the listener until the fetch, holding its
+/// own, hung up; the listener then serves the producer. Closed at once,
+/// its only reference would be in flight, which macOS's unp_gc flushes.
+/// The count while connected races a worker that closes right after
+/// sending: nothing it does before that close is observable without
+/// waiting, and a holding worker gets there only after the hang-up.
+#[test]
+fn the_listener_is_held_until_its_fetch_hung_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_handoffs, inode, path) = served(dir.path());
+    let conn = UnixStream::connect(&path).unwrap();
+    let req = call::Call::Handoff(HandoffRequest {
+        token: TOKEN.to_vec(),
+    });
+    framing::send_call(&conn, req, &[]).unwrap();
+    let (_, mut fds) = framing::recv_reply(&conn).unwrap();
+    let listener = UnixListener::from(fds.pop().expect("no listener"));
+    assert_eq!(
+        copies(inode),
+        2,
+        "the worker let go before the fetch hung up"
+    );
+    conn.shutdown(Shutdown::Write).unwrap();
+    let rest = io::Read::read(&mut &conn, &mut [0u8]).unwrap();
+    assert_eq!(rest, 0, "the worker answered more");
+    assert_eq!(copies(inode), 1, "the worker kept a copy");
+    let mut producer = UnixStream::connect(dir.path().join("rpc.sock")).unwrap();
+    io::Write::write_all(&mut producer, b"rpc").unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    let mut got = [0; 3];
+    io::Read::read_exact(&mut accepted, &mut got).unwrap();
+    assert_eq!(&got, b"rpc", "what the producer sent");
 }
 
 /// The hub's dispatch of a resume gives its attach a token of its
@@ -123,7 +160,7 @@ fn the_deadline_closes_an_unfetched_listener() {
     let handoffs = Handoffs::default();
     let path = dir.path().join("rpc.sock");
     let listener = UnixListener::bind(&path).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
@@ -175,7 +212,7 @@ fn a_request_before_the_run_is_ready_waits_for_it() {
     let (asked, ended) = (early(TOKEN), early(&[2; 16]));
     thread::sleep(Duration::from_millis(200));
     let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
-    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+    let inode = fs::metadata(format!("/dev/fd/{}", listener.as_raw_fd()))
         .unwrap()
         .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
