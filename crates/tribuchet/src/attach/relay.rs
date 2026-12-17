@@ -21,6 +21,7 @@
 //!   run was lost and may still run: its splices are aborted instead.
 
 use std::io;
+use std::net::Shutdown;
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
@@ -259,6 +260,10 @@ fn fetch(handoff: &Path, token: Vec<u8>) -> io::Result<OwnedFd> {
     let fetched = framing::send_call(&conn, call, &[]).and_then(|()| framing::recv_reply(&conn));
     let (answer, mut fds) =
         fetched.map_err(|e| io::Error::other(format!("fetching the producer's listener: {e}")))?;
+    // Received: the worker closes its copy once this end hung up, and then
+    // this one. Attach is then the listener's only holder.
+    let _ = conn.shutdown(Shutdown::Write);
+    let _ = io::copy(&mut &conn, &mut io::sink());
     match (answer, fds.pop()) {
         (reply::Reply::Empty(_), Some(fd)) => Ok(fd),
         _ => Err(io::Error::other(
