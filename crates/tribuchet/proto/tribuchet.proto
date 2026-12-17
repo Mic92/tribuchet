@@ -30,10 +30,19 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // The build is staged and its run starts: sent before its builder
+    // is spawned. A Resumed stands for it on a resume.
+    Started started = 9;
   }
 }
 
 message Resumed {
+  string build_id = 1;
+  // The run has finished: what follows is its result.
+  bool finished = 2;
+}
+
+message Started {
   string build_id = 1;
 }
 
@@ -113,6 +122,8 @@ message SystemCaps {
 message Register {
   string worker_name = 1;
   repeated SystemCaps caps = 2;
+  // The worker's build-timeout-secs; absent when it sets no limit.
+  optional uint64 build_timeout_secs = 10;
   // Dedupe keys of builds this worker still holds (running or finished
   // but undelivered). A freshly started hub assigns resubmitted jobs
   // with these keys to this worker, credit-free, instead of building
@@ -128,6 +139,9 @@ message Heartbeat {
   double load1 = 2;
   // Current Register.resumable_keys. Keys not listed are no longer held.
   repeated string resumable_keys = 3;
+  // Current Register.max_jobs: reachable build agents change. Unset by
+  // workers predating the field.
+  optional uint32 max_jobs = 4;
 }
 
 message BuildAssignment {
