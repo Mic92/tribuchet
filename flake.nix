@@ -146,6 +146,14 @@
             }
           );
 
+          nixos-test-daemon = pkgs.testers.runNixOSTest (
+            import ./nix/test.nix {
+              tribuchet = self.packages.x86_64-linux.default;
+              nixosModule = self.nixosModules.default;
+              phase = "daemon";
+            }
+          );
+
           nixos-test-container = pkgs.testers.runNixOSTest (
             import ./nix/container-test.nix {
               tribuchet = self.packages.x86_64-linux.default;
@@ -161,6 +169,11 @@
               nixosModule = self.nixosModules.default;
             }
           );
+
+          nixos-module-handoff = import ./nix/tests/handoff-module.nix {
+            inherit pkgs nixpkgs;
+            nixosModule = self.nixosModules.default;
+          };
 
           # Evaluation-only check of the darwin module (the launchd plist
           # and activation script); building a darwin system needs a mac.
