@@ -56,6 +56,8 @@ in
         environment.systemPackages = [
           tribuchet
           pkgs.socat
+          # the lifecycle test reads the hub's build record
+          pkgs.sqlite
         ];
         networking.firewall.allowedTCPPorts = [
           7437
@@ -182,6 +184,9 @@ in
         '';
         environment.etc."tt/ca.nix".text = ''
           import ${./tests/ca.nix} { bash = "${pkgs.bash}"; }
+        '';
+        environment.etc."tt/sources.nix".text = ''
+          import ${./tests/sources.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/impure.nix".text = ''
           import ${./tests/impure.nix} { bash = "${pkgs.bash}"; }
@@ -313,6 +318,8 @@ in
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
+        # the worker reports this VM's two cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=2'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(
