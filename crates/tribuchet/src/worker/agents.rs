@@ -374,9 +374,22 @@ fn connect_bounded(socket: &Path) -> Result<UnixStream> {
 }
 
 fn bound(conn: &UnixStream, within: Option<Duration>) -> Result<()> {
-    conn.set_read_timeout(within)
-        .and_then(|()| conn.set_write_timeout(within))
-        .map_err(err_ctx("bounding an agent call"))
+    unless_shut_down(
+        conn.set_read_timeout(within)
+            .and_then(|()| conn.set_write_timeout(within)),
+    )
+    .map_err(err_ctx("bounding an agent call"))
+}
+
+/// A connection the agent already closed has nothing left to bound:
+/// its reads and writes end at once. Darwin refuses setsockopt on it
+/// with EINVAL ("The socket has been shut down", setsockopt(2)); the
+/// next read or write sees the closed connection.
+fn unless_shut_down(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        set => set,
+    }
 }
 
 /// Fire a control call that replies with an empty message.
