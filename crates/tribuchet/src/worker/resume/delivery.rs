@@ -17,11 +17,15 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, Started, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
+
+#[cfg(test)]
+mod started_tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -233,6 +237,19 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
     }
 }
 
+/// Tell the hub a run of the build starts, then run it.
+fn start_run<T>(
+    build_id: &str,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let build_id = build_id.into();
+    let started = msg(worker_message::Msg::Started(Started { build_id }));
+    // A session gone by now misses it; the build runs on.
+    drop(out_tx.blocking_send(started));
+    run()
+}
+
 /// Run a build to a FinishedBuild, whatever happens: errors and even
 /// panics become a failed result. Nothing else reports it -- the
 /// JoinHandle is dropped, so a leaked panic would leave the registry
@@ -240,9 +257,10 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
+    start_run(&build.assignment.build_id, out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
@@ -351,12 +369,13 @@ fn send_chunks(
     Ok(())
 }
 
-/// Serve a NeedChunks for a finished build on a blocking thread.
+/// Serve a NeedChunks for a finished build on a blocking thread. The
+/// chunks go on the session's `bulk`, a failure on its control.
 pub(in crate::worker) fn serve_chunks(
     ctx: &Arc<WorkerCtx>,
     build_id: String,
     hashes: &[u8],
-    out_tx: mpsc::Sender<WorkerMessage>,
+    (out_tx, bulk): (mpsc::Sender<WorkerMessage>, mpsc::Sender<WorkerMessage>),
 ) {
     // holding the Arc keeps the reaper off the build dir
     let fin = ctx
@@ -373,7 +392,7 @@ pub(in crate::worker) fn serve_chunks(
     let hashes = hashes.to_vec();
     tokio::task::spawn_blocking(move || {
         let res = parse_hashes(&hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &out_tx));
+            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), &bulk));
         if let Err(e) = res {
             let err = chain(&e);
             tracing::warn!(id = build_id, "sending output chunks failed: {err}");
