@@ -8,10 +8,16 @@
 //! - The listener goes only to a request that presents the run's token,
 //!   which the hub sent the worker in the assignment and the attach in
 //!   RelayReady, and nowhere else; at most once per run.
-//! - Once the send succeeded, the worker closes its copy and records
-//!   `handed_off` in the run's dir; never before it: attach is then the
-//!   only holder, so the listener closes exactly when the client goes away.
-//!   A send that failed leaves the listener for the next request.
+//! - Once the send succeeded, the worker records `handed_off` in the
+//!   run's dir, so a worker that dies after it does not take the run for
+//!   lost; once attach, holding the listener, hung up, it closes its copy:
+//!   attach is then the only holder, so the listener closes exactly when
+//!   the client goes away. In flight, the listener is the sender's still:
+//!   macOS's unp_gc flushes a socket whose every reference is in flight,
+//!   and each connection it accepts then reads end of file. (The agent's
+//!   StartReply needs no such wait: producers run on Linux only, whose
+//!   collector keeps a socket queued to a live one.) A send that failed
+//!   leaves the listener for the next request.
 //! - A request may come before the listener does (the hub tells attach
 //!   at Started, which the worker sends once it expects the run, before
 //!   the agent started the builder): it waits for it.
@@ -55,8 +61,10 @@ pub(in crate::worker) const EXPIRED: &str = "no attach fetched the producer's li
 /// another worker than its attach's host's.
 pub(super) const NO_SUCH_RUN: &str = "no such run on the local worker";
 
-/// How long a handoff request may take to arrive once connected. Chosen:
-/// attach, on this host, sends it as soon as it connected.
+/// How long a handoff request may take to arrive once connected, and
+/// attach to hang up once sent the listener. Chosen: attach, on this
+/// host, sends the request as soon as it connected, and hangs up as soon
+/// as it received.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A producer's run, by its dedupe key, until it ends.
@@ -228,7 +236,16 @@ fn answer(conn: &UnixStream, handoffs: &Handoffs) {
             let empty = reply::Reply::Empty(Empty {});
             let sent = framing::send_reply(conn, empty, &[listener.as_raw_fd()]);
             tracing::info!(key, sent = sent.is_ok(), "handed a producer's listener off");
-            handoffs.handed(&key, sent.map_err(|_| listener));
+            if sent.is_err() {
+                handoffs.handed(&key, Err(listener));
+            } else {
+                handoffs.handed(&key, Ok(()));
+                // Until attach, which writes nothing more, hung up: its
+                // listener is then out of flight. Each read waits
+                // RECV_TIMEOUT at most, and the first one ends it.
+                let _ = io::copy(&mut { conn }, &mut io::sink());
+                drop(listener);
+            }
         }
     }
 }
