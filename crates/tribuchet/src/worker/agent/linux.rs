@@ -26,8 +26,8 @@ use std::{env, slice, thread};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::sockopt::socket_peercred;
 use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendFlags, SocketFlags,
-    SocketType, recvmsg, send, socketpair,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SocketFlags, SocketType,
+    recvmsg, send, socketpair,
 };
 use rustix::process::getuid;
 use rustix::process::{Gid, Pid, PidfdFlags, Uid, pidfd_open};
@@ -35,6 +35,7 @@ use rustix::thread::{
     LinkNameSpaceType, move_into_link_name_space, set_thread_gid, set_thread_uid,
 };
 use sandbox_proto::agent::StartRequest;
+use sandbox_proto::framing::NO_SIGPIPE;
 
 use super::{Build, Options, cgroup, make_readable, msg, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
@@ -226,7 +227,7 @@ fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
         presto.stop_on(pidfd);
     }
     // Readiness ack: the setup stage waits for this before building.
-    if send(sock, b"ok", SendFlags::empty()).is_err() {
+    if send(sock, b"ok", NO_SIGPIPE).is_err() {
         return;
     }
     if let Err(e) = presto.run() {
