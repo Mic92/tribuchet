@@ -17,16 +17,21 @@ use rustix::process::umask;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
+use super::admin::AdminSvc;
 use super::chunkcache::ChunkCache;
+use super::known::Known;
 use super::metrics;
+use super::runs::Runs;
 use super::state::HubState;
 use super::submit::AttachSvc;
-use super::{PeerAuth, WorkerSvc};
-use crate::config::{Auth, HubConfig, default_chunk_cache_dir};
+use super::{PeerAuth, Pending, WorkerSvc};
+use crate::config::{
+    Auth, HubConfig, default_chunk_cache_dir, default_known_workers, default_record,
+};
 use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::worker_hub_server::WorkerHubServer;
-use crate::proto::{MAX_MSG_SIZE, attach_hub_server};
+use crate::proto::{MAX_MSG_SIZE, attach_hub_server, hub_admin_server};
 use crate::{chunkio, rt, sd};
 
 /// Bind the attach socket ourselves (no socket activation).
@@ -133,17 +138,35 @@ pub fn run(cfg: HubConfig) -> Result<()> {
     rt.block_on(run_async(cfg))
 }
 
+/// The hub's state as `cfg` sets it, with the known workers stored at
+/// `known`, its nix.conf fragment listing them before any connects (/run
+/// is emptied by a reboot). What it learned is the build record's fold,
+/// and its runs are numbered past every run a hub before it numbered,
+/// the epoch kept beside the record: both are its state.
+fn open_state(
+    cfg: &HubConfig,
+    chunks: Arc<ChunkCache>,
+    known: &Path,
+    record: &Path,
+) -> Arc<HubState> {
+    let grace = Duration::from_secs(cfg.worker_grace_secs);
+    let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
+    state.known = Known::open(known);
+    state.runs = Runs::open(&record.with_file_name("run-epoch"));
+    let state = Arc::new(state);
+    state.record.open(record, &state.used);
+    state.regen_nix_config();
+    state
+}
+
 async fn run_async(cfg: HubConfig) -> Result<()> {
     let socket = cfg.socket.as_path();
     let listen = cfg.listen.as_str();
     let config_dir = cfg.config_dir.as_path();
     let chunks = open_chunk_cache(&cfg)?;
 
-    let state = Arc::new(HubState::new(
-        Duration::from_secs(cfg.worker_grace_secs),
-        cfg.nix_config.clone(),
-        chunks,
-    ));
+    let record = cfg.placement.record.clone().unwrap_or_else(default_record);
+    let state = open_state(&cfg, chunks, &default_known_workers(), &record);
 
     let (tls, peer_auth) = configure_auth(&cfg, config_dir)?;
 
@@ -165,21 +188,16 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         .await
         .map_err(err_ctx("binding worker listen address"))?,
     };
-    let mut builder = Server::builder();
+    let mut builder = chunkio::session_server();
     if let Some(tls) = tls {
         builder = builder.tls_config(tls)?;
     }
     let worker_server = builder
-        // Detect dead/half-open worker connections instead of relying on
-        // the workers' own traffic.
-        .http2_keepalive_interval(Some(Duration::from_secs(30)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(20)))
-        .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
-        .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
         .add_service(
             WorkerHubServer::new(WorkerSvc {
                 state: state.clone(),
                 auth: Arc::new(peer_auth),
+                pending: Pending::default(),
             })
             .max_decoding_message_size(MAX_MSG_SIZE)
             .max_encoding_message_size(MAX_MSG_SIZE),
@@ -199,17 +217,7 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
         }
         None => bind_attach_socket(socket)?,
     };
-    let attach_server = Server::builder()
-        .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
-        .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
-        .add_service(
-            attach_hub_server::AttachHubServer::new(AttachSvc {
-                state: state.clone(),
-            })
-            .max_decoding_message_size(MAX_MSG_SIZE)
-            .max_encoding_message_size(MAX_MSG_SIZE),
-        )
-        .serve_with_incoming(UnixListenerStream::new(uds));
+    let attach_server = local_services(&state).serve_with_incoming(UnixListenerStream::new(uds));
 
     if let Some(metrics_addr) = cfg.metrics_listen.clone() {
         let state = state.clone();
@@ -232,15 +240,36 @@ async fn run_async(cfg: HubConfig) -> Result<()> {
     };
     // No drain on SIGTERM: hub state is reconstructed by the
     // replacement instance from worker re-registration (resumable
-    // build keys) and attach resubmission (deterministic dedupe
-    // keys), so exiting immediately cancels nothing.
-    tokio::select! {
+    // build keys), attach resubmission (deterministic dedupe keys)
+    // and the build record, so exiting cancels nothing. The exit
+    // waits only for the record's last commit, as do the servers'
+    // failure's; an activated socket listens on meanwhile.
+    let res = tokio::select! {
         res = servers => res.map(|_| ()),
         () = sd::stop_requested() => {
             tracing::info!("SIGTERM: exiting, builds resume against the replacement instance");
             Ok(())
         }
-    }
+    };
+    state.record.stop().await;
+    res
+}
+
+/// The services on the hub's local socket: attach, and the operator's.
+pub(super) fn local_services(state: &Arc<HubState>) -> tonic::transport::server::Router {
+    Server::builder()
+        .initial_stream_window_size(Some(chunkio::H2_STREAM_WINDOW))
+        .initial_connection_window_size(Some(chunkio::H2_CONNECTION_WINDOW))
+        .add_service(
+            attach_hub_server::AttachHubServer::new(AttachSvc {
+                state: state.clone(),
+            })
+            .max_decoding_message_size(MAX_MSG_SIZE)
+            .max_encoding_message_size(MAX_MSG_SIZE),
+        )
+        .add_service(hub_admin_server::HubAdminServer::new(AdminSvc {
+            state: state.clone(),
+        }))
 }
 
 fn open_chunk_cache(cfg: &HubConfig) -> Result<Arc<ChunkCache>> {
@@ -251,4 +280,63 @@ fn open_chunk_cache(cfg: &HubConfig) -> Result<Arc<ChunkCache>> {
     let cache = ChunkCache::open(dir.clone(), cfg.chunk_cache_bytes)
         .map_err(io_ctx("opening chunk cache", &dir))?;
     Ok(Arc::new(cache))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::hub::state::WorkerCaps;
+
+    /// The hub opens the known workers as it starts, and lists their
+    /// systems in the nix.conf fragment before any of them connects.
+    #[test]
+    fn a_starting_hub_lists_its_known_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (known, path) = (
+            dir.path().join("known-workers"),
+            dir.path().join("nix.conf"),
+        );
+        let caps = WorkerCaps {
+            name: "w".into(),
+            connected_at: Instant::now(),
+            systems: [("x86_64-linux".to_owned(), [].into())].into(),
+            max_jobs: 1,
+        };
+        Known::open(&known).join(&caps, || {});
+        let set = format!("[nix-config]\npath = {path:?}\nattach-program = '/a'");
+        let cfg: HubConfig = toml::from_str(&set).unwrap();
+        let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
+        let record = dir.path().join("record.sqlite");
+        let state = open_state(&cfg, chunks, &known, &record);
+        assert!(
+            state
+                .known
+                .with_systems(|s| *s == BTreeSet::from(["x86_64-linux"]))
+        );
+        let listed = fs::read_to_string(&path).unwrap_or_default();
+        assert!(listed.contains(r#""systems":["x86_64-linux"]"#), "{listed}");
+    }
+
+    /// A hub started again on the same state numbers its runs after
+    /// every run the hub before it numbered.
+    #[tokio::test]
+    async fn a_hub_started_again_numbers_runs_past_the_last_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (known, record) = (
+            dir.path().join("known-workers"),
+            dir.path().join("record.sqlite"),
+        );
+        let cfg: HubConfig = toml::from_str("").unwrap();
+        let mut epochs = Vec::new();
+        for n in 0..2 {
+            let chunks = ChunkCache::open(dir.path().join(format!("chunks{n}")), 1 << 20);
+            let state = open_state(&cfg, Arc::new(chunks.unwrap()), &known, &record);
+            epochs.push(state.runs.next().epoch);
+            state.record.stop().await;
+        }
+        assert!(epochs[1] > epochs[0], "epochs {epochs:?}");
+    }
 }
