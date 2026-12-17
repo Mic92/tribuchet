@@ -296,6 +296,11 @@ fn handoff_server(dir: &Path, runs: Vec<(Vec<u8>, PathBuf)>) -> PathBuf {
                 Some(l) => {
                     let fd = l.as_raw_fd();
                     let _ = framing::send_reply(&conn, reply::Reply::Empty(Empty {}), &[fd]);
+                    // Closed only once the fetch, having received it, hung
+                    // up: a socket whose every reference is in flight is
+                    // flushed by macOS's unp_gc, and each connection it
+                    // accepts then reads end of file at once.
+                    let _ = io::Read::read_to_end(&mut &conn, &mut Vec::new());
                 }
                 None => drop(framing::send_error(&conn, "no such run")),
             }
