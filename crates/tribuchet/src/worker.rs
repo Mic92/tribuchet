@@ -307,7 +307,10 @@ fn validate_config(opts: &WorkerConfig) -> Result<()> {
     }
     caps::validate_features(opts)?;
     #[cfg(target_os = "linux")]
-    sandbox::validate_extra_sandbox_paths(&opts.extra_sandbox_paths)?;
+    {
+        sandbox::probe_mount_setattr().map_err(err_ctx("checking sandbox mount_setattr support"))?;
+        sandbox::validate_extra_sandbox_paths(&opts.extra_sandbox_paths)?;
+    }
     Ok(())
 }
 

@@ -216,7 +216,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
 | `tribuchet_system_builds` | gauge | system, state = queued, running | builds in each state. Sum the `queued` series for the queue depth |
-| `tribuchet_system_slots` | gauge | system | general-purpose build slots of connected workers (excludes mandatory-feature workers). A worker serving several systems counts in each. Free slots are `slots - running` |
+| `tribuchet_system_slots` | gauge | system | general-purpose build slots of connected workers (excludes mandatory-feature workers). A worker serving several systems counts in each. Note: `tribuchet_system_builds{state="running"}` includes mandatory-feature workers, so `slots - running` does not reflect free general-purpose slots |
 | `tribuchet_workers_connected` | gauge | | workers with an open session |
 | `tribuchet_workers_for_system` | gauge | system | connected general-purpose workers advertising a system (excludes mandatory-feature workers) |
 | `tribuchet_queue_seconds` | histogram | system | time a build waited for a worker, per attempt. Its `_count` is the number of dispatches |
@@ -286,7 +286,9 @@ Notes for specialized hardware workers:
   `max-jobs = 0` or `externalBuilders.patchNix = false`).
 - **Scope:** `extra-sandbox-paths` applies to every build on the worker;
   pair it with `mandatory-features` to prevent general-purpose builds
-  from accessing specialized devices.
+  from accessing specialized devices. `mandatory-features` cannot be
+  combined with `emulate`, since emulated systems cannot satisfy native
+  mandatory features.
 
 ## Fixed-output network policy
 

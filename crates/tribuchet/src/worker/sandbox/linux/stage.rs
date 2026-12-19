@@ -180,6 +180,38 @@ pub(super) fn set_mount_attrs_recursive(target: &Path, attr_set: u64) -> io::Res
     Ok(())
 }
 
+/// Probe `mount_setattr(2)` availability at worker startup before
+/// accepting builds. Passing `size = 0` returns `EINVAL` on kernels
+/// that implement and permit the syscall, `ENOSYS` on kernels older
+/// than 5.12, and `EPERM`/`EACCES` when blocked by seccomp.
+pub(crate) fn probe_mount_setattr() -> io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            ptr::null::<libc::c_char>(),
+            0u32,
+            ptr::null::<MountAttr>(),
+            0usize,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOSYS) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount_setattr(2) is not supported by this kernel (Linux 5.12+ required)",
+        )),
+        Some(libc::EPERM | libc::EACCES) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mount_setattr(2) is blocked by security policy: {err}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn ioerr<E: Display>(step: &str) -> impl Fn(E) -> io::Error + '_ {
     move |e| io::Error::other(format!("{step}: {e}"))
 }
@@ -438,11 +470,23 @@ fn mount_filesystems(p: &SetupParams) -> io::Result<()> {
     let ro_attrs = libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV;
     let dev_attrs = libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID;
     let build_dir_attrs = libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV;
-    for (src, dst) in &p.spec.binds_ro {
-        bind_one(src, dst, ro_attrs)?;
-    }
-    for (src, dst) in &p.spec.binds_dev {
-        bind_one(src, dst, dev_attrs)?;
+    // Merge both lists and sort by destination so parent mounts precede
+    // child mounts across read-only and device binds alike.
+    let mut binds: Vec<(&Path, &Path, u64)> = p
+        .spec
+        .binds_ro
+        .iter()
+        .map(|(src, dst)| (src.as_path(), dst.as_path(), ro_attrs))
+        .chain(
+            p.spec
+                .binds_dev
+                .iter()
+                .map(|(src, dst)| (src.as_path(), dst.as_path(), dev_attrs)),
+        )
+        .collect();
+    binds.sort_by(|a, b| a.1.cmp(b.1));
+    for (src, dst, attrs) in binds {
+        bind_one(src, dst, attrs)?;
     }
     bind_one(&p.spec.build_dir, Path::new(&p.spec.cwd), build_dir_attrs)?;
 

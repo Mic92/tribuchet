@@ -57,6 +57,11 @@ pub(super) fn validate_features(opts: &WorkerConfig) -> Result<()> {
             "feature \"uid-range\" is only supported on Linux workers",
         ));
     }
+    if !opts.mandatory_features.is_empty() && !opts.emulate.is_empty() {
+        return Err(err_msg(
+            "mandatory-features cannot be combined with emulate (emulated systems cannot satisfy native mandatory features)",
+        ));
+    }
     Ok(())
 }
 
@@ -118,7 +123,9 @@ fn kvm_usable(dev: &Path) -> bool {
 
 /// Per-system capability list for Register; native systems get the
 /// full feature set (plus mandatory features), emulated ones only the
-/// baseline so mandatory hardware features never render them dead.
+/// baseline. When mandatory features are configured, emulated systems
+/// are omitted so general-purpose emulated builds cannot land on a
+/// dedicated worker.
 pub(super) fn system_caps(opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<SystemCaps> {
     system_caps_for(opts, &ctx.emulators)
 }
@@ -129,6 +136,7 @@ fn system_caps_for(opts: &WorkerConfig, emulators: &HashMap<String, PathBuf>) ->
     let mandatory = mandatory_features(opts);
     opts.systems
         .iter()
+        .filter(|s| mandatory.is_empty() || !emulators.contains_key(*s))
         .map(|s| {
             let is_emulated = emulators.contains_key(s);
             SystemCaps {
@@ -214,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn emulated_systems_do_not_inherit_native_mandatory_features() {
+    fn emulated_systems_omitted_when_mandatory_features_set() {
         let cfg = parse(
             r#"
             systems = ["aarch64-linux", "x86_64-linux"]
@@ -223,13 +231,20 @@ mod tests {
         );
         let emulators = HashMap::from([("x86_64-linux".to_owned(), PathBuf::from("/bin/qemu"))]);
         let caps = system_caps_for(&cfg, &emulators);
-        let native = caps.iter().find(|c| c.system == "aarch64-linux").unwrap();
+        assert_eq!(caps.len(), 1);
+        let native = &caps[0];
+        assert_eq!(native.system, "aarch64-linux");
         assert!(native.features.contains(&"adreno-630".to_owned()));
         assert_eq!(native.mandatory_features, vec!["adreno-630".to_owned()]);
 
-        let emu = caps.iter().find(|c| c.system == "x86_64-linux").unwrap();
-        assert!(!emu.features.contains(&"adreno-630".to_owned()));
+        let unrestricted = parse(r#"systems = ["aarch64-linux", "x86_64-linux"]"#);
+        let unrestricted_caps = system_caps_for(&unrestricted, &emulators);
+        let emu = unrestricted_caps
+            .iter()
+            .find(|c| c.system == "x86_64-linux")
+            .unwrap();
         assert!(emu.mandatory_features.is_empty());
+        assert!(emu.features.contains(&"big-parallel".to_owned()));
     }
 
     #[test]
@@ -250,6 +265,12 @@ mod tests {
                 "recursive-nix = true\nfeatures = [\"big-parallel\", \"recursive-nix\"]"
             ))
             .is_ok()
+        );
+        assert!(
+            validate_features(&parse(
+                "mandatory-features = [\"adreno-630\"]\n[emulate]\nx86_64-linux = \"/bin/qemu\""
+            ))
+            .is_err()
         );
     }
 }

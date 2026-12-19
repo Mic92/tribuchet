@@ -312,6 +312,8 @@ mod extra;
 #[cfg(target_os = "linux")]
 pub use extra::validate_extra_sandbox_paths;
 #[cfg(target_os = "linux")]
+pub(crate) use platform::probe_mount_setattr;
+#[cfg(target_os = "linux")]
 pub use platform::{SETUP_STAGE_ARG, prepare_root, setup_error_detail, setup_stage};
 
 #[cfg(target_os = "linux")]

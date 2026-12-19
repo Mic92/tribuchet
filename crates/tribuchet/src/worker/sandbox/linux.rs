@@ -15,6 +15,7 @@ use crate::fsutil::io_ctx;
 
 #[path = "linux/stage.rs"]
 mod stage;
+pub(crate) use stage::probe_mount_setattr;
 pub use stage::setup_stage;
 
 /// Prepare the on-disk sandbox root and finalize the spec. Only the

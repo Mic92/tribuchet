@@ -139,20 +139,14 @@ pub(super) fn apply_extra_sandbox_paths(
     if entries.is_empty() {
         return Ok(());
     }
-    let db = match StoreDb::open_readonly(pins::nix_db_path()) {
-        Ok(db) => Some(db),
-        Err(e) => {
-            tracing::debug!("store db unavailable for extra-sandbox-paths closure: {e}");
-            None
-        }
-    };
-    apply_with_db(spec, entries, db.as_ref())
+    let db = StoreDb::open_readonly(pins::nix_db_path());
+    apply_with_db(spec, entries, db.as_ref().map_err(ToString::to_string))
 }
 
 fn apply_with_db(
     spec: &mut SandboxSpec,
     entries: &[String],
-    db: Option<&StoreDb>,
+    db: Result<&StoreDb, String>,
 ) -> Result<(), Error> {
     let mut store_roots: Vec<String> = Vec::new();
     for raw in entries {
@@ -194,24 +188,26 @@ fn apply_with_db(
             store_roots.push(root);
         }
     }
-    add_store_closures(spec, &store_roots, db);
+    add_store_closures(spec, &store_roots, db)?;
     Ok(())
 }
 
-fn add_store_closures(spec: &mut SandboxSpec, roots: &[String], db: Option<&StoreDb>) {
+fn add_store_closures(
+    spec: &mut SandboxSpec,
+    roots: &[String],
+    db: Result<&StoreDb, String>,
+) -> Result<(), Error> {
     if roots.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(db) = db else {
-        return;
-    };
-    let paths = match pins::closure(db, roots) {
-        Ok(paths) => paths,
-        Err(e) => {
-            tracing::warn!("resolving extra-sandbox-paths store closure: {e}");
-            return;
-        }
-    };
+    let db = db.map_err(|e| Error::Step {
+        step: "opening nix store db for extra-sandbox-paths closure".into(),
+        source: io::Error::other(e),
+    })?;
+    let paths = pins::closure(db, roots).map_err(|e| Error::Step {
+        step: "resolving extra-sandbox-paths store closure".into(),
+        source: io::Error::other(e.to_string()),
+    })?;
     for p in paths {
         let dst = PathBuf::from(&p);
         if dst_taken(spec, &dst) {
@@ -225,6 +221,7 @@ fn add_store_closures(spec: &mut SandboxSpec, roots: &[String], db: Option<&Stor
             spec.binds_ro.push((dst.clone(), dst));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -301,7 +298,7 @@ mod tests {
             format!("/dev/null={}", file.display()),
             format!("{}", file.display()),
         ];
-        apply_with_db(&mut spec, &entries, None)?;
+        apply_with_db(&mut spec, &entries, Err("no db".into()))?;
 
         let canon_dir = fs::canonicalize(&driver_dir)?;
         let canon_file = fs::canonicalize(&file)?;
@@ -382,10 +379,13 @@ mod tests {
             outputs: vec![out.clone()],
             ..SandboxSpec::default()
         };
-        add_store_closures(&mut spec, slice::from_ref(&gl), Some(&db));
+        add_store_closures(&mut spec, slice::from_ref(&gl), Ok(&db))?;
         assert!(spec.binds_ro.iter().any(|(_, d)| d == Path::new(&gl)));
         assert!(spec.binds_ro.iter().any(|(_, d)| d == Path::new(&mesa)));
         assert!(spec.binds_ro.iter().all(|(_, d)| d != Path::new(&out)));
+
+        // Missing DB must fail when store roots need closure resolution.
+        assert!(add_store_closures(&mut spec, slice::from_ref(&gl), Err("missing".into())).is_err());
         Ok(())
     }
 }
