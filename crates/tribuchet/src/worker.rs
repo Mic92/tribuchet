@@ -60,6 +60,8 @@ struct WorkerCtx {
     state_dir: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     sandbox_bin_sh: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    extra_sandbox_paths: Vec<String>,
     /// Files a build must never read even where DAC would allow it
     /// (macOS Seatbelt deny rules; Linux relies on the mount namespace).
     secret_paths: Vec<PathBuf>,
@@ -296,6 +298,19 @@ fn resolve_emulators(opts: &mut WorkerConfig) -> Result<HashMap<String, PathBuf>
     Ok(emulators)
 }
 
+fn validate_config(opts: &WorkerConfig) -> Result<()> {
+    if cfg!(target_os = "macos") && opts.build_memory_max_bytes.is_some() {
+        tracing::warn!("build-memory-max is not enforced on macOS");
+    }
+    if cfg!(target_os = "macos") && !opts.extra_sandbox_paths.is_empty() {
+        tracing::warn!("extra-sandbox-paths is only supported on Linux; ignoring");
+    }
+    caps::validate_features(opts)?;
+    #[cfg(target_os = "linux")]
+    sandbox::validate_extra_sandbox_paths(&opts.extra_sandbox_paths)?;
+    Ok(())
+}
+
 async fn run_async(opts: WorkerConfig) -> Result<()> {
     let builds_dir = opts.state_dir.join("builds");
     fs::create_dir_all(&builds_dir).map_err(io_ctx("creating", &builds_dir))?;
@@ -348,18 +363,15 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     opts.max_jobs = opts
         .max_jobs
         .min(u32::try_from(opts.agent_sockets.len()).unwrap_or(u32::MAX));
-    if cfg!(target_os = "macos") && opts.build_memory_max_bytes.is_some() {
-        tracing::warn!("build-memory-max is not enforced on macOS");
-    }
+    validate_config(&opts)?;
     let fod_isolation = cfg!(target_os = "linux") && Path::new("/dev/net/tun").exists();
-    // main logs the config before the baked-in bin_sh default applies;
-    // log the effective values.
-    tracing::info!(fod_isolation, bin_sh = ?opts.sandbox_bin_sh, "resolved sandbox defaults");
+    tracing::info!(fod_isolation, bin_sh = ?opts.sandbox_bin_sh, extra_sandbox_paths = ?opts.extra_sandbox_paths, "resolved sandbox defaults");
     let emulators = resolve_emulators(&mut opts)?;
     let opts = opts;
     let ctx = Arc::new(WorkerCtx {
         state_dir: opts.state_dir.clone(),
         sandbox_bin_sh: opts.sandbox_bin_sh.clone(),
+        extra_sandbox_paths: opts.extra_sandbox_paths.clone(),
         secret_paths: vec![opts.key.clone()],
         sandbox: opts.sandbox,
         slots: Arc::new(Semaphore::new(opts.max_jobs.max(1) as usize)),

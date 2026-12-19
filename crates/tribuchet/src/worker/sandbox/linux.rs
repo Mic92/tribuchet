@@ -25,15 +25,22 @@ pub fn prepare_root(spec: &mut SandboxSpec) -> Result<(), Error> {
     let root = &spec.root;
     fs::create_dir_all(root.join("nix/store"))
         .map_err(io_ctx("creating", &root.join("nix/store")))?;
-    dev_binds(&mut spec.binds_dev);
+    dev_binds(&mut spec.binds_dev, &spec.binds_ro);
     if spec.network {
         // Host CA bundle at the standard path for TLS fetches, like
         // Nix's fixed-output setup.
         let ca = Path::new("/etc/ssl/certs/ca-certificates.crt");
-        if let Ok(real) = ca.canonicalize() {
+        let already = spec
+            .binds_ro
+            .iter()
+            .chain(&spec.binds_dev)
+            .any(|(_, dst)| dst == ca);
+        if !already && let Ok(real) = ca.canonicalize() {
             spec.binds_ro.push((real, ca.to_path_buf()));
         }
     }
+    spec.binds_ro.sort_by(|a, b| a.1.cmp(&b.1));
+    spec.binds_dev.sort_by(|a, b| a.1.cmp(&b.1));
     // The agent cannot chown to the leased range: the sandbox root is
     // recreated on an in-namespace tmpfs instead (mount_filesystems),
     // and the on-disk store dir the build still writes its outputs
@@ -164,7 +171,7 @@ fn create_mount_points(spec: &SandboxSpec) -> Result<(), Error> {
 /// copies (impossible in a leased user namespace anyway). The mounts
 /// are read-only, so a sandbox mapping a host uid that owns a node
 /// cannot chmod/chown it; device I/O is unaffected by MS_RDONLY.
-fn dev_binds(binds_dev: &mut Vec<(PathBuf, PathBuf)>) {
+fn dev_binds(binds_dev: &mut Vec<(PathBuf, PathBuf)>, binds_ro: &[(PathBuf, PathBuf)]) {
     let mut devices = vec!["null", "zero", "full", "random", "urandom", "tty"];
     // Nix's `kvm` system feature (VM builds, NixOS tests).
     if Path::new("/dev/kvm").exists() {
@@ -172,7 +179,13 @@ fn dev_binds(binds_dev: &mut Vec<(PathBuf, PathBuf)>) {
     }
     for dev in devices {
         let host = PathBuf::from("/dev").join(dev);
-        binds_dev.push((host.clone(), host));
+        if !binds_dev
+            .iter()
+            .chain(binds_ro)
+            .any(|(_, dst)| dst == &host)
+        {
+            binds_dev.push((host.clone(), host));
+        }
     }
 }
 
@@ -213,4 +226,107 @@ pub fn setup_error_detail(spec: &SandboxSpec) -> Option<String> {
     fs::read_to_string(setup_error_file(&spec.root))
         .ok()
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use nix::unistd;
+    use rustix::mount::{MountFlags, mount, mount_bind_recursive};
+    use rustix::process::{Pid, WaitOptions, getegid, geteuid, waitpid};
+    use rustix::thread::{UnshareFlags, unshare_unsafe};
+
+    use super::*;
+
+    #[test]
+    fn dev_binds_skips_destinations_already_in_dev_or_ro() {
+        let mut binds_dev = vec![(PathBuf::from("/dev/null"), PathBuf::from("/dev/null"))];
+        let binds_ro = vec![(PathBuf::from("/etc/hosts"), PathBuf::from("/dev/zero"))];
+        dev_binds(&mut binds_dev, &binds_ro);
+        assert_eq!(
+            binds_dev
+                .iter()
+                .filter(|(_, d)| d == Path::new("/dev/null"))
+                .count(),
+            1
+        );
+        assert!(
+            binds_dev.iter().all(|(_, d)| d != Path::new("/dev/zero")),
+            "destination already in binds_ro must not also be added to binds_dev"
+        );
+        assert!(
+            binds_dev
+                .iter()
+                .any(|(_, d)| d == Path::new("/dev/urandom"))
+        );
+    }
+
+    /// Recursive bind + `mount_setattr(AT_RECURSIVE)` locks nested writable
+    /// submounts read-only while keeping device I/O working on `binds_dev`.
+    #[test]
+    fn mount_setattr_locks_nested_submounts_readonly_and_allows_dev_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let uid = geteuid().as_raw();
+        let gid = getegid().as_raw();
+        match unsafe { unistd::fork() }.unwrap() {
+            unistd::ForkResult::Child => {
+                let code = (|| -> io::Result<i32> {
+                    if unsafe { unshare_unsafe(UnshareFlags::NEWUSER | UnshareFlags::NEWNS) }
+                        .is_err()
+                    {
+                        // Restricted environment without unprivileged userns.
+                        return Ok(77);
+                    }
+                    fs::write("/proc/self/setgroups", "deny")?;
+                    fs::write("/proc/self/uid_map", format!("0 {uid} 1"))?;
+                    fs::write("/proc/self/gid_map", format!("0 {gid} 1"))?;
+
+                    let src = root.join("src");
+                    let dst = root.join("dst");
+                    let null_dst = root.join("null");
+                    fs::create_dir(&src)?;
+                    fs::create_dir(&dst)?;
+                    fs::File::create(&null_dst)?;
+
+                    mount("tmpfs", &src, "tmpfs", MountFlags::empty(), None)?;
+                    let sub = src.join("sub");
+                    fs::create_dir(&sub)?;
+                    mount("tmpfs", &sub, "tmpfs", MountFlags::empty(), None)?;
+
+                    mount_bind_recursive(&src, &dst)?;
+                    stage::set_mount_attrs_recursive(
+                        &dst,
+                        libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV,
+                    )?;
+                    if fs::write(dst.join("top"), b"x").is_ok() {
+                        return Ok(2);
+                    }
+                    if fs::write(dst.join("sub/nested"), b"x").is_ok() {
+                        return Ok(3);
+                    }
+
+                    mount_bind_recursive("/dev/null", &null_dst)?;
+                    stage::set_mount_attrs_recursive(
+                        &null_dst,
+                        libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID,
+                    )?;
+                    fs::OpenOptions::new().write(true).open(&null_dst)?;
+                    Ok(0)
+                })()
+                .unwrap_or(1);
+                unsafe { libc::_exit(code) }
+            }
+            unistd::ForkResult::Parent { child } => {
+                let pid = Pid::from_raw(child.as_raw());
+                let (_, status) = waitpid(pid, WaitOptions::empty()).unwrap().unwrap();
+                let code = status.exit_status().unwrap_or(99);
+                assert!(
+                    code == 0 || code == 77,
+                    "mount_setattr userns check failed with exit code {code}"
+                );
+            }
+        }
+    }
 }

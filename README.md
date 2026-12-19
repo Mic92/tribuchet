@@ -216,9 +216,9 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
 | `tribuchet_system_builds` | gauge | system, state = queued, running | builds in each state. Sum the `queued` series for the queue depth |
-| `tribuchet_system_slots` | gauge | system | build slots of connected workers. A worker serving several systems counts in each. Free slots are `slots - running` |
+| `tribuchet_system_slots` | gauge | system | general-purpose build slots of connected workers (excludes mandatory-feature workers). A worker serving several systems counts in each. Free slots are `slots - running` |
 | `tribuchet_workers_connected` | gauge | | workers with an open session |
-| `tribuchet_workers_for_system` | gauge | system | connected workers advertising a system |
+| `tribuchet_workers_for_system` | gauge | system | connected general-purpose workers advertising a system (excludes mandatory-feature workers) |
 | `tribuchet_queue_seconds` | histogram | system | time a build waited for a worker, per attempt. Its `_count` is the number of dispatches |
 | `tribuchet_build_seconds` | histogram | system | wall time of a build on its worker |
 | `tribuchet_build_cpu_seconds` | histogram | system | CPU time of a build |
@@ -227,8 +227,66 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_worker_message_bytes_total` | counter | type | encoded bytes of those messages |
 
 `GET /workers` on the same port lists the connected workers as indented
-JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`
-and `connected_seconds`.
+JSON, sorted by name, with `name`, `systems` and their features,
+`mandatory_features`, `max_jobs` and `connected_seconds`.
+
+## Custom features and sandbox paths
+
+Workers advertise Nix's standard features (`nixos-test`, `benchmark`,
+`big-parallel`, plus `kvm`, `uid-range`, and `recursive-nix` when
+applicable). For specialized hardware such as GPUs or accelerators,
+`worker.toml` accepts:
+
+- `features`: explicit list of native system features, replacing the
+  auto-detected defaults.
+- `extra-features`: additional native system features appended alongside
+  the defaults.
+- `mandatory-features`: features a derivation must list in
+  `requiredSystemFeatures` to be scheduled on this worker (also
+  advertised in `features`), preventing general builds from landing on a
+  dedicated device.
+- `extra-sandbox-paths` (Linux): host paths bind-mounted into the build
+  sandbox using Nix's `/path`, `/path?` (optional), or `/dst=/src[?]`
+  syntax. Device nodes (and `/dev` directories) are bound with device
+  access; other files and directories are bound read-only (recursively
+  across submounts), and paths resolving into `/nix/store` automatically
+  mount their Nix store reference closure.
+
+```nix
+# On the worker
+services.tribuchet-worker.settings = {
+  hub = "http://hub:7437";
+  mandatory-features = [ "adreno-630" ];
+  extra-sandbox-paths = [
+    "/dev/kgsl-3d0?"
+    "/dev/dri/renderD128?"
+    "/run/opengl-driver/lib?"
+  ];
+};
+
+# On the hub, nix-daemon must also know the custom feature name so it
+# hands derivations requiring it to tribuchet instead of rejecting them:
+nix.settings.extra-system-features = [ "adreno-630" ];
+```
+
+Notes for specialized hardware workers:
+
+- **Upgrade order:** upgrade the hub before enabling `mandatory-features`
+  on workers; older hubs ignore the new protobuf field and treat the
+  worker as general-purpose.
+- **Device permissions:** builders run as groupless uid-block users, so
+  exposed device nodes (such as `/dev/dri/renderD128` or `/dev/kgsl-3d0`)
+  must be world-accessible (`0666`, e.g. via a udev rule), just like
+  `/dev/kvm`.
+- **Decline fallback on matching-architecture hubs:** if the hub itself
+  can execute the derivation's system (natively or via `extra-platforms`),
+  adding a hardware feature to the hub's `extra-system-features` causes
+  the patched Nix decline fallback to build locally on the hub if the
+  specialized worker is offline past `worker-grace-secs` (unless
+  `max-jobs = 0` or `externalBuilders.patchNix = false`).
+- **Scope:** `extra-sandbox-paths` applies to every build on the worker;
+  pair it with `mandatory-features` to prevent general-purpose builds
+  from accessing specialized devices.
 
 ## Fixed-output network policy
 
