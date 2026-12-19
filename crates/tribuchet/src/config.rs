@@ -174,6 +174,27 @@ pub struct WorkerConfig {
     /// Systems this worker builds for (default: host system).
     #[serde(default)]
     pub systems: Vec<String>,
+    /// Explicit native system features to advertise, overriding the
+    /// auto-detected defaults (`nixos-test`, `benchmark`, `big-parallel`,
+    /// `kvm`, `uid-range`, `recursive-nix`).
+    #[serde(default)]
+    pub features: Option<Vec<String>>,
+    /// Extra native system features appended to the advertised feature
+    /// set (e.g. `["adreno-630"]`, `["cuda"]`).
+    #[serde(default)]
+    pub extra_features: Vec<String>,
+    /// System features a derivation must require to be scheduled on this
+    /// worker (mirrors Nix's mandatory-features; also advertised in
+    /// `features`).
+    #[serde(default)]
+    pub mandatory_features: Vec<String>,
+    /// Extra host paths bind-mounted into the Linux sandbox, using Nix's
+    /// `extra-sandbox-paths` syntax: `/path`, `/path?` (optional),
+    /// `/dst=/src`, or `/dst=/src?`. Device nodes (and `/dev` directories)
+    /// are bound with device access; other files and directories are bound
+    /// read-only, with `/nix/store` closures mounted automatically.
+    #[serde(default)]
+    pub extra_sandbox_paths: Vec<String>,
     #[serde(default = "default_ca_cert")]
     pub ca_cert: PathBuf,
     #[serde(default = "default_cert")]
@@ -335,6 +356,31 @@ mod tests {
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
         assert!(!parse("").sandbox);
         assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn worker_custom_features_and_sandbox_paths() {
+        let cfg: WorkerConfig = toml::from_str(
+            r#"
+            hub = "http://hub:7437"
+            features = ["big-parallel"]
+            extra-features = ["adreno-630"]
+            mandatory-features = ["adreno-630"]
+            extra-sandbox-paths = ["/dev/kgsl-3d0?", "/dev/dri/renderD128?", "/run/opengl-driver/lib?"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.features, Some(vec!["big-parallel".to_owned()]));
+        assert_eq!(cfg.extra_features, vec!["adreno-630".to_owned()]);
+        assert_eq!(cfg.mandatory_features, vec!["adreno-630".to_owned()]);
+        assert_eq!(
+            cfg.extra_sandbox_paths,
+            vec![
+                "/dev/kgsl-3d0?".to_owned(),
+                "/dev/dri/renderD128?".to_owned(),
+                "/run/opengl-driver/lib?".to_owned(),
+            ]
+        );
     }
 
     #[test]

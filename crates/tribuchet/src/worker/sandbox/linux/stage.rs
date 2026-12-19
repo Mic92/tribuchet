@@ -2,12 +2,12 @@
 
 use nix::unistd;
 
-use rustix::fs::{Mode, StatVfsMountFlags, statvfs};
+use rustix::fs::Mode;
 use rustix::io::Errno as Rerrno;
 use rustix::ioctl::{Opcode, Setter, ioctl, opcode};
 use rustix::mount::{
     MountFlags, MountPropagationFlags, MoveMountFlags, OpenTreeFlags, UnmountFlags, mount,
-    mount_bind_recursive, mount_change, mount_remount, move_mount, open_tree, unmount,
+    mount_bind_recursive, mount_change, move_mount, open_tree, unmount,
 };
 use rustix::net::{
     AddressFamily, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags,
@@ -141,33 +141,75 @@ fn enter_and_exec(spec: &SandboxSpec, status_file: &fs::File) -> io::Result<Infa
     unistd::execve(&prog, &args, &env).map_err(ioerr("exec builder"))
 }
 
-fn existing_mount_flags(target: &Path) -> io::Result<MountFlags> {
-    // statvfs on the bound target fails for some source mounts (ENXIO on a
-    // unix socket, ENOENT on an envfs/FUSE mount like NixOS's /bin); the
-    // parent describes the same mount, so fall back to it.
-    let st = match statvfs(target) {
-        Ok(st) => st,
-        Err(Rerrno::NXIO | Rerrno::NOENT) => {
-            let parent = target.parent().unwrap_or(target);
-            statvfs(parent).map_err(ioerr("statvfs"))?
-        }
-        Err(e) => return Err(ioerr("statvfs")(e)),
+#[repr(C)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+const AT_RECURSIVE: libc::c_uint = 0x8000;
+
+/// Recursively add mount attributes to a bind mount and every submount
+/// beneath it. Unlike `MS_REMOUNT | MS_BIND`, `mount_setattr(2)` with
+/// `AT_RECURSIVE` covers child mounts and keeps locked flags untouched.
+pub(super) fn set_mount_attrs_recursive(target: &Path, attr_set: u64) -> io::Result<()> {
+    let path = CString::new(target.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::other("NUL in mount target"))?;
+    let attr = MountAttr {
+        attr_set,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
     };
-    let f = st.f_flag;
-    let mut flags = MountFlags::empty();
-    for (fs, ms) in [
-        (StatVfsMountFlags::NOSUID, MountFlags::NOSUID),
-        (StatVfsMountFlags::NODEV, MountFlags::NODEV),
-        (StatVfsMountFlags::NOEXEC, MountFlags::NOEXEC),
-        (StatVfsMountFlags::NOATIME, MountFlags::NOATIME),
-        (StatVfsMountFlags::NODIRATIME, MountFlags::NODIRATIME),
-        (StatVfsMountFlags::RELATIME, MountFlags::RELATIME),
-    ] {
-        if f.contains(fs) {
-            flags |= ms;
-        }
+    let flags = AT_RECURSIVE | libc::AT_SYMLINK_NOFOLLOW.cast_unsigned();
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            flags,
+            &raw const attr,
+            size_of::<MountAttr>(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(flags)
+    Ok(())
+}
+
+/// Probe `mount_setattr(2)` availability at worker startup before
+/// accepting builds. Passing `size = 0` returns `EINVAL` on kernels
+/// that implement and permit the syscall, `ENOSYS` on kernels older
+/// than 5.12, and `EPERM`/`EACCES` when blocked by seccomp.
+pub(crate) fn probe_mount_setattr() -> io::Result<()> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            ptr::null::<libc::c_char>(),
+            0u32,
+            ptr::null::<MountAttr>(),
+            0usize,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOSYS) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount_setattr(2) is not supported by this kernel (Linux 5.12+ required)",
+        )),
+        Some(libc::EPERM | libc::EACCES) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mount_setattr(2) is blocked by security policy: {err}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn ioerr<E: Display>(step: &str) -> impl Fn(E) -> io::Error + '_ {
@@ -415,39 +457,40 @@ fn mount_filesystems(p: &SetupParams) -> io::Result<()> {
     .map_err(ioerr("making / private"))?;
     tmpfs_root(p)?;
 
-    let bind_one = |src: &Path, dst: &Path, ro: bool, extra: MountFlags| -> io::Result<()> {
+    let bind_one = |src: &Path, dst: &Path, attrs: u64| -> io::Result<()> {
         let target = root.join(dst.strip_prefix("/").unwrap_or(dst));
         mount_bind_recursive(src, &target)
             .map_err(|e| io::Error::other(format!("binding {}: {e}", src.display())))?;
-        // In a user namespace, a bind mount keeps its source's
-        // locked flags (nosuid, nodev, ...); a remount that drops
-        // any of them fails with EPERM, so carry them over.
-        let locked = existing_mount_flags(&target)?;
-        let mut remount = MountFlags::BIND | locked | extra;
-        if ro {
-            remount |= MountFlags::RDONLY;
-        }
-        mount_remount(&target, remount, "")
-            .map_err(|e| io::Error::other(format!("remounting {}: {e}", src.display())))?;
-        Ok(())
+        set_mount_attrs_recursive(&target, attrs)
+            .map_err(|e| io::Error::other(format!("setting mount attrs on {}: {e}", src.display())))
     };
-    // Every bind is read-only: request-derived ones because the request
-    // must not expose writable host files, device binds because the
-    // sandbox must not chmod/chown the host nodes (writing *to* a char
-    // device works regardless of MS_RDONLY).
+    // Every input/extra bind is read-only recursively: request-derived
+    // ones must not expose writable host files or submounts, and device
+    // binds must not allow chmod/chown (device I/O ignores MS_RDONLY).
+    let ro_attrs = libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV;
+    let dev_attrs = libc::MOUNT_ATTR_RDONLY | libc::MOUNT_ATTR_NOSUID;
+    let build_dir_attrs = libc::MOUNT_ATTR_NOSUID | libc::MOUNT_ATTR_NODEV;
+    // Merge both lists and sort by destination so parent mounts precede
+    // child mounts across read-only and device binds alike.
+    let mut binds: Vec<(&Path, &Path, u64)> = p
+        .spec
+        .binds_ro
+        .iter()
+        .map(|(src, dst)| (src.as_path(), dst.as_path(), ro_attrs))
+        .chain(
+            p.spec
+                .binds_dev
+                .iter()
+                .map(|(src, dst)| (src.as_path(), dst.as_path(), dev_attrs)),
+        )
+        .collect();
+    binds.sort_by(|a, b| a.1.cmp(b.1));
+    for (src, dst, attrs) in binds {
+        bind_one(src, dst, attrs)?;
+    }
+    bind_one(&p.spec.build_dir, Path::new(&p.spec.cwd), build_dir_attrs)?;
+
     let nosuid_nodev = MountFlags::NOSUID | MountFlags::NODEV;
-    for (src, dst) in &p.spec.binds_ro {
-        bind_one(src, dst, true, nosuid_nodev)?;
-    }
-    for (src, dst) in &p.spec.binds_dev {
-        bind_one(src, dst, true, MountFlags::NOSUID)?;
-    }
-    bind_one(
-        &p.spec.build_dir,
-        Path::new(&p.spec.cwd),
-        false,
-        nosuid_nodev,
-    )?;
 
     mount(
         "tmpfs",

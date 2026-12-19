@@ -136,7 +136,7 @@ impl AttachSvc {
         features: &[String],
     ) -> Option<Response<BuildStream>> {
         let decline = || {
-            tracing::info!(system, "no capable worker; declining");
+            tracing::info!(system, ?features, "no capable worker; declining");
             Metrics::inc(&self.state.metrics.declined);
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let _ = tx.try_send(Ok(AttachEvent {
@@ -155,7 +155,7 @@ impl AttachSvc {
                 Servability::Never => return Some(decline()),
                 Servability::ExpectedBy(at) => at,
             };
-            tracing::info!(system, "no capable worker yet; waiting");
+            tracing::info!(system, ?features, "no capable worker yet; waiting");
             tokio::select! {
                 () = &mut notified => {}
                 () = tokio::time::sleep_until(deadline.into()) => {}

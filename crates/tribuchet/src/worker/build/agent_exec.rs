@@ -228,6 +228,7 @@ impl ActiveBuild {
                 net_policy: self.ctx.fod_network.clone(),
                 recursive_nix: self.recursive_nix(),
                 nix_daemon_socket: None,
+                extra_sandbox_paths: &self.ctx.extra_sandbox_paths,
             },
         )?;
         tracing::info!(

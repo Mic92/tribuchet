@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -231,6 +231,7 @@ impl WorkerHub for WorkerSvc {
             // another in logs and metrics.
             register.worker_name = who.node_name;
         }
+        let caps = WorkerCaps::from_register(&register)?;
         tracing::info!(
             worker = register.worker_name,
             caps = ?register.caps,
@@ -246,7 +247,13 @@ impl WorkerHub for WorkerSvc {
                 }
             }
         });
-        tokio::spawn(worker_loop(self.state.clone(), register, out_tx, in_rx));
+        tokio::spawn(worker_loop(
+            self.state.clone(),
+            register,
+            caps,
+            out_tx,
+            in_rx,
+        ));
         Ok(Response::new(ReceiverStream::new(out_rx)))
     }
 }
@@ -254,19 +261,10 @@ impl WorkerHub for WorkerSvc {
 async fn worker_loop(
     state: Arc<HubState>,
     register: Register,
+    caps: WorkerCaps,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<WorkerMessage>,
 ) {
-    let caps = WorkerCaps {
-        name: register.worker_name.clone(),
-        connected_at: Instant::now(),
-        systems: register
-            .caps
-            .iter()
-            .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
-            .collect(),
-        max_jobs: register.max_jobs,
-    };
     let caps_guard = CapsGuard::new(state.clone(), caps.clone());
     let router = Router::default();
     // Builds this worker still holds from before a hub restart; jobs

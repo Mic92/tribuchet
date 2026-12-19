@@ -258,14 +258,17 @@ async fn render(state: &HubState) -> String {
     out
 }
 
-/// Queue, running builds and capacity per system, for autoscaling. A worker
-/// serving several systems counts its slots in each. Free slots are
-/// `slots - running`.
+/// Queue, running builds and general-purpose capacity per system, for
+/// autoscaling. Workers gated on mandatory features are excluded from
+/// `tribuchet_system_slots` so they do not mask a lack of general capacity
+/// (see `/workers` for per-worker details).
 fn render_systems(out: &mut String, state: &HubState, queued: &BTreeMap<String, u64>) {
     let mut slots: BTreeMap<String, u64> = BTreeMap::new();
     for c in state.worker_caps.lock().unwrap().values() {
-        for system in c.systems.keys() {
-            *slots.entry(system.clone()).or_default() += u64::from(c.max_jobs);
+        for (system, sf) in &c.systems {
+            if sf.is_unrestricted() {
+                *slots.entry(system.clone()).or_default() += u64::from(c.max_jobs);
+            }
         }
     }
     let running = state.metrics.running.lock().unwrap().clone();
@@ -285,7 +288,7 @@ fn render_systems(out: &mut String, state: &HubState, queued: &BTreeMap<String, 
     }
     let _ = writeln!(
         out,
-        "# HELP tribuchet_system_slots Build slots of connected workers, by system."
+        "# HELP tribuchet_system_slots General-purpose build slots of connected workers, by system."
     );
     let _ = writeln!(out, "# TYPE tribuchet_system_slots gauge");
     for (system, n) in &slots {
@@ -297,14 +300,17 @@ fn render_systems(out: &mut String, state: &HubState, queued: &BTreeMap<String, 
     }
 }
 
-/// Connected workers, in total and per system. Per-worker detail is on
-/// `/workers`, which keeps the series count independent of worker churn.
+/// Connected workers, in total and per system (excluding mandatory-feature
+/// workers from per-system counts). Per-worker detail is on `/workers`,
+/// which keeps the series count independent of worker churn.
 fn render_workers(out: &mut String, state: &HubState) {
     let mut per_system: BTreeMap<String, u64> = BTreeMap::new();
     let caps = state.worker_caps.lock().unwrap();
     for c in caps.values() {
-        for system in c.systems.keys() {
-            *per_system.entry(system.clone()).or_default() += 1;
+        for (system, sf) in &c.systems {
+            if sf.is_unrestricted() {
+                *per_system.entry(system.clone()).or_default() += 1;
+            }
         }
     }
     let connected = caps.len() as u64;
@@ -319,7 +325,7 @@ fn render_workers(out: &mut String, state: &HubState) {
     );
     let _ = writeln!(
         out,
-        "# HELP tribuchet_workers_for_system Connected workers advertising a system."
+        "# HELP tribuchet_workers_for_system Connected general-purpose workers advertising a system."
     );
     let _ = writeln!(out, "# TYPE tribuchet_workers_for_system gauge");
     for (system, count) in &per_system {
@@ -373,11 +379,10 @@ pub(super) async fn serve(state: Arc<HubState>, addr: String) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::time::Instant;
 
     use super::*;
-    use crate::hub::state::{Job, Replay, WorkerCaps};
+    use crate::hub::state::{Job, Replay, SystemFeatures, WorkerCaps};
     use crate::proto::BuildRequest;
 
     #[test]
@@ -476,11 +481,29 @@ mod tests {
                 WorkerCaps {
                     name: format!("w{id}"),
                     connected_at: Instant::now(),
-                    systems: [("x86_64-linux".to_owned(), HashSet::default())].into(),
+                    systems: [("x86_64-linux".to_owned(), SystemFeatures::default())].into(),
                     max_jobs,
                 },
             );
         }
+        // A specialized worker with mandatory features counts toward
+        // connected workers, not general-purpose system slots/workers.
+        state.worker_caps.lock().unwrap().insert(
+            3,
+            WorkerCaps {
+                name: "comma".into(),
+                connected_at: Instant::now(),
+                systems: [(
+                    "aarch64-linux".to_owned(),
+                    SystemFeatures {
+                        features: ["adreno-630".to_owned()].into(),
+                        mandatory: ["adreno-630".to_owned()].into(),
+                    },
+                )]
+                .into(),
+                max_jobs: 2,
+            },
+        );
         let out = render(&state).await;
         let has = |l: &str| out.lines().any(|x| x == l);
         assert!(
@@ -497,6 +520,19 @@ mod tests {
         );
         assert!(
             has("tribuchet_system_slots{system=\"x86_64-linux\"} 12"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("tribuchet_system_slots{system=\"aarch64-linux\"}"),
+            "{out}"
+        );
+        assert!(has("tribuchet_workers_connected 3"), "{out}");
+        assert!(
+            has("tribuchet_workers_for_system{system=\"x86_64-linux\"} 2"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("tribuchet_workers_for_system{system=\"aarch64-linux\"}"),
             "{out}"
         );
     }
