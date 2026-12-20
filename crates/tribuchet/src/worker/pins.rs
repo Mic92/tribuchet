@@ -9,6 +9,8 @@
 //! through the WAL (never `immutable=1`, which would race the writing
 //! nix-daemon), so no write access to /nix/var/nix/db is needed.
 
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
@@ -70,6 +72,43 @@ pub(super) fn plan_pins(db: &StoreDb, offered: &[String]) -> Result<PinPlan> {
         .cloned()
         .collect();
     Ok(PinPlan { pins, db_valid })
+}
+
+/// Transitive reference closure of `roots` in the local Nix store DB
+/// (roots included, unknown paths omitted). Used to bind-mount the
+/// `/nix/store` dependencies of `extra-sandbox-paths` entries.
+#[cfg(target_os = "linux")]
+pub(super) fn closure(db: &StoreDb, roots: &[String]) -> Result<Vec<String>> {
+    let tx = db.connection().unchecked_transaction()?;
+    let mut id_stmt = tx.prepare_cached("SELECT id FROM ValidPaths WHERE path = ?1")?;
+    let mut ref_stmt = tx.prepare_cached(
+        "SELECT v.id, v.path FROM Refs r JOIN ValidPaths v ON v.id = r.reference WHERE r.referrer = ?1",
+    )?;
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut queue: VecDeque<i64> = VecDeque::new();
+    let mut out = Vec::new();
+    for root in roots {
+        if let Some(id) = id_stmt
+            .query_row([root], |r| r.get::<_, i64>(0))
+            .optional()?
+            && seen.insert(id)
+        {
+            queue.push_back(id);
+            out.push(root.clone());
+        }
+    }
+    while let Some(id) = queue.pop_front() {
+        let mut rows = ref_stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let ref_id: i64 = row.get(0)?;
+            if seen.insert(ref_id) {
+                let path: String = row.get(1)?;
+                queue.push_back(ref_id);
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -141,6 +180,24 @@ mod tests {
         let plan = plan_pins(&db, &offered)?;
         assert_eq!(plan.pins, HashSet::from([ap.clone()]));
         assert_eq!(plan.db_valid, HashSet::from([ap, bp]));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closure_walks_transitive_refs_and_handles_cycles() -> Result<()> {
+        let store_dir = StoreDir::default();
+        let mut db = StoreDb::open_memory()?;
+        let (ap, sp_a) = path(&store_dir, 10, "driver");
+        let (bp, sp_b) = path(&store_dir, 11, "mesa");
+        let (cp, sp_c) = path(&store_dir, 12, "glibc");
+        let (dp, _) = path(&store_dir, 13, "unknown");
+        register(&mut db, &store_dir, &sp_c, &[&sp_c]);
+        register(&mut db, &store_dir, &sp_b, &[&sp_c]);
+        register(&mut db, &store_dir, &sp_a, &[&sp_b]);
+
+        let got: HashSet<_> = closure(&db, &[ap.clone(), dp])?.into_iter().collect();
+        assert_eq!(got, HashSet::from([ap, bp, cp]));
         Ok(())
     }
 }

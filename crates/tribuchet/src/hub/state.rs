@@ -1,10 +1,7 @@
 //! In-memory hub state: replay buffers, the job queue, worker capabilities.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic;
@@ -16,15 +13,20 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/caps.rs"]
+mod caps;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
 
+#[cfg(test)]
+pub(super) use caps::SystemFeatures;
+pub(super) use caps::WorkerCaps;
+use caps::{render_nix_config, write_atomic};
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
 
@@ -103,61 +105,6 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
-}
-
-#[derive(Clone)]
-pub(super) struct WorkerCaps {
-    /// Registered worker name, listed on the metrics port's /workers page.
-    pub(super) name: String,
-    pub(super) connected_at: Instant,
-    /// system -> features the worker honors for it
-    pub(super) systems: HashMap<String, HashSet<String>>,
-    /// Advisory concurrent-build capacity, summed to size the
-    /// generated nix.conf max-jobs.
-    pub(super) max_jobs: u32,
-}
-
-/// nix.conf fragment for the connected workers: external-builders over
-/// every served system, and max-jobs at the oversubscribed, capped
-/// aggregate capacity. max-jobs is omitted with no workers, leaving the
-/// base nix.conf default to govern local fallback builds.
-fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String {
-    let systems: BTreeSet<&str> = caps
-        .values()
-        .flat_map(|c| c.systems.keys().map(String::as_str))
-        .collect();
-    // System names are peer-supplied; Rust Debug is not valid JSON.
-    let builders = serde_json::json!([{
-        "systems": systems,
-        "program": cfg.attach_program.to_string_lossy(),
-        "args": [],
-    }]);
-    let mut out = format!("external-builders = {builders}\n");
-    let capacity: u64 = caps.values().map(|c| u64::from(c.max_jobs)).sum();
-    if capacity > 0 {
-        let scaled = capacity * u64::from(cfg.oversubscribe_percent) / 100;
-        let jobs = scaled.clamp(1, u64::from(cfg.max_jobs_cap));
-        let _ = writeln!(out, "max-jobs = {jobs}");
-    }
-    out
-}
-
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
-}
-
-impl WorkerCaps {
-    pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
-        self.systems
-            .get(system)
-            .is_some_and(|have| features.iter().all(|f| have.contains(f)))
-    }
 }
 
 impl HubState {
@@ -361,14 +308,19 @@ impl HubState {
         for job in failed {
             tracing::warn!(
                 id = job.id,
+                system = job.req.system,
+                features = ?job.features,
                 "failing queued build: last capable worker left"
             );
-            job.replay
-                .publish(attach_event::Event::Error(format!(
-                    "no connected worker builds for system {}",
-                    job.req.system
-                )))
-                .await;
+            let msg = if job.features.is_empty() {
+                format!("no connected worker builds for system {}", job.req.system)
+            } else {
+                format!(
+                    "no connected worker builds for system {} with features {:?}",
+                    job.req.system, job.features
+                )
+            };
+            job.replay.publish(attach_event::Event::Error(msg)).await;
             self.finish(&job).await;
         }
         due
@@ -462,12 +414,19 @@ mod tests {
     }
 
     fn caps(system: &str, features: &[&str]) -> WorkerCaps {
+        caps_with_mandatory(system, features, &[])
+    }
+
+    fn caps_with_mandatory(system: &str, features: &[&str], mandatory: &[&str]) -> WorkerCaps {
         WorkerCaps {
             name: "w".into(),
             connected_at: Instant::now(),
             systems: [(
                 system.to_owned(),
-                features.iter().map(|f| (*f).to_owned()).collect(),
+                SystemFeatures {
+                    features: features.iter().map(|f| (*f).to_owned()).collect(),
+                    mandatory: mandatory.iter().map(|f| (*f).to_owned()).collect(),
+                },
             )]
             .into(),
             max_jobs: 1,
@@ -500,90 +459,51 @@ mod tests {
         assert!(state.expected_deadline("aarch64-linux", &[]).is_none());
     }
 
-    #[test]
-    fn nix_config_union_systems_and_capped_oversubscribed_jobs() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: "/nix/store/attach".into(),
-            oversubscribe_percent: 200,
-            max_jobs_cap: 256,
-        };
-        let mut workers = HashMap::new();
-        workers.insert(1, {
-            let mut c = caps("x86_64-linux", &[]);
-            c.max_jobs = 100;
-            c
-        });
-        workers.insert(2, {
-            let mut c = caps("aarch64-linux", &[]);
-            c.max_jobs = 50;
-            c
-        });
-        let out = render_nix_config(&workers, &cfg);
+    #[tokio::test]
+    async fn mandatory_features_gate_servability_departed_and_dispatch() {
+        let mut state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+        Arc::get_mut(&mut state).unwrap().started_at =
+            Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
+
+        let gpu = caps_with_mandatory("aarch64-linux", &["adreno-630"], &["adreno-630"]);
+        state.worker_caps.lock().unwrap().insert(1, gpu.clone());
+
+        // Connected GPU worker serves only adreno-630 builds, not general ones.
+        assert!(matches!(
+            state.servability("aarch64-linux", &[]),
+            Servability::Never
+        ));
+        assert!(matches!(
+            state.servability("aarch64-linux", &["adreno-630".into()]),
+            Servability::Now
+        ));
+
+        // take_job leaves general builds untouched and dispatches matching ones.
+        let general_replay = Arc::new(Replay::default());
+        let _rx1 = general_replay.subscribe().await;
+        let gpu_replay = Arc::new(Replay::default());
+        let _rx2 = gpu_replay.subscribe().await;
+        let mut gpu_job = queued("aarch64-linux", gpu_replay);
+        gpu_job.id = "j2".into();
+        gpu_job.key = "k2".into();
+        gpu_job.features = vec!["adreno-630".into()];
+        {
+            let mut q = state.queue.lock().await;
+            q.push_back(queued("aarch64-linux", general_replay));
+            q.push_back(gpu_job);
+        }
+        let taken = state.take_job(&gpu, 1).await.unwrap();
+        assert_eq!(taken.id, "j2");
+        assert!(state.take_job(&gpu, 1).await.is_none());
+
+        // Once the GPU worker departs, only adreno-630 builds wait for grace.
+        state.worker_caps.lock().unwrap().remove(&1);
+        state.record_departed(gpu);
+        assert!(state.expected_deadline("aarch64-linux", &[]).is_none());
         assert!(
-            out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
-            "{out}"
+            state
+                .expected_deadline("aarch64-linux", &["adreno-630".into()])
+                .is_some()
         );
-        assert!(out.contains(r#""program":"/nix/store/attach""#), "{out}");
-        // (100 + 50) * 2 = 300, clamped to the cap.
-        assert!(out.contains("max-jobs = 256\n"), "{out}");
-    }
-
-    #[test]
-    fn nix_config_json_escapes_peer_supplied_systems() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: r"/nix/store/at\tach".into(),
-            oversubscribe_percent: 100,
-            max_jobs_cap: 1,
-        };
-        let mut workers = HashMap::new();
-        workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-        let out = render_nix_config(&workers, &cfg);
-        let json = out
-            .strip_prefix("external-builders = ")
-            .and_then(|s| s.lines().next())
-            .unwrap();
-        // Nix parses this as JSON; must be valid regardless of what a
-        // worker registered or how the attach path is spelled.
-        let v: serde_json::Value = serde_json::from_str(json).unwrap();
-        assert_eq!(v[0]["systems"][0], "x86_64-linux\u{2028}\"");
-        assert_eq!(v[0]["program"], r"/nix/store/at\tach");
-    }
-
-    #[test]
-    fn nix_config_without_workers_omits_max_jobs() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: "/nix/store/attach".into(),
-            oversubscribe_percent: 200,
-            max_jobs_cap: 256,
-        };
-        let out = render_nix_config(&HashMap::new(), &cfg);
-        assert!(out.contains(r#""systems":[]"#), "{out}");
-        // No worker -> leave max-jobs to the base nix.conf default so a
-        // local fallback build is not run at the offload capacity.
-        assert!(!out.contains("max-jobs"), "{out}");
-    }
-
-    #[test]
-    fn worker_caps_feature_matching() {
-        let caps = WorkerCaps {
-            name: "w1".into(),
-            connected_at: Instant::now(),
-            systems: [
-                ("x86_64-linux".to_owned(), ["kvm".to_owned()].into()),
-                ("aarch64-linux".to_owned(), [].into()),
-            ]
-            .into(),
-            max_jobs: 1,
-        };
-        assert!(caps.serves("x86_64-linux", &[]));
-        assert!(caps.serves("x86_64-linux", &["kvm".into()]));
-        assert!(!caps.serves("x86_64-linux", &["kvm".into(), "uid-range".into()]));
-        assert!(caps.serves("aarch64-linux", &[]));
-        // emulated system must not inherit the host's kvm
-        assert!(!caps.serves("aarch64-linux", &["kvm".into()]));
-        assert!(!caps.serves("i686-linux", &[]));
     }
 }

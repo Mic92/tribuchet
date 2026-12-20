@@ -106,8 +106,9 @@ message PathInfoMsg {
 // Features are per system: an emulated system must not inherit e.g.
 // "kvm" from the host.
 message SystemCaps {
-  string system = 1;            // e.g. "x86_64-linux"
-  repeated string features = 2; // e.g. "kvm", "big-parallel"
+  string system = 1;                      // e.g. "x86_64-linux"
+  repeated string features = 2;           // e.g. "kvm", "big-parallel"
+  repeated string mandatory_features = 3; // build must require every one of these
 }
 
 message Register {

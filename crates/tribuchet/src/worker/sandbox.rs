@@ -142,6 +142,8 @@ pub struct PrepareOpts<'a> {
     /// Host path of the daemon socket to expose; only consulted when
     /// `recursive_nix` is set.
     pub nix_daemon_socket: Option<&'a Path>,
+    /// Extra host paths configured by the worker operator (`extra-sandbox-paths`).
+    pub extra_sandbox_paths: &'a [String],
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -218,12 +220,6 @@ pub fn prepare(
         spec.binds_ro
             .push((em.to_owned(), PathBuf::from(binfmt::INTERP_PATH)));
     }
-    if let Some(sh) = opts.bin_sh {
-        // Like Nix's busybox sandbox path: shebangs and system(3)
-        // need a shell at /bin/sh.
-        spec.binds_ro
-            .push((sh.to_owned(), PathBuf::from("/bin/sh")));
-    }
     if opts.recursive_nix {
         let host = opts
             .nix_daemon_socket
@@ -238,7 +234,25 @@ pub fn prepare(
             format!("unix://{NIX_DAEMON_SOCKET}"),
         );
     }
-    spec.binds_ro.sort(); // deterministic mount order
+    extra::apply_extra_sandbox_paths(&mut spec, opts.extra_sandbox_paths)?;
+    if let Some(sh) = opts.bin_sh {
+        // Like Nix's busybox sandbox path: shebangs and system(3)
+        // need a shell at /bin/sh. Applied after extra-sandbox-paths so
+        // an operator-configured /bin/sh override wins.
+        let dst = PathBuf::from("/bin/sh");
+        if !spec
+            .binds_ro
+            .iter()
+            .chain(&spec.binds_dev)
+            .any(|(_, existing)| existing == &dst)
+        {
+            spec.binds_ro.push((sh.to_owned(), dst));
+        }
+    }
+    // Sort by destination so parent directories mount before nested
+    // child binds regardless of host source path ordering.
+    spec.binds_ro.sort_by(|a, b| a.1.cmp(&b.1));
+    spec.binds_dev.sort_by(|a, b| a.1.cmp(&b.1));
     Ok(spec)
 }
 
@@ -293,6 +307,13 @@ pub fn send_spec_to(spec: &SandboxSpec, w: OwnedFd) -> Result<(), Error> {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "sandbox/extra.rs"]
+mod extra;
+#[cfg(target_os = "linux")]
+pub use extra::validate_extra_sandbox_paths;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::probe_mount_setattr;
+#[cfg(target_os = "linux")]
 pub use platform::{SETUP_STAGE_ARG, prepare_root, setup_error_detail, setup_stage};
 
 #[cfg(target_os = "linux")]
@@ -303,6 +324,7 @@ mod platform;
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::os::unix::fs::symlink;
     use std::{error, result};
     type Result<T> = result::Result<T, Box<dyn error::Error>>;
 
@@ -399,6 +421,116 @@ mod tests {
             "setup stage env: {:?}",
             cmd.get_envs().collect::<Vec<_>>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn extra_sandbox_paths_bind_files_devices_and_optional_entries() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let driver_dir = host.path().join("opengl-driver");
+        fs::create_dir(&driver_dir)?;
+        let driver_link = host.path().join("driver-link");
+        symlink(&driver_dir, &driver_link)?;
+
+        let dir = tempfile::tempdir()?;
+        let missing = host.path().join("does-not-exist");
+        let entries = vec![
+            format!("/run/opengl-driver/lib={}", driver_link.display()),
+            format!("{}?", missing.display()),
+            "/dev/null?".to_owned(),
+        ];
+        let spec = prepare(
+            &min_assignment(),
+            dir.path(),
+            &[],
+            &PrepareOpts {
+                extra_sandbox_paths: &entries,
+                ..Default::default()
+            },
+        )?;
+        let canonical_dir = fs::canonicalize(&driver_dir)?;
+        assert!(spec.binds_ro.iter().any(|(src, dst)| {
+            src == &canonical_dir && dst == Path::new("/run/opengl-driver/lib")
+        }));
+        assert!(
+            spec.binds_dev
+                .iter()
+                .any(|(src, dst)| src == Path::new("/dev/null") && dst == Path::new("/dev/null"))
+        );
+
+        let err = prepare(
+            &min_assignment(),
+            dir.path(),
+            &[],
+            &PrepareOpts {
+                extra_sandbox_paths: &[missing.display().to_string()],
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err(), "non-optional missing path must fail");
+
+        let rel_err = prepare(
+            &min_assignment(),
+            dir.path(),
+            &[],
+            &PrepareOpts {
+                extra_sandbox_paths: &["relative/path".to_owned()],
+                ..Default::default()
+            },
+        );
+        assert!(rel_err.is_err(), "relative extra-sandbox-path must fail");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_extra_sandbox_paths_sort_by_destination_and_override_bin_sh() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let z_base = host.path().join("zzz-base");
+        let a_child = host.path().join("aaa-child");
+        let custom_sh = host.path().join("custom-sh");
+        let default_sh = host.path().join("default-sh");
+        fs::create_dir(&z_base)?;
+        fs::create_dir(&a_child)?;
+        fs::write(&custom_sh, b"#!/bin/sh\n")?;
+        fs::write(&default_sh, b"#!/bin/sh\n")?;
+
+        let dir = tempfile::tempdir()?;
+        let entries = vec![
+            format!("/opt/gpu/lib={}", a_child.display()),
+            format!("/opt/gpu={}", z_base.display()),
+            format!("/bin/sh={}", custom_sh.display()),
+        ];
+        let spec = prepare(
+            &min_assignment(),
+            dir.path(),
+            &[],
+            &PrepareOpts {
+                bin_sh: Some(&default_sh),
+                extra_sandbox_paths: &entries,
+                ..Default::default()
+            },
+        )?;
+        let parent_pos = spec
+            .binds_ro
+            .iter()
+            .position(|(_, dst)| dst == Path::new("/opt/gpu"))
+            .unwrap();
+        let child_pos = spec
+            .binds_ro
+            .iter()
+            .position(|(_, dst)| dst == Path::new("/opt/gpu/lib"))
+            .unwrap();
+        assert!(
+            parent_pos < child_pos,
+            "parent destination must mount before nested child"
+        );
+        let sh_binds: Vec<_> = spec
+            .binds_ro
+            .iter()
+            .filter(|(_, dst)| dst == Path::new("/bin/sh"))
+            .collect();
+        assert_eq!(sh_binds.len(), 1);
+        assert_eq!(sh_binds[0].0, fs::canonicalize(&custom_sh)?);
         Ok(())
     }
 }

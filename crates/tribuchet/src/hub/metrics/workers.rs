@@ -16,11 +16,28 @@ pub(super) fn render_workers_json(state: &HubState) -> String {
             let systems: BTreeMap<_, _> = c
                 .systems
                 .iter()
-                .map(|(s, f)| (s.clone(), f.iter().cloned().collect::<BTreeSet<_>>()))
+                .map(|(s, sf)| {
+                    (
+                        s.clone(),
+                        sf.features.iter().cloned().collect::<BTreeSet<_>>(),
+                    )
+                })
+                .collect();
+            let mandatory: BTreeMap<_, _> = c
+                .systems
+                .iter()
+                .filter(|(_, sf)| !sf.mandatory.is_empty())
+                .map(|(s, sf)| {
+                    (
+                        s.clone(),
+                        sf.mandatory.iter().cloned().collect::<BTreeSet<_>>(),
+                    )
+                })
                 .collect();
             serde_json::json!({
                 "name": c.name,
                 "systems": systems,
+                "mandatory_features": mandatory,
                 "max_jobs": c.max_jobs,
                 "connected_seconds": c.connected_at.elapsed().as_secs(),
             })
@@ -46,7 +63,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::hub::state::WorkerCaps;
+    use crate::hub::state::{SystemFeatures, WorkerCaps};
 
     #[test]
     fn only_a_get_of_workers_lists_the_workers() {
@@ -61,9 +78,16 @@ mod tests {
     #[test]
     fn workers_json_lists_name_systems_and_slots_sorted() {
         let state = HubState::for_test(Duration::ZERO);
-        for (id, name, system, features, max_jobs) in [
-            (1, "b-worker", "x86_64-linux", vec!["kvm"], 8),
-            (2, "a-worker", "aarch64-linux", vec![], 4),
+        for (id, name, system, features, mandatory, max_jobs) in [
+            (1, "b-worker", "x86_64-linux", vec!["kvm"], vec![], 8),
+            (
+                2,
+                "a-worker",
+                "aarch64-linux",
+                vec!["adreno-630"],
+                vec!["adreno-630"],
+                1,
+            ),
         ] {
             state.worker_caps.lock().unwrap().insert(
                 id,
@@ -72,7 +96,10 @@ mod tests {
                     connected_at: Instant::now(),
                     systems: [(
                         system.to_owned(),
-                        features.iter().map(|f| (*f).to_owned()).collect(),
+                        SystemFeatures {
+                            features: features.iter().map(|f| (*f).to_owned()).collect(),
+                            mandatory: mandatory.iter().map(|f| (*f).to_owned()).collect(),
+                        },
                     )]
                     .into(),
                     max_jobs,
@@ -81,8 +108,17 @@ mod tests {
         }
         let v: serde_json::Value = serde_json::from_str(&render_workers_json(&state)).unwrap();
         assert_eq!(v[0]["name"], "a-worker");
+        assert_eq!(
+            v[0]["systems"]["aarch64-linux"],
+            serde_json::json!(["adreno-630"])
+        );
+        assert_eq!(
+            v[0]["mandatory_features"]["aarch64-linux"],
+            serde_json::json!(["adreno-630"])
+        );
         assert_eq!(v[1]["name"], "b-worker");
         assert_eq!(v[1]["systems"]["x86_64-linux"], serde_json::json!(["kvm"]));
+        assert_eq!(v[1]["mandatory_features"], serde_json::json!({}));
         assert_eq!(v[1]["max_jobs"], 8);
         assert!(v[0]["connected_seconds"].is_u64());
     }
