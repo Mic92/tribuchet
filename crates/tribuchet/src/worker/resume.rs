@@ -1,6 +1,8 @@
 //! Resumable builds: re-adopting still-running builds from their
 //! agents after a worker restart.
 
+#[cfg(test)]
+mod ack_tests;
 mod delivery;
 
 use std::fs;
