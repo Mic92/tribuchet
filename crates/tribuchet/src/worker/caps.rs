@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::WorkerCtx;
 use crate::config::WorkerConfig;
-use crate::proto::{BuildAssignment, SystemCaps};
+use crate::proto::{BuildAssignment, CLIENT_LIMITS, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
 /// builder as in-namespace root (containers, systemd-nspawn).
@@ -25,6 +25,8 @@ fn local_features(native: bool, opts: &WorkerConfig) -> Vec<String> {
         "nixos-test".to_owned(),
         "benchmark".to_owned(),
         "big-parallel".to_owned(),
+        // Not Nix's: a client's limits are applied on every system.
+        CLIENT_LIMITS.to_owned(),
     ];
     if cfg!(target_os = "linux") && native {
         if kvm_usable(Path::new("/dev/kvm")) {
@@ -82,6 +84,16 @@ mod tests {
         assert!(!requires_uid_range(&a));
         a.required_features = vec!["big-parallel".into(), "uid-range".into()];
         assert!(requires_uid_range(&a));
+    }
+
+    /// The hub hands a build with a client's limit only to a worker that
+    /// advertises CLIENT_LIMITS, whatever the build's system.
+    #[test]
+    fn client_limits_are_advertised_for_every_system() {
+        let opts: WorkerConfig = toml::from_str("hub = \"x\"").unwrap();
+        for native in [true, false] {
+            assert!(local_features(native, &opts).contains(&CLIENT_LIMITS.to_owned()));
+        }
     }
 
     #[test]
