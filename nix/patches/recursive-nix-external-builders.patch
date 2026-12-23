@@ -15,11 +15,11 @@ between the build child's exit and registerOutputs(). The external
 builder's override reads an optional result.json next to build.json
 and inserts each entry of its addedPaths array into addedPaths.
 
-diff --git a/src/libstore/unix/build/derivation-builder-impl.hh b/src/libstore/unix/build/derivation-builder-impl.hh
-index cdfe9a901..f8da5e2a8 100644
---- a/src/libstore/unix/build/derivation-builder-impl.hh
-+++ b/src/libstore/unix/build/derivation-builder-impl.hh
-@@ -193,6 +193,11 @@ public:
+diff --git a/src/libstore/unix/build/unix-derivation-builder-impl.hh b/src/libstore/unix/build/unix-derivation-builder-impl.hh
+index 8d291fc..2505b8d 100644
+--- a/src/libstore/unix/build/unix-derivation-builder-impl.hh
++++ b/src/libstore/unix/build/unix-derivation-builder-impl.hh
+@@ -150,6 +150,11 @@ public:
  
  protected:
  
@@ -31,24 +31,23 @@ index cdfe9a901..f8da5e2a8 100644
      /**
       * Acquire a build user lock. Return nullptr if no lock is available.
       */
-diff --git a/src/libstore/unix/build/derivation-builder.cc b/src/libstore/unix/build/derivation-builder.cc
-index 3b02dfc4f..d63b33cd9 100644
---- a/src/libstore/unix/build/derivation-builder.cc
-+++ b/src/libstore/unix/build/derivation-builder.cc
-@@ -239,6 +239,8 @@ SingleDrvOutputs DerivationBuilderImpl::unprepareBuild()
-         };
-     }
+diff --git a/src/libstore/unix/build/unix-derivation-builder.cc b/src/libstore/unix/build/unix-derivation-builder.cc
+index d6e03d8..52dcf10 100644
+--- a/src/libstore/unix/build/unix-derivation-builder.cc
++++ b/src/libstore/unix/build/unix-derivation-builder.cc
+@@ -175,6 +175,7 @@ BuilderExit UnixDerivationBuilderImpl::unprepareBuild()
  
-+    processSandboxResult();
-+
-     /* Compute the FS closure of the outputs and register them as
-        being valid. */
-     auto builtOutputs = registerOutputs();
+     /* Check the exit status. */
+     if (statusOk(status)) {
++        processSandboxResult();
+         return {.status = status};
+     } else {
+         /* Check *before* cleaning up. */
 diff --git a/src/libstore/unix/build/external-derivation-builder.cc b/src/libstore/unix/build/external-derivation-builder.cc
-index 01002accd..0328e7856 100644
+index 1ebe743..1a91b64 100644
 --- a/src/libstore/unix/build/external-derivation-builder.cc
 +++ b/src/libstore/unix/build/external-derivation-builder.cc
-@@ -35,9 +35,6 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+@@ -36,9 +36,6 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
  
      void startChild() override
      {
@@ -58,7 +57,7 @@ index 01002accd..0328e7856 100644
          auto json = nlohmann::json::object();
  
          json.emplace("version", 1);
-@@ -109,6 +106,29 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+@@ -110,6 +107,29 @@ struct ExternalDerivationBuilder : UnixDerivationBuilderImpl
              }
          });
      }
@@ -83,7 +82,7 @@ index 01002accd..0328e7856 100644
 +        auto ready = done.get_future().share();
 +        auto state(state_.lock());
 +        for (auto & p : *added)
-+            state->addedPaths.emplace(store.parseStorePath(p.get<std::string>()), ready);
++            state->addedPaths.emplace(store->parseStorePath(p.get<std::string>()), ready);
 +    }
  };
  
