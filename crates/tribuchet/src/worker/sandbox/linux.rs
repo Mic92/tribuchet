@@ -1,11 +1,10 @@
 //! Linux sandbox implementation: namespaces, bind mounts, pivot_root.
 
-use std::env;
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::{env, fs, io, mem, ptr};
 
 use super::{SandboxSpec, binfmt};
 
@@ -213,4 +212,71 @@ pub fn setup_error_detail(spec: &SandboxSpec) -> Option<String> {
     fs::read_to_string(setup_error_file(&spec.root))
         .ok()
         .filter(|s| !s.is_empty())
+}
+
+/// Every catchable signal at its default action and none blocked, so the
+/// builder does not inherit how the worker was started, nor the SIGPIPE
+/// ignore that the setup stage gets as a Rust main. execve keeps both.
+fn reset_signals() -> io::Result<()> {
+    // SAFETY: the set is initialized by sigemptyset before any read; the
+    // action installs no handler.
+    unsafe {
+        let mut dfl: libc::sigaction = mem::zeroed();
+        dfl.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut dfl.sa_mask);
+        for sig in 1..=libc::SIGRTMAX() {
+            // EINVAL only: KILL, STOP and the signals libc keeps for itself.
+            libc::sigaction(sig, &raw const dfl, ptr::null_mut());
+        }
+        let mut none: libc::sigset_t = mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        if libc::sigprocmask(libc::SIG_SETMASK, &raw const none, ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{mem, ptr};
+
+    use super::reset_signals;
+
+    /// An ignored signal outside SIGPIPE and a blocked one, set in a forked
+    /// child (dispositions are process-wide), are both undone.
+    #[test]
+    fn reset_signals_restores_defaults_and_unblocks() {
+        // SAFETY: the child only calls async-signal-safe functions, then _exit.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                libc::signal(libc::SIGUSR2, libc::SIG_IGN);
+                let mut set: libc::sigset_t = mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, libc::SIGUSR1);
+                libc::sigprocmask(libc::SIG_BLOCK, &raw const set, ptr::null_mut());
+                let mut code = 0;
+                if reset_signals().is_err() {
+                    code |= 1;
+                }
+                let mut act: libc::sigaction = mem::zeroed();
+                libc::sigaction(libc::SIGUSR2, ptr::null(), &raw mut act);
+                if act.sa_sigaction != libc::SIG_DFL {
+                    code |= 2;
+                }
+                libc::sigprocmask(libc::SIG_BLOCK, ptr::null(), &raw mut set);
+                if libc::sigismember(&raw const set, libc::SIGUSR1) != 0 {
+                    code |= 4;
+                }
+                libc::_exit(code);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+            assert!(libc::WIFEXITED(status), "child status {status:#x}");
+            // 1: reset failed, 2: SIGUSR2 still ignored, 4: SIGUSR1 still blocked
+            assert_eq!(libc::WEXITSTATUS(status), 0);
+        }
+    }
 }
