@@ -25,6 +25,14 @@ pub enum Error {
     },
     #[error("{0}")]
     Msg(String),
+    /// The worker's heartbeat no longer lists a build it resumed: it no
+    /// longer has it. A loss, as of a dead session.
+    #[error("the worker no longer holds the build")]
+    Unlisted,
+    /// The worker stages afresh a producer whose run reached its client:
+    /// a fresh run behind the same attach, which never starts.
+    #[error("a relayed producer's run would start afresh")]
+    Relayed,
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
