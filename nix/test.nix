@@ -168,6 +168,9 @@ in
         environment.etc."tt/cancel.nix".text = ''
           import ${./tests/cancel.nix} { bash = "${pkgs.bash}"; }
         '';
+        environment.etc."tt/fill.nix".text = ''
+          import ${./tests/fill.nix} { bash = "${pkgs.bash}"; }
+        '';
         environment.etc."tt/stop.nix".text = ''
           import ${./tests/stop.nix} { bash = "${pkgs.bash}"; }
         '';
@@ -313,6 +316,8 @@ in
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
+        # the worker reports this VM's two cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=2'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(
