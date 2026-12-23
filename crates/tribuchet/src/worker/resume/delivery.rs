@@ -3,9 +3,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,34 +28,63 @@ use crate::worker::{WorkerCtx, msg, remove_build_dir};
 /// resubmitting (it gave up or died), the result has no taker; the
 /// entry would otherwise pin the build dir forever.
 pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
-    const TTL: Duration = Duration::from_mins(5);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_mins(1)).await;
-            let mut expired = Vec::new();
-            {
-                let mut map = ctx.resumable.lock().unwrap();
-                map.retain(|key, e| match &e.finished {
-                    Some(fin)
-                        if !e.delivering
-                            && Arc::strong_count(fin) == 1
-                            && fin.finished_at.elapsed() > TTL =>
-                    {
-                        expired.push((key.clone(), fin.dir.clone()));
-                        false
-                    }
-                    _ => true,
-                });
-            }
-            for (key, dir) in expired {
-                remove_build_dir(&dir);
-                tracing::warn!(
-                    key,
-                    "dropping undelivered build result (no resume within TTL)"
-                );
-            }
+            // Removing files blocks: keep it off the runtime's workers.
+            let ctx = ctx.clone();
+            tokio::task::spawn_blocking(move || reap(&ctx));
         }
     });
+}
+
+/// The dir of `e`'s result if nobody resumed it in time and nothing
+/// reads it.
+fn expired(e: &ResumableBuild) -> Option<&PathBuf> {
+    const TTL: Duration = Duration::from_mins(5);
+    let fin = e.finished.as_ref()?;
+    let idle = !e.delivering && Arc::strong_count(fin) == 1;
+    (idle && fin.finished_at.elapsed() > TTL).then_some(&fin.dir)
+}
+
+/// Drop the expired results. Each one's state.json goes before its key:
+/// the hub, told by the next heartbeat without the key, may run the build
+/// again under the same build id, which a worker adopting from that state
+/// would take for this result. One whose state.json stays keeps its key
+/// and dir until a later round; so does one a delivery reads meanwhile.
+fn reap(ctx: &WorkerCtx) {
+    let candidates: Vec<(String, PathBuf)> = ctx
+        .resumable
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(key, e)| Some((key.clone(), expired(e)?.clone())))
+        .collect();
+    for (key, dir) in candidates {
+        if !unrecord(&dir) {
+            tracing::warn!(key, "keeping an undelivered result whose state.json stays");
+            continue;
+        }
+        {
+            let mut map = ctx.resumable.lock().unwrap();
+            if map.get(&key).and_then(expired) != Some(&dir) {
+                continue;
+            }
+            map.remove(&key);
+        }
+        remove_build_dir(&dir);
+        tracing::warn!(
+            key,
+            "dropping undelivered build result (no resume within TTL)"
+        );
+    }
+}
+
+/// Remove `dir`'s state.json, which a restarted worker adopts its build
+/// from. False if it is still there.
+fn unrecord(dir: &Path) -> bool {
+    let gone = fs::remove_file(dir.join("state.json"));
+    gone.map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |()| true)
 }
 
 /// A build past staging: running, or finished with its result not yet
