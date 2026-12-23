@@ -11,6 +11,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
+use super::placement::enqueue;
 use super::state::{HubState, Inflight, Job, Replay, Servability};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
@@ -105,6 +106,12 @@ async fn read_submission(
 /// Hash of the whole request plus the tmp dir pack. prost maps are
 /// BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
+    // The build, not who asked for it: a client of another name joins
+    // it. An unset field is not encoded, so keys are as before it.
+    let req = BuildRequest {
+        client: None,
+        ..req.clone()
+    };
     let mut h = Sha256::new();
     let buf = req.encode_to_vec();
     h.update((buf.len() as u64).to_le_bytes());
@@ -186,6 +193,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
         }
 
         let paths: Vec<String> = req.outputs.values().cloned().collect();
+        let owner: Option<Arc<str>> = req.client.as_deref().map(Arc::from);
         let rx = loop {
             // Registered before the checks so a release in between
             // is not missed.
@@ -204,7 +212,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 .cloned();
             if let Some(replay) = existing {
                 tracing::info!(key, "deduplicating build submission");
-                break replay.subscribe().await;
+                break replay.subscribe_as(owner.clone()).await;
             }
             let replay = Arc::new(Replay::default());
             // A different request claiming an in-flight scratch path
@@ -219,21 +227,28 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 notified.await;
                 continue;
             };
-            let rx = replay.subscribe().await;
+            let rx = replay.subscribe_as(owner.clone()).await;
+            let path = self.state.used.path(&req);
             let job = Job {
                 id: new_id(),
                 key,
                 req,
                 tmp_dir_pack,
                 features,
+                path,
                 replay,
                 listing: Mutex::new(Some(listing)),
                 attempts: 0,
                 queued_at: Instant::now(),
             };
-            tracing::info!(id = job.id, system = job.req.system, "queueing build");
+            tracing::info!(
+                id = job.id,
+                system = job.req.system,
+                owner = job.req.client.as_deref().unwrap_or_default(),
+                "queueing build"
+            );
             Metrics::inc(&self.state.metrics.submitted);
-            self.state.queue.lock().await.push_back(job);
+            enqueue(&mut *self.state.queue.lock().await, job);
             self.state.notify.notify_waiters();
             break rx;
         };
@@ -266,6 +281,7 @@ mod tests {
             fixed_output: false,
             required_features: vec![],
             local_networking: false,
+            client: None,
         }
     }
 
@@ -325,6 +341,16 @@ mod tests {
         req.env.insert("X".into(), "1".into());
         assert_ne!(a, dedupe_key(&req, b""));
         assert_ne!(a, dedupe_key(&base_request(), b"other .attrs.sh"));
+    }
+
+    /// Who asked is not the build: a client of another name joins it.
+    #[test]
+    fn the_client_is_not_in_the_dedupe_key() {
+        let named = BuildRequest {
+            client: Some("boot/1/2".into()),
+            ..base_request()
+        };
+        assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&named, b""));
     }
 
     /// Strings shifted between adjacent sections must not collide:
