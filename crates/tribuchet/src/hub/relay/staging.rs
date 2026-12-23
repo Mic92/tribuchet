@@ -1,8 +1,12 @@
 //! Input staging: manifests inline in the assignment where cheap, late
 //! manifests as recipes complete, chunks on every Need.
 
+#[cfg(test)]
+mod bulk_tests;
+
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +14,7 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_remote::DaemonStore as _;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
@@ -30,24 +34,39 @@ const KNOWN_CAP: usize = 1 << 18;
 
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
-    /// One job serves chunks at a time so imports see earlier shared
-    /// inputs as valid and fetch only their delta.
-    pub(super) serving: Semaphore,
+    /// One permit: the Need that sends the next chunk frame. A path is
+    /// asked for by one build only; the others wait on its claim
+    /// (spec/staging.qnt).
+    sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The session's channel for chunk frames and tmp dirs.
+    pub(super) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
 
 impl WorkerSession {
-    pub(in crate::hub) fn new() -> Self {
+    pub(in crate::hub) fn new(bulk: chunkio::Bulk<Result<HubMessage, Status>>) -> Self {
         Self {
-            serving: Semaphore::new(1),
+            sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            bulk,
         }
+    }
+
+    /// The right to send one chunk frame. tokio's Semaphore hands permits
+    /// out in the order asked, so a session's Needs send a frame each in
+    /// turn, and a small Need waits one frame per Need ahead of it. One
+    /// chunk sender at a time then waits for room on the session's
+    /// channel: a late manifest, which loses its place there whenever
+    /// run_job drops `progress`, stands behind that one sender and not
+    /// behind one for every Need in service.
+    pub(super) async fn send_permit(&self) -> SemaphorePermit<'_> {
+        self.sends.acquire().await.expect("never closed")
     }
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -64,7 +83,21 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
+    /// Needs that named chunks and were served whole, and the chunks sent
+    /// for them, logged once, when the worker says the build starts, else
+    /// as the staging ends: a worker sends a Need for each late manifest.
+    needs: usize,
+    chunks: usize,
+    summed: bool,
     first_need: bool,
+    /// Whether the build's tmp dir goes with its first Need.
+    tmp_dir: bool,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        self.summarize();
+    }
 }
 
 impl<'a> Staging<'a> {
@@ -80,7 +113,25 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
+            needs: 0,
+            chunks: 0,
+            summed: false,
             first_need: true,
+            tmp_dir: false,
+        }
+    }
+
+    /// The staging of a build whose tmp dir goes with its first Need.
+    pub(super) fn with_tmp_dir(mut self) -> Self {
+        self.tmp_dir = true;
+        self
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked.
+    pub(super) fn summarize(&mut self) {
+        if !mem::replace(&mut self.summed, true) {
+            let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+            tracing::info!(id, needs, chunks, "needs served");
         }
     }
 
@@ -152,7 +203,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                self.chunks += r?;
+                self.needs += 1;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -171,8 +223,7 @@ impl<'a> Staging<'a> {
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
         self.serving = Some(Box::pin(async move {
-            let _permit = sess.serving.acquire().await.expect("never closed");
-            serve_need(cache, job, &sent, needed, &out_tx).await?;
+            let chunks = serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -182,6 +233,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| chunks)
         }));
     }
 
@@ -205,6 +257,14 @@ impl<'a> Staging<'a> {
                 missing = n.paths.len(),
                 "input path negotiation done"
             );
+        }
+        // The build's bulk goes on the channel run_job hands it, the
+        // session's other connection, once the worker has answered its
+        // assignment, its tmp dir first: none of it can overtake the
+        // assignment then.
+        if first && self.tmp_dir {
+            let job = self.job;
+            stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
         }
         // A path asked for again (deferred to another build's import
         // that failed) gets its manifest re-sent.
@@ -258,7 +318,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,
@@ -433,7 +493,7 @@ mod tests {
         }
     }
 
-    fn info(path: &str, refs: &[&str]) -> Info {
+    pub(super) fn info(path: &str, refs: &[&str]) -> Info {
         sized(path, refs, 0)
     }
 
@@ -462,7 +522,7 @@ mod tests {
         assert_eq!(seq(&ordered), vec![dep, lib]);
     }
 
-    fn test_job() -> Job {
+    pub(super) fn test_job() -> Job {
         Job {
             id: "0123456789abcdef0123456789abcdef".into(),
             key: "k".into(),
@@ -483,7 +543,7 @@ mod tests {
     async fn manifest_survives_full_channel() {
         let state = HubState::for_test(Duration::from_secs(1));
         let job = test_job();
-        let sess = WorkerSession::new();
+        let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
         let mut staging = Staging::new(&state, &job, &sess);
         let path = "/nix/store/00000000000000000000000000000000-x";
         staging.computing.insert(path.into());
@@ -524,3 +584,6 @@ mod tests {
         assert_eq!(ordered.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod serving_tests;
