@@ -17,11 +17,15 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, WorkerMessage, worker_message,
+    BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, Started, WorkerMessage,
+    worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
 use crate::worker::{WorkerCtx, msg, remove_build_dir};
+
+#[cfg(test)]
+mod started_tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -111,6 +115,9 @@ pub(in crate::worker) struct Usage {
     pub(in crate::worker) cpu_usec: u64,
     pub(in crate::worker) peak_memory_bytes: u64,
     pub(in crate::worker) oom_killed: bool,
+    /// Of wall_ms; a result persisted before it was kept has none.
+    #[serde(default)]
+    pub(in crate::worker) frozen_ms: u64,
 }
 
 impl From<sandbox_proto::agent::ExitNotice> for Usage {
@@ -120,6 +127,7 @@ impl From<sandbox_proto::agent::ExitNotice> for Usage {
             cpu_usec: n.cpu_usec,
             peak_memory_bytes: n.peak_memory_bytes,
             oom_killed: n.oom_killed,
+            frozen_ms: n.frozen_ms,
         }
     }
 }
@@ -131,6 +139,7 @@ impl From<Usage> for BuildUsage {
             cpu_usec: u.cpu_usec,
             peak_memory_bytes: u.peak_memory_bytes,
             oom_killed: u.oom_killed,
+            frozen_ms: u.frozen_ms,
         }
     }
 }
@@ -233,6 +242,19 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
     }
 }
 
+/// Tell the hub a run of the build starts, then run it.
+fn start_run<T>(
+    build_id: &str,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let build_id = build_id.into();
+    let started = msg(worker_message::Msg::Started(Started { build_id }));
+    // A session gone by now misses it; the build runs on.
+    drop(out_tx.blocking_send(started));
+    run()
+}
+
 /// Run a build to a FinishedBuild, whatever happens: errors and even
 /// panics become a failed result. Nothing else reports it -- the
 /// JoinHandle is dropped, so a leaked panic would leave the registry
@@ -242,7 +264,8 @@ pub(in crate::worker) fn execute_to_finished(
     out_tx: &mpsc::Sender<WorkerMessage>,
     timeout: Duration,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
+    start_run(&build.assignment.build_id, out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
