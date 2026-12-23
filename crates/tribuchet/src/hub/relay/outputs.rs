@@ -8,10 +8,10 @@ use tokio::sync::mpsc;
 use tonic::Status;
 
 use super::extras::{ExtraImport, start_extra};
-use super::{msg_name, recv, send};
+use super::{Inbox, msg_name, recv, send};
 use crate::chunker::{Recipe, decode_chunk, parse_recipe};
 use crate::chunkstore::{Hash, PinGuard};
-use crate::errors::{Result, err_ctx, err_msg};
+use crate::errors::{Error, Result, err_ctx, err_msg};
 use crate::hub::chunkcache::ChunkCache;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
@@ -74,7 +74,7 @@ struct ChunkSource<'a> {
     cache: &'a ChunkCache,
     needed: HashSet<Hash>,
     _pin: PinGuard,
-    in_rx: &'a mut mpsc::Receiver<worker_message::Msg>,
+    in_rx: &'a mut Inbox,
 }
 
 impl ChunkSource<'_> {
@@ -104,6 +104,7 @@ impl ChunkSource<'_> {
     async fn receive(&mut self, hash: &Hash) -> Result<Vec<u8>> {
         let c = match recv(self.in_rx).await? {
             worker_message::Msg::Chunk(c) if !c.eof => c,
+            worker_message::Msg::ResultGone(_) => return Err(Error::ResultGone),
             other => {
                 return Err(err_msg(format!(
                     "expected output chunk, got {}",
@@ -120,6 +121,7 @@ impl ChunkSource<'_> {
     async fn finish(self) -> Result<()> {
         match recv(self.in_rx).await? {
             worker_message::Msg::Chunk(c) if c.eof => Ok(()),
+            worker_message::Msg::ResultGone(_) => Err(Error::ResultGone),
             other => Err(err_msg(format!(
                 "expected end of output chunks, got {}",
                 msg_name(&other)
@@ -132,7 +134,7 @@ pub(super) async fn deliver_outputs(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
+    in_rx: &mut Inbox,
     outputs: Vec<Announced>,
     extras: Vec<(Announced, Manifest)>,
 ) -> Result<()> {
