@@ -218,11 +218,6 @@ pub struct WorkerConfig {
     /// evaluated when a build opens an outbound connection.
     #[serde(default)]
     pub fod_network: NetPolicy,
-    /// Advertise the `recursive-nix` system feature so the hub routes
-    /// derivations using it here. Requires the patched Nix on the
-    /// client side (see `nix/patches/`).
-    #[serde(default)]
-    pub recursive_nix: bool,
     /// Confine builds with a Seatbelt profile (macOS only).
     #[serde(default)]
     pub sandbox: bool,
@@ -341,5 +336,17 @@ mod tests {
     fn unknown_keys_are_rejected() {
         let err = toml::from_str::<HubConfig>("max-jobs = 2").unwrap_err();
         assert!(err.to_string().contains("max-jobs"), "{err}");
+    }
+
+    /// The removed recursive-nix key fails the load: no worker seems
+    /// to serve recursive Nix.
+    #[test]
+    fn the_recursive_nix_key_is_rejected() {
+        let body = "hub = \"x\"\nrecursive-nix = true";
+        let err = toml::from_str::<WorkerConfig>(body).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `recursive-nix`"),
+            "{err}"
+        );
     }
 }
