@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -99,10 +100,37 @@ pub struct HubConfig {
     /// Cache directory override. Defaults to XDG_CACHE_HOME/tribuchet.
     #[serde(default)]
     pub chunk_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub placement: PlacementConfig,
+}
+
+/// The `[placement]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PlacementConfig {
+    /// The build record, whose fold is what placement learned (state,
+    /// not cache: the only copy). Defaults to
+    /// XDG_STATE_HOME/tribuchet/record.sqlite.
+    #[serde(default)]
+    pub record: Option<PathBuf>,
 }
 
 fn default_chunk_cache_bytes() -> u64 {
     10 << 30
+}
+
+/// XDG_STATE_HOME/tribuchet/record.sqlite with the usual
+/// ~/.local/state fallback.
+pub fn default_record() -> PathBuf {
+    record_under(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+}
+
+fn record_under(state: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    state
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib"))
+        .join("tribuchet/record.sqlite")
 }
 
 /// XDG_CACHE_HOME/tribuchet/chunks with the usual ~/.cache fallback.
@@ -180,11 +208,13 @@ pub struct WorkerConfig {
     pub cert: PathBuf,
     #[serde(default = "default_key")]
     pub key: PathBuf,
-    /// Kill builds running longer than this many seconds.
-    #[serde(default = "default_build_timeout")]
-    pub build_timeout_secs: u64,
+    /// Kill builds running longer than this many seconds; unset, the
+    /// default, sets no limit.
+    #[serde(default)]
+    pub build_timeout_secs: Option<u64>,
     /// Kill builds producing no log output for this many seconds
-    /// (Nix's max-silent-time); 0 disables.
+    /// (Nix's max-silent-time); 0 disables. Neither this nor the
+    /// timeout above counts the time a build's cgroup was frozen.
     #[serde(default)]
     pub max_silent_time_secs: u64,
     /// Kill builds whose log exceeds this many bytes (Nix's
@@ -230,8 +260,9 @@ pub struct WorkerConfig {
     /// agent count bounds concurrent builds.
     #[serde(default)]
     pub agent_sockets: Vec<PathBuf>,
-    /// Directory whose `*.sock` entries are appended to agent-sockets at
-    /// startup, for hosts that size the agent count at boot.
+    /// Directory whose `*.sock` entries are appended to agent-sockets,
+    /// for hosts that size the agent count at boot. Sockets created
+    /// later join within 10 s.
     #[serde(default)]
     pub agent_sockets_dir: Option<PathBuf>,
     /// Number of agents the worker spawns and supervises itself, for
@@ -246,6 +277,15 @@ pub struct WorkerConfig {
     #[serde(default)]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub agent_uid_base: Option<u32>,
+    /// Where to serve dynamic-derivation producers' listeners to attach
+    /// on this host (worker/handoff.rs). Only the worker beside the hub
+    /// sets it; it alone then advertises builder-rpc-v0.
+    #[serde(default)]
+    pub handoff_socket: Option<PathBuf>,
+    /// The group that socket is given to: the build users', which attach
+    /// runs as. Unset, the worker's own.
+    #[serde(default)]
+    pub handoff_gid: Option<u32>,
 }
 
 impl WorkerConfig {
@@ -276,9 +316,6 @@ fn default_cert() -> PathBuf {
 }
 fn default_key() -> PathBuf {
     "/var/lib/tribuchet/tls/worker.key".into()
-}
-fn default_build_timeout() -> u64 {
-    24 * 3600
 }
 fn default_import_jobs() -> u32 {
     4
@@ -321,7 +358,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.hub, "https://hub:7437");
         assert_eq!(cfg.max_jobs, 2);
-        assert_eq!(cfg.build_timeout_secs, 24 * 3600);
+        assert_eq!(cfg.build_timeout_secs, None, "no limit by default");
+        let set: WorkerConfig = toml::from_str("hub = \"x\"\nbuild-timeout-secs = 600").unwrap();
+        assert_eq!(set.build_timeout_secs, Some(600));
         assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/tribuchet/worker"));
         assert_eq!(
             cfg.emulate.get("aarch64-linux"),
@@ -335,6 +374,22 @@ mod tests {
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
         assert!(!parse("").sandbox);
         assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn the_build_record_is_where_placement_says_or_under_the_state_home() {
+        let hub = |text: &str| toml::from_str::<HubConfig>(text).unwrap();
+        assert_eq!(hub("").placement.record, None);
+        let set = hub("[placement]\nrecord = \"/srv/hub/record.sqlite\"");
+        let path = PathBuf::from("/srv/hub/record.sqlite");
+        assert_eq!(set.placement.record, Some(path));
+        let under = |state: Option<&str>, home: Option<&str>| {
+            record_under(state.map(OsString::from), home.map(OsString::from))
+        };
+        let at = |dir: &str| PathBuf::from(dir).join("tribuchet/record.sqlite");
+        assert_eq!(under(Some("/state"), Some("/h")), at("/state"));
+        assert_eq!(under(None, Some("/h")), at("/h/.local/state"));
+        assert_eq!(under(None, None), at("/var/lib"));
     }
 
     #[test]
