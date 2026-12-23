@@ -45,9 +45,9 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}}
             type=semver,pattern=v{{major}}
       - name: Setup Nix
-        uses: cachix/install-nix-action@v31
+        uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78
         with:
-          extra_nix_config: |
+          extra-conf: |
             extra-substituters = https://cache.thalheim.io
             extra-trusted-public-keys = cache.thalheim.io-1:R7msbosLEZKrxk/lKxf9BTjOOH7Ax3H0Qj0/6wiHOgc=
       - name: Build Docker image
@@ -88,7 +88,7 @@ jobs:
             type=semver,pattern=v{{major}}.{{minor}}
             type=semver,pattern=v{{major}}
       - name: Setup Nix
-        uses: cachix/install-nix-action@v31
+        uses: NixOS/nix-installer-action@a327cb1833c3e1477682d112e58a40b219d22b78
       - name: Push indexes
         env:
           REGCTL_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
