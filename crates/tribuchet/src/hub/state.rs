@@ -3,8 +3,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic;
@@ -15,8 +13,11 @@ use tonic::Status;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
+use super::placement::{Rooms, Scan, Used};
+use super::record::Record;
+use super::runs::Runs;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
+use crate::fsutil::write_atomic;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
@@ -83,6 +84,11 @@ pub(super) struct HubState {
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// What each connected session may still take, for the others' scans.
+    pub(super) rooms: Rooms,
+    /// The cores finished builds used, by name, and their record.
+    pub(super) used: Used,
+    pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -103,6 +109,8 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// Numbers each dispatch's run.
+    pub(super) runs: Runs,
 }
 
 #[derive(Clone)]
@@ -142,16 +150,6 @@ fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
-}
-
 impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
@@ -179,6 +177,9 @@ impl HubState {
                 },
             ),
             worker_caps: StdMutex::default(),
+            rooms: Rooms::default(),
+            used: Used::default(),
+            record: Record::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),
@@ -188,6 +189,7 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            runs: Runs::default(),
         }
     }
 
@@ -270,13 +272,14 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
                 let elsewhere = |key: &str| {
                     held.iter()
                         .any(|(id, keys)| *id != worker && keys.contains(key))
                 };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                let pos = queue.iter().position(|j| {
+                    caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key) && scan.keeps(j)
+                })?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
