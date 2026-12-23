@@ -50,6 +50,15 @@ enum Command {
         #[arg(long, default_value = "/run/tribuchet/hub.sock")]
         socket: PathBuf,
     },
+    /// Retire a worker that is not connected: the hub no longer knows it,
+    /// awaits it, or lists its systems in the nix.conf fragment.
+    Decommission {
+        /// The worker's registered name.
+        worker: String,
+        /// Hub unix socket.
+        #[arg(long, default_value = "/run/tribuchet/hub.sock")]
+        socket: PathBuf,
+    },
     /// Scheduler and NAR relay; runs next to nix-daemon.
     Hub {
         /// TOML configuration file.
@@ -140,6 +149,7 @@ fn run() -> Result<(), Error> {
     let cli = Cli::parse();
     match cli.command {
         Command::Attach { build_json, socket } => attach::run(&build_json, &socket),
+        Command::Decommission { worker, socket } => hub::decommission(&socket, &worker),
         Command::Hub { config } => {
             let cfg: config::HubConfig = config::load(&config)?;
             hub::run(cfg)
