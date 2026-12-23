@@ -77,6 +77,13 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// It waits for a build agent (WorkerCtx::wait_for_agent).
+    pub(in crate::worker) waiting_for_agent: bool,
+    /// The number of its latest wait's start or end or takeover during a
+    /// wait, unique in the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: u64,
+    /// The hub's name for this worker, from the latest assignment.
+    pub(in crate::worker) worker_name: String,
 }
 
 impl ResumableBuild {
@@ -98,6 +105,9 @@ impl ResumableBuild {
                 delivering: false,
                 dir,
                 log_tail: None,
+                waiting_for_agent: false,
+                wait: 0,
+                worker_name: String::new(),
             },
         );
     }
