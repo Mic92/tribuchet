@@ -143,9 +143,13 @@ in
         type = lib.types.bool;
         default = true;
         description = ''
-          Patch Nix so uid-range derivations reach the external builder
-          and so a declined build (no worker for the system) falls back
-          to a local build instead of failing.
+          Patch Nix so uid-range derivations reach the external builder,
+          so a declined build (no worker for the system) falls back to a
+          local build instead of failing, and so a build's `timeout` and
+          `max-silent-time` reach the worker, which counts them from the
+          start of the builder. Without that last patch Nix counts both
+          itself from the moment it hands the build over, so the time a
+          build waits for a worker counts against them.
         '';
       };
       recursiveNix = lib.mkOption {
@@ -182,7 +186,7 @@ in
     agents = lib.mkOption {
       type = lib.types.either lib.types.ints.positive (lib.types.enum [ "auto" ]);
       default = "auto";
-      description = "Build agent count, or \"auto\" for one per CPU, decided at boot.";
+      description = "Build agent count, or \"auto\" for one per CPU and a spare, decided at boot.";
     };
     agentUidBase = lib.mkOption {
       type = lib.types.int;
@@ -237,6 +241,7 @@ in
             lib.optionals hub.externalBuilders.patchNix [
               ./patches/external-builders-uid-range.patch
               ./patches/external-builders-decline-fallback.patch
+              ./patches/external-builders-timeouts.patch
             ]
             ++ lib.optional hub.externalBuilders.recursiveNix ./patches/recursive-nix-external-builders.patch;
         in

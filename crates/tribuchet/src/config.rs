@@ -184,7 +184,8 @@ pub struct WorkerConfig {
     #[serde(default = "default_build_timeout")]
     pub build_timeout_secs: u64,
     /// Kill builds producing no log output for this many seconds
-    /// (Nix's max-silent-time); 0 disables.
+    /// (Nix's max-silent-time); 0 disables. Neither this nor the
+    /// timeout above counts the time a build's cgroup was frozen.
     #[serde(default)]
     pub max_silent_time_secs: u64,
     /// Kill builds whose log exceeds this many bytes (Nix's
@@ -291,6 +292,13 @@ fn default_max_jobs() -> u32 {
         .ok()
         .and_then(|n| u32::try_from(n.get()).ok())
         .unwrap_or(1)
+}
+/// The agents of "auto": one per build of the default max-jobs, and a
+/// spare, for the slot a build frozen holding its own agent gives up.
+/// No frozen build gives its slot up yet, so until a later change does,
+/// the spare is never leased.
+pub(crate) fn auto_agents() -> usize {
+    usize::try_from(default_max_jobs()).map_or(usize::MAX, |n| n + 1)
 }
 #[cfg(test)]
 mod tests {

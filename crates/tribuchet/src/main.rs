@@ -21,11 +21,13 @@ mod worker;
 
 #[cfg(target_os = "linux")]
 use std::env;
+#[cfg(test)]
+use std::error;
 use std::fs;
-use std::num::NonZero;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(test)]
 use std::thread;
 
 use clap::{Parser, Subcommand};
@@ -88,7 +90,7 @@ enum Command {
         #[arg(long)]
         dedicated_uid: bool,
     },
-    /// systemd generator: want one agent socket per CPU.
+    /// systemd generator: want one agent socket per CPU, and a spare.
     AgentGenerator {
         /// Unit the sockets are ordered before and wanted by, e.g. tribuchet-worker.service.
         #[arg(long)]
@@ -187,7 +189,7 @@ fn agent_generator(
     let (prefix, suffix) = template
         .split_once("@.")
         .ok_or_else(|| err_msg("template must look like name@.socket"))?;
-    let mut n = thread::available_parallelism().map_or(1, NonZero::get);
+    let mut n = config::auto_agents();
     if let Some(max) = max {
         n = n.min(max);
     }
@@ -202,6 +204,19 @@ fn agent_generator(
             symlink(format!("../{template}"), &link)
                 .map_err(err_ctx(format!("symlink {}", link.display())))?;
         }
+    }
+    Ok(())
+}
+
+/// The generator wants one agent socket per CPU, and a spare.
+#[test]
+fn generator_wants_an_agent_per_cpu_and_a_spare() -> Result<(), Box<dyn error::Error>> {
+    let out = tempfile::tempdir()?;
+    agent_generator("w.service", "a@.socket", None, &[out.path().to_path_buf()])?;
+    let cpus = thread::available_parallelism()?.get();
+    for wants in ["sockets.target.wants", "w.service.wants"] {
+        let n = fs::read_dir(out.path().join(wants))?.count();
+        assert_eq!(n, cpus + 1, "agent sockets {wants} wants");
     }
     Ok(())
 }
