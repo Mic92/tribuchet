@@ -20,7 +20,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::{env, slice, thread};
 
 use rustix::io::{FdFlags, fcntl_setfd};
@@ -39,10 +38,13 @@ use sandbox_proto::agent::StartRequest;
 use super::{Build, Options, cgroup, make_readable, msg, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
-use crate::netpolicy::NetPolicy;
+use crate::netpolicy::{NetPolicy, own_addresses};
 use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
+
+#[cfg(test)]
+mod linux_tests;
 
 /// Argv[1] marker of the re-exec'd userns filesystem helper.
 pub const FS_HELPER_ARG: &str = "__agent_fs";
@@ -195,6 +197,17 @@ pub(super) fn spawn_builder(
     Ok((child, Some(spec.root)))
 }
 
+/// The handle on the build's cgroup.freeze the worker gets with `lease`
+/// (cgroup::freeze_handle); none where the build has no cgroup.
+pub(super) fn freeze_handle(
+    confinement: &Confinement,
+    build_id: &str,
+    lease: &UnixStream,
+) -> Option<fs::File> {
+    let base = confinement.cgroup_base.as_ref()?;
+    Some(cgroup::freeze_handle(base, build_id, lease)?.0)
+}
+
 /// Per-build network forwarder: receive the tap fd the setup stage
 /// created inside its netns, run the presto-pasta datapath on it and
 /// stop it (letting the netns go away) once the build process dies.
@@ -212,9 +225,7 @@ fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
     };
     let Some(tap) = fds.next() else { return };
     let net = presto_pasta::Config {
-        allow_flow: Some(Arc::new(move |d: &presto_pasta::FlowDst| {
-            policy.allows(d.proto, d.ip, d.port)
-        })),
+        allow_flow: Some(policy.flow_filter(own_addresses)),
         ..presto_pasta::Config::default()
     };
     let mut presto = presto_pasta::Presto::new(net, tap);
@@ -451,13 +462,17 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
     || 0
 }
 
-/// CPU microseconds and peak memory bytes of the build. The cgroup covers
-/// every process of the build. Only namespace builds have one, so a
-/// direct-exec build, or a host without a delegated cgroup, falls back to
-/// the reaped builder's rusage.
-pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64)) -> (u64, u64) {
+/// CPU microseconds, peak memory bytes and frozen microseconds of the
+/// build. The cgroup covers every process of the build. Only namespace
+/// builds have one, so a direct-exec build, or a host without a delegated
+/// cgroup, falls back to the reaped builder's rusage and no frozen time.
+pub(super) fn usage(
+    confinement: &Confinement,
+    build_id: &str,
+    rusage: (u64, u64),
+) -> (u64, u64, u64) {
     let Some(base) = &confinement.cgroup_base else {
-        return rusage;
+        return (rusage.0, rusage.1, 0);
     };
     let u = cgroup::usage(&base.join(format!("build-{build_id}")));
     (
@@ -467,6 +482,7 @@ pub(super) fn usage(confinement: &Confinement, build_id: &str, rusage: (u64, u64
         } else {
             rusage.1
         },
+        u.frozen_usec,
     )
 }
 
@@ -508,7 +524,50 @@ pub(super) fn own_uid_pids() -> Vec<i32> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use sandbox_proto::agent::{AdoptRequest, ExitNotice, reply};
+    use sandbox_proto::framing;
+
+    use super::super::{Agent, handle_adopt};
     use super::*;
+
+    /// A worker that adopts a build with a cgroup gets, with the reply, a
+    /// handle that writes that build's cgroup.freeze.
+    #[test]
+    fn an_adopting_worker_gets_the_builds_freeze_handle() {
+        let base = tempfile::tempdir().unwrap();
+        let freeze = base.path().join("build-b/cgroup.freeze");
+        fs::create_dir(base.path().join("build-b")).unwrap();
+        fs::write(&freeze, "").unwrap();
+        let agent = Arc::new(Agent {
+            state_dir: base.path().to_owned(),
+            worker_uid: 0,
+            confinement: Confinement {
+                userns: None,
+                cgroup_base: Some(base.path().to_owned()),
+            },
+            current: Mutex::new(Some(Build {
+                id: "b".into(),
+                pid: 1,
+                dir: base.path().to_owned(),
+                scratch_root: base.path().to_owned(),
+                sandbox_root: None,
+                outputs: Vec::new(),
+                exit: Arc::new((Mutex::new(Some(ExitNotice::default())), Condvar::new())),
+            })),
+            dedicated_uid: false,
+        });
+        let (worker, lease) = UnixStream::pair().unwrap();
+        let build_id = "b".into();
+        handle_adopt(&agent, &lease, &AdoptRequest { build_id }).unwrap();
+        let (adopted, mut fds) = framing::recv_reply(&worker).unwrap();
+        assert!(matches!(adopted, reply::Reply::Adopt(_)), "{adopted:?}");
+        assert_eq!(fds.len(), 1, "no handle with the reply");
+        fs::File::from(fds.remove(0)).write_all(b"1").unwrap();
+        assert_eq!(fs::read_to_string(freeze).unwrap(), "1");
+    }
 
     #[test]
     fn confined_agent_refuses_an_unsandboxed_start() -> Result<()> {

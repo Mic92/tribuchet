@@ -23,8 +23,8 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
@@ -199,7 +199,8 @@ Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
@@ -211,7 +212,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | metric | type | labels | meaning |
 |---|---|---|---|
 | `tribuchet_builds_submitted_total` | counter | | builds accepted for scheduling |
-| `tribuchet_builds_declined_total` | counter | | builds declined because no capable worker registered in time |
+| `tribuchet_builds_declined_total` | counter | | builds declined: no capable worker in time, lost too often, or the hub could not carry them |
 | `tribuchet_builds_requeued_total` | counter | | builds requeued after a worker session was lost |
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
@@ -234,24 +235,24 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services and
-abstract sockets are never reachable from there. On top of that the
-optional `fod-network` setting filters which destinations such builds
-may connect to. It lives in the worker's freeform settings, so with
+[presto-pasta] user-mode NAT. The worker's loopback services, its
+abstract sockets and the addresses of its own interfaces are never
+reachable from there. A destination that is not public, or that is on
+a network one of the worker's interfaces is on, is reachable only where
+a rule allows it. The optional `fod-network` setting holds the rules
+and filters which destinations such builds may connect to. It lives in
+the worker's freeform settings, so with
 the NixOS module it is plain Nix:
 
 ```nix
 services.tribuchet-worker.settings.fod-network = {
-  # action when no rule matches (default: "allow")
+  # action when no rule matches a public destination (default: "allow")
   default = "allow";
 
   # ordered rules, first match wins
   rules = [
     {
-      action = "deny";
-      dst = "private"; # loopback, RFC 1918, link-local, ULA, CGNAT, ...
-    }
-    {
+      # a private destination needs a rule
       action = "allow";
       dst = "10.20.0.15"; # single IP or CIDR, IPv4 or IPv6
       ports = [ "443" ];
@@ -276,9 +277,11 @@ Without the module the same structure goes into worker.toml as a
 
 Each rule matches on the destination of a new outbound connection:
 
-- `dst`: `"any"`, `"private"` (everything non-public: loopback,
-  RFC 1918, link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
-  like `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
+  link-local, ULA, CGNAT, multicast, and any host on a network the
+  worker is on), a single IP, or a CIDR
+  like `"192.0.2.0/24"` or `"2001:db8::/32"`. No rule opens loopback
+  or an address of the worker itself.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
 - `ports`: destination ports, single (`"443"`) or inclusive ranges
   (`"8000-8999"`). Empty or omitted means any port.
