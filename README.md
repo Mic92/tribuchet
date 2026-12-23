@@ -211,7 +211,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | metric | type | labels | meaning |
 |---|---|---|---|
 | `tribuchet_builds_submitted_total` | counter | | builds accepted for scheduling |
-| `tribuchet_builds_declined_total` | counter | | builds declined because no capable worker registered in time |
+| `tribuchet_builds_declined_total` | counter | | builds declined: no capable worker in time, lost too often, or the hub could not carry them |
 | `tribuchet_builds_requeued_total` | counter | | builds requeued after a worker session was lost |
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
