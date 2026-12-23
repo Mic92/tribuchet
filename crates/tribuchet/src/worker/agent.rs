@@ -49,6 +49,8 @@ fn stage_scratch(pack: impl Read, build_dir: &Path) -> Result<()> {
     unpack_tmp_dir(dec, build_dir).map_err(err_ctx("unpacking the tmp dir"))
 }
 
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
