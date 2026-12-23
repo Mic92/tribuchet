@@ -3,30 +3,38 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic;
+use std::sync::{Arc, Mutex as StdMutex, atomic};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::known::Known;
+use super::losses::Loss;
 use super::metrics::Metrics;
+use super::placement::{Rooms, Scan, Used};
+use super::record::Record;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
+use super::runs::Runs;
+use super::shadow::Shadow;
+use super::submit::resumes;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
-
+use crate::fsutil::write_atomic;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[cfg(test)]
+#[path = "state/caps_tests.rs"]
+mod caps_tests;
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/listed.rs"]
+mod listed;
 #[path = "state/replay.rs"]
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -46,14 +54,18 @@ pub(super) struct Job {
     /// The client's zstd-packed build tmp dir, buffered so redispatch can
     /// resend it without another round-trip to the client.
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
-    /// requiredSystemFeatures; only workers advertising them get the job.
+    /// requiredSystemFeatures, and CLIENT_LIMITS for a client's limit;
+    /// only workers advertising them get the job.
     pub(super) features: Vec<String>,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Losses of a started run, losses in transport, each capped so a
+    /// crash-looping build cannot bounce forever, and the loss the next
+    /// dispatch settles (hub/losses.rs).
     pub(super) attempts: u32,
+    pub(super) transport_losses: u32,
+    pub(super) loss: Option<Loss>,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
 }
@@ -79,10 +91,18 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// What each connected session may still take, for the others' scans.
+    pub(super) rooms: Rooms,
+    /// The cores finished builds used, by name, and their record.
+    pub(super) used: Used,
+    pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -92,17 +112,24 @@ pub(super) struct HubState {
     /// still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
+    /// Every worker that registered, kept across hub restarts.
+    pub(super) known: Known,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker id -> heartbeats it sent, and the keys the last one listed
+    pub(super) listed: StdMutex<HashMap<u64, (u64, HashSet<String>)>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
-    /// When set, the connected-worker set is mirrored to this nix.conf
-    /// fragment on every register/deregister.
+    /// When set, the known workers' systems and the connected workers'
+    /// capacity are mirrored to this nix.conf fragment.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// Numbers each dispatch's run.
+    pub(super) runs: Runs,
+    pub(super) shadow: Arc<Shadow>,
 }
 
 #[derive(Clone)]
@@ -117,15 +144,15 @@ pub(super) struct WorkerCaps {
     pub(super) max_jobs: u32,
 }
 
-/// nix.conf fragment for the connected workers: external-builders over
-/// every served system, and max-jobs at the oversubscribed, capped
-/// aggregate capacity. max-jobs is omitted with no workers, leaving the
-/// base nix.conf default to govern local fallback builds.
-fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String {
-    let systems: BTreeSet<&str> = caps
-        .values()
-        .flat_map(|c| c.systems.keys().map(String::as_str))
-        .collect();
+/// nix.conf fragment: external-builders over `systems`, the known
+/// workers', and max-jobs at the oversubscribed, capped capacity of the
+/// connected ones. max-jobs is omitted with none, leaving the base
+/// nix.conf default to govern local fallback builds.
+fn render_nix_config(
+    systems: &BTreeSet<&str>,
+    caps: &HashMap<u64, WorkerCaps>,
+    cfg: &NixConfig,
+) -> String {
     // System names are peer-supplied; Rust Debug is not valid JSON.
     let builders = serde_json::json!([{
         "systems": systems,
@@ -140,16 +167,6 @@ fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String
         let _ = writeln!(out, "max-jobs = {jobs}");
     }
     out
-}
-
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
 }
 
 impl WorkerCaps {
@@ -174,46 +191,57 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
+            rooms: Rooms::default(),
+            used: Used::default(),
+            record: Record::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),
             departed: StdMutex::default(),
+            known: Known::default(),
             held: StdMutex::default(),
+            listed: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            runs: Runs::default(),
+            shadow: Arc::default(),
         }
     }
 
-    /// Mirror the connected-worker set to the nix.conf fragment. Called
-    /// after a register/deregister mutates `worker_caps`.
+    /// Mirror the known workers' systems and the connected workers'
+    /// capacity to the nix.conf fragment. Called as the hub starts and
+    /// after a register, deregister or decommission.
     pub(super) fn regen_nix_config(&self) {
         let Some(cfg) = &self.nix_config else {
             return;
         };
-        // Render and write under the lock so concurrent register/
-        // deregister serialize and never leave stale content behind.
-        let caps = self.worker_caps.lock().unwrap();
-        let content = render_nix_config(&caps, cfg);
-        // Skip the write, and the daemon restart the watching path unit
-        // would trigger, when nothing changed (e.g. a worker reconnects
-        // with the same capabilities).
-        if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
-            return;
-        }
-        if let Err(e) = write_atomic(&cfg.path, &content) {
-            tracing::warn!(
-                error = %e,
-                path = %cfg.path.display(),
-                "failed to write nix.conf fragment"
-            );
-        }
+        // Render and write under both locks, in a registration's order, so
+        // concurrent changes serialize and never leave stale content behind.
+        self.known.with_systems(|systems| {
+            let caps = self.worker_caps.lock().unwrap();
+            let content = render_nix_config(systems, &caps, cfg);
+            // Skip the write, and the daemon restart the watching path unit
+            // would trigger, when nothing changed (e.g. a worker reconnects
+            // with the same capabilities).
+            if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
+                return;
+            }
+            if let Err(e) = write_atomic(&cfg.path, &content) {
+                tracing::warn!(
+                    error = %e,
+                    path = %cfg.path.display(),
+                    "failed to write nix.conf fragment"
+                );
+            }
+        });
     }
 }
 
@@ -270,13 +298,17 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
+                let all = self.worker_caps.lock().unwrap();
+                // A key is left to a holder that may be handed the job.
+                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
+                let elsewhere = |j: &Job| {
                     held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
+                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
                 };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                let pos = queue.iter().position(|j| {
+                    caps.serves(&j.req.system, &j.features) && !elsewhere(j) && scan.keeps(j)
+                })?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it
@@ -289,13 +321,15 @@ impl HubState {
         }
     }
 
-    /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
-    pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
+    /// Take a queued job `worker` can resume and `caps` may be handed,
+    /// regardless of its capacity. Each held key is honoured once.
+    pub(super) async fn take_job_by_key(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
         let mut held = self.held.lock().unwrap();
         let keys = held.get_mut(&worker)?;
-        let pos = queue.iter().position(|j| keys.contains(&j.key))?;
+        let pos = queue
+            .iter()
+            .position(|j| keys.contains(&j.key) && resumes(caps, j))?;
         let job = queue.remove(pos)?;
         keys.remove(&job.key);
         Some(job)
@@ -305,7 +339,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -400,7 +433,9 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 
@@ -426,16 +461,10 @@ mod tests {
         let state = HubState::for_test(Duration::ZERO);
         let replay = Arc::new(Replay::default());
         let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
-        state
-            .held
-            .lock()
-            .unwrap()
-            .insert(7, ["k1".to_string()].into());
+        let job = queued("x86_64-linux", replay);
+        state.queue.lock().await.push_back(job);
+        let keys = ["k1".to_string()].into();
+        state.held.lock().unwrap().insert(7, keys);
         let c = caps("x86_64-linux", &[]);
         assert!(state.take_job(&c, 8).await.is_none());
         assert!(state.take_job(&c, 7).await.is_some());
@@ -445,11 +474,8 @@ mod tests {
     async fn queued_job_fails_when_last_capable_worker_leaves() {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let replay = Arc::new(Replay::default());
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay.clone()));
+        let job = queued("x86_64-linux", replay.clone());
+        state.queue.lock().await.push_back(job);
         state.fail_unservable().await;
         assert!(state.queue.lock().await.is_empty());
         let mut rx = replay.subscribe().await;
@@ -519,7 +545,8 @@ mod tests {
             c.max_jobs = 50;
             c
         });
-        let out = render_nix_config(&workers, &cfg);
+        let systems = BTreeSet::from(["aarch64-linux", "x86_64-linux"]);
+        let out = render_nix_config(&systems, &workers, &cfg);
         assert!(
             out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
             "{out}"
@@ -539,7 +566,7 @@ mod tests {
         };
         let mut workers = HashMap::new();
         workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-        let out = render_nix_config(&workers, &cfg);
+        let out = render_nix_config(&BTreeSet::from(["x86_64-linux\u{2028}\""]), &workers, &cfg);
         let json = out
             .strip_prefix("external-builders = ")
             .and_then(|s| s.lines().next())
@@ -559,31 +586,10 @@ mod tests {
             oversubscribe_percent: 200,
             max_jobs_cap: 256,
         };
-        let out = render_nix_config(&HashMap::new(), &cfg);
+        let out = render_nix_config(&BTreeSet::new(), &HashMap::new(), &cfg);
         assert!(out.contains(r#""systems":[]"#), "{out}");
         // No worker -> leave max-jobs to the base nix.conf default so a
         // local fallback build is not run at the offload capacity.
         assert!(!out.contains("max-jobs"), "{out}");
-    }
-
-    #[test]
-    fn worker_caps_feature_matching() {
-        let caps = WorkerCaps {
-            name: "w1".into(),
-            connected_at: Instant::now(),
-            systems: [
-                ("x86_64-linux".to_owned(), ["kvm".to_owned()].into()),
-                ("aarch64-linux".to_owned(), [].into()),
-            ]
-            .into(),
-            max_jobs: 1,
-        };
-        assert!(caps.serves("x86_64-linux", &[]));
-        assert!(caps.serves("x86_64-linux", &["kvm".into()]));
-        assert!(!caps.serves("x86_64-linux", &["kvm".into(), "uid-range".into()]));
-        assert!(caps.serves("aarch64-linux", &[]));
-        // emulated system must not inherit the host's kvm
-        assert!(!caps.serves("aarch64-linux", &["kvm".into()]));
-        assert!(!caps.serves("i686-linux", &[]));
     }
 }
