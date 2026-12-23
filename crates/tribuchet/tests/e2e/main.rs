@@ -65,8 +65,8 @@ fn build_remote() {
 fn build_shared() {
     // Two runtime-added paths the worker lacks, the referrer embedding the
     // reference's path so Nix records the edge; several builds depend on both,
-    // dispatched at once. Per-worker staging serialization must import each
-    // closure in isolation instead of racing on the daemon path lock.
+    // dispatched at once. One build fetches and imports each path while the
+    // others wait on its claim, instead of racing on the daemon path lock.
     succeed(Node::Hub, "head -c 4000000 /dev/urandom > /root/ref");
     let refp = succeed(Node::Hub, "nix-store --add /root/ref")
         .trim()
@@ -371,6 +371,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");
