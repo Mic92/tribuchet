@@ -16,6 +16,10 @@ message Call {
     FinishRequest finish = 5;
     CleanupRequest cleanup = 6;
     ShutdownRequest shutdown = 7;
+    // On the worker's handoff socket, not an agent's: a producer's attach
+    // asking for its run's listener. Answered with `empty` and the
+    // listener attached, or an error.
+    HandoffRequest handoff = 8;
   }
 }
 
@@ -57,13 +61,29 @@ message StartRequest {
   repeated string outputs = 8;
   // memory.max for the build's cgroup. Unlimited when unset.
   optional uint64 memory_max_bytes = 9;
+  // A producer's (builder-rpc-v0): the basename of the socket its builder
+  // reaches as NIX_REMOTE, in the build's tmp dir. The agent makes it a
+  // listening socket and hands it over with StartReply.
+  optional string rpc_socket = 10;
 }
 
-// Attached fd 0 is a read handle on the build's log file.
+// Attached fd 0, where the build has a cgroup, is a write-only handle on
+// its cgroup.freeze: the worker may freeze and thaw the build through it,
+// and the agent thaws the build when this connection ends. So does
+// AdoptReply's.
 message StartReply {
   int32 pid = 1;
   // The agent-owned scratch dir the build runs in (its cwd).
   string scratch_dir = 2;
+  // Then the last attached fd is the listener of StartRequest.rpc_socket.
+  // The agent keeps no copy.
+  bool rpc_listener = 3;
+}
+
+// A producer's attach asking the worker's handoff socket for its run's
+// listener, by the token the hub gave both.
+message HandoffRequest {
+  bytes token = 1;
 }
 
 // Sent on the Start/Adopt connection when the builder exits.
@@ -77,6 +97,9 @@ message ExitNotice {
   uint64 cpu_usec = 3;
   uint64 peak_memory_bytes = 4;
   bool oom_killed = 5;
+  // Of wall_ms, the milliseconds the build's cgroup was frozen
+  // (frozen_usec in cgroup.stat.local). 0 when unknown.
+  uint64 frozen_ms = 6;
 }
 
 // Reattach to the build after a worker restart.
