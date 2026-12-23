@@ -44,8 +44,9 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
    outputs, tmp dir archive size capped) and dedupes by a hash of the
-   request. Nix derives the scratch outputs deterministically from
-   the drvPath, so submissions of the same derivation hash identically:
+   request but its client's limits. Nix derives the scratch outputs
+   deterministically from the drvPath, so submissions of the same
+   derivation hash identically:
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
@@ -53,6 +54,21 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    later: required features). A system no connected worker serves is
    rejected immediately; otherwise submitters block and Nix's max-jobs
    bounds parallelism.
+   The queue is kept in an order. A build is due when it entered the
+   queue less the running time learned to follow a build of its name,
+   and the build due earliest is first. The hub learns that time from
+   the builds that succeed: an input that an earlier build here made
+   was waited for, so the maker's name is followed by the running time
+   of the build that listed it and by what follows that build's name,
+   over a chain of distinct names. A build's own running time is not
+   counted. Where a run consumed content-addressed inputs (sources,
+   fixed outputs), which the hub asks its nix-daemon for as a build
+   that will run is queued (none past the daemon's ANSWER), its time is the median of the name's runs that consumed
+   the same ones (the run alone the first time); else of the name's
+   runs. With nothing learned (a name never seen, a restarted hub,
+   an input the hub did not build) builds are taken in the order they
+   entered the queue. A later build goes before an earlier one only if
+   it enters within the difference of their learned times.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
@@ -160,7 +176,27 @@ authenticated transport).
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
-memory (no database). The hub's replay buffer is capped at 256 MiB per
+memory. The one thing the hub keeps on disk is the build record, a
+SQLite file (`[placement] record`, by default
+`$XDG_STATE_HOME/tribuchet/record.sqlite`) with a row for every build
+result that carries usage: the time, the system, the derivation's
+name ('' where none could be read), the exit code and the usage, the build's id, dedupe key and
+output; a `source` row beside a result whose build's sources the hub's daemon gave; and a `dispatch` row for every dispatch, with the worker, the
+session's admission, what the build is taken to use and from which
+runs (its sources', its name's, a prefix's, its class's or a prior) and the
+worker's cores. It is appended to and never
+changed, and what the hub learned of builds' cores and memory is its fold, taken
+at start. It is not a source of truth for scheduling: a hub whose
+record is unreadable or of another schema starts from nothing
+learned, as a hub without one, and does not write that file; one
+whose record another hub writes folds what it reads and records
+nothing. One thread commits the rows (WAL, every commit synced); a
+batch whose commit fails is kept and committed with the next rows, so
+the record stays the fold of what the hub learned. Alert on
+`tribuchet_hub_record_uncommitted_rows`: rows wait in memory while
+commits fail.
+
+The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
 ### Chunked staging
@@ -171,6 +207,20 @@ Warm workers skip most bytes this way and re-staging a cached closure
 costs one round trip. The hub remembers per session which paths a
 worker has, so repeat builds carry bare path names only.
 
+The path info for a manifest comes from the hub's own nix-daemon. It
+fails a build, naming the cause, once a failure of class c has
+repeated θ(c) times in a row on the same request, as that build counts
+them; otherwise the build waits, backing off from 1 s to 30 s without
+holding a connection, and its clients are told once; once they have
+all been gone 10 s it fails, as a dispatched build is cancelled
+(`hub/relay/daemon.rs`):
+
+| class | θ |
+|---|---|
+| a refusal of the request, a handshake the hub cannot speak | 1 |
+| a message the hub cannot read | 2 |
+| anything else: a drop or close, no answer within a minute, a silent daemon's included | ∞ |
+
 Both sides back this with an on-disk chunk store (hub:
 `chunk-cache-bytes`, worker: `chunk-store-bytes`, 10 GiB default): append-only packs with S3-FIFO eviction, chosen over LRU
 because cold stagings are one-hit-wonder scans. The store is never a
@@ -179,8 +229,12 @@ daemon's NAR-hash check backstops correctness, so the whole directory
 can be deleted at rest. A chunk evicted before use is requested again.
 
 Hub restarts cancel nothing, without any state handoff: on SIGTERM the
-hub exits immediately and the replacement reconstructs its state from
-the edges. Workers re-register and announce the dedupe keys of builds
+hub exits once the build record's writer has committed the rows queued
+to it (at most three commits, each waiting at most 5 s for SQLite's
+lock, its sync unbounded; the service manager's stop timeout bounds the
+rest, and the activated socket listens meanwhile), and the replacement
+reconstructs its state from the edges and what it learned from the
+record. Workers re-register and announce the dedupe keys of builds
 they still hold (running, or finished but undelivered); attach clients
 reconnect and resubmit the identical request, whose deterministic
 dedupe key routes it back to the worker holding the build, which
@@ -198,9 +252,79 @@ session died; the attached client sees a pause, not an error. A full
 stop behaves the same way: builds keep running, and their results
 wait on disk until a worker starts again (or expire undelivered).
 
+## CPU arbitration
+
+The worker's CPU arbiter (`worker/arbiter.rs`) has no setting: it is
+on wherever it can run (below), and no option turns it off. While the
+oldest parallel build (by its start, persisted with it, so the same
+after a worker restart; ties by key) keeps every CPU busy, the other
+parallel builds are frozen (`cgroup.freeze`). A thread samples every
+build that has a cgroup each 200 ms (`SAMPLE_EVERY`): its threads in
+state R, from /proc.
+
+When a follower is frozen is the arbiter's rule, not a bound
+(`Policy::step` in `worker/arbiter/policy.rs`). A build is parallel
+once the mean of its runnable threads over its last `WINDOW` samples
+(5, one second) reaches `PARALLEL_AT` (4, whatever the CPU count),
+serial once it falls to `SERIAL_AT` (2), and keeps its phase in
+between; the leader keeps every CPU busy at a sample at which it is not
+frozen and its runnable threads are at least the worker's CPUs. Nothing
+is frozen until the same leader has kept every CPU busy at every sample
+for `SATURATED_FOR` (5 s), nor within `REFREEZE_AFTER` (5 s) of a thaw,
+nor at a sample that thaws a build. Then each other build that may be
+frozen is, if its mean has stayed at least `PARALLEL_AT` at every
+sample at which it ran for `SATURATED_FOR`: one burst freezes nothing,
+and a follower whose mean dips below `PARALLEL_AT` starts that count
+again. So a follower is frozen no sooner than `SATURATED_FOR` after
+both the leader's saturation and its own sustained parallel demand
+began, and the rule sets no time by which it must be: how late depends
+on when the two began, on the samples (`SAMPLE_EVERY` apart) and on the
+host's load. The worker can still refuse
+a freeze the rule asks for: when what the frozen builds would pin
+together does not fit the memory rule below, or when its cgroup.freeze
+cannot be written or the freeze is not reached within `FREEZE_TIMEOUT`
+(5 s), after either of which that build is never frozen again.
+
+A frozen build is thawed at the first sample at which the leader leaves
+a CPU spare or has ended, when the memory rule needs the room, when its
+lease ends, or when the freeze is not reached; nothing bounds how long
+it may stay frozen otherwise. Builds stay frozen only while what they
+pin together (each its memory.current less its page cache; swap is no
+room) fits each capped cgroup's headroom and the host's MemAvailable
+(`worker/arbiter/memory.rs`).
+
+The worker freezes and thaws a build only through the write-only handle
+on its cgroup.freeze that the build's agent sends with the lease; the
+file stays the agent's, so neither the worker nor any build can open it
+to write. No freeze outlives the worker that made it: the agent thaws
+its build when the lease's connection ends, however the worker ended;
+the worker unit's ExecStopPost thaws every frozen build cgroup of its
+agents as root once the worker has exited; and a worker thaws, through
+its handle, a build it adopts and finds frozen. Should the sampling
+thread end, it thaws every build that has a handle and the arbiter is
+off for the rest of that worker's life. None of these thaws asks who
+froze the build: they also undo an operator's own freeze of a build's
+cgroup. A freeze of the agent's unit is left alone by all of them.
+
+Nothing is frozen on a kernel that does not count a cgroup's frozen
+time (`frozen_usec`, before Linux 6.18; the worker says so at start),
+where builds have no cgroup of their own or the agent sends no handle,
+on macOS, or with `max-jobs = 1`.
+
+The seven constants named above are constants in the source, not
+settings, and none comes from a measurement. Measured on synthetic
+workloads, an earlier form without a bound on frozen time finished
+builds 7.1-8.2% earlier on average and the oldest 33-34% earlier; a
+form with a bound (since dropped), re-measured on other workloads,
+showed no mean gain and the oldest 18-21% earlier, and a later run of
+it on a 4-vCPU mix of small builds found no measurable benefit, a
+harness that could not test oversubscription. The form here was not
+measured as it stands.
+
 ## Known limitations (MVP)
 
-* Workers run up to `max-jobs` concurrent builds over one session.
+* Workers run up to `max-jobs` concurrent builds over one session; a
+  build the arbiter has frozen holds its slot without running.
 * The hub's tmp-dir tar and the worker's unpack walk their trees
   through directory fds with O_NOFOLLOW, but output packing (our NAR
   serializer) and unpacking (harmonia-file-nar) resolve paths. Output
@@ -217,6 +341,34 @@ wait on disk until a worker starts again (or expire undelivered).
   all gone is killed only after a grace period, and an abandoned
   queued job is dropped when a worker would have picked it up, not
   immediately.
+* A build's timeout and max-silent-time count the time it runs: the
+  time its cgroup was frozen (`frozen_usec` in `cgroup.stat.local`,
+  Linux 6.18 or later; zero where there is no such count) is left
+  out. The arbiter freezes builds (CPU arbitration, above); one
+  frozen from outside and never thawed is ended by neither limit
+  while its worker runs.
+* With no bound on frozen time, a follower waits on the parallel
+  builds older than it. A leader that hangs while spinning on every
+  CPU holds every younger parallel build on its worker frozen until
+  a limit of its own ends it: its running-time timeout
+  (`build-timeout-secs`, 24 h by default, or its client's lesser one)
+  or, where one is set, its max-silent-time if it writes no log or the
+  worker's max-log-size if it writes too much (both off by default).
+  The next oldest then leads. A build started later never leads over
+  an older parallel one, so the wait can reach that timeout once for
+  each older parallel build, and nothing but these limits bounds it.
+* A freeze still counts against wall-clock timers the worker does not
+  own. A build's own (test drivers, watchdogs): one whose tests time
+  out by the wall clock fails if it is frozen longer than their slack.
+  A frozen fixed-output build's connections: the remote side's send or
+  idle timeout. A Nix client's `timeout` and `max-silent-time` where
+  Nix is not patched to leave them to the external builder: such a
+  client counts both by the wall clock, and a frozen build writes no
+  log, so its max-silent-time can end the attach during a freeze, and
+  the build is then killed after the grace period.
+* The frozen builds' memory rule is a margin, not a bound: a frozen
+  build keeps what it has, and a leader that grows faster than one
+  200 ms sample can still fill a capped slice.
 * Dedupe attaches duplicates to the first attempt, so a transient
   failure propagates to all attached submitters (same as Buck2's RE
   dedupe behaviour).

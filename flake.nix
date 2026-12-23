@@ -138,6 +138,14 @@
             }
           );
 
+          nixos-test-history = pkgs.testers.runNixOSTest (
+            import ./nix/test.nix {
+              tribuchet = self.packages.x86_64-linux.default;
+              nixosModule = self.nixosModules.default;
+              phase = "history";
+            }
+          );
+
           nixos-test-lifecycle = pkgs.testers.runNixOSTest (
             import ./nix/test.nix {
               tribuchet = self.packages.x86_64-linux.default;
