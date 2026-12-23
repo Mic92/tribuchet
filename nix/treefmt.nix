@@ -1,33 +1,70 @@
 { pkgs, ... }:
 {
-  projectRootFile = "flake.nix";
-
-  programs.rustfmt.enable = true;
-  programs.nixfmt.enable = true;
-  programs.ruff-format.enable = true;
-  programs.ruff-check.enable = true;
-  programs.actionlint.enable = true;
-  programs.shellcheck.enable = true;
-
-  settings.formatter.max-lines = {
-    command = "${pkgs.runtimeShell}";
-    options = [ "${./max-lines.sh}" ];
-    includes = [
-      "*.rs"
-      "*.nix"
-    ];
-  };
-
-  settings.formatter.ast-grep = {
-    command = "${pkgs.ast-grep}/bin/ast-grep";
-    options = [ "scan" ];
-    includes = [ "*.rs" ];
-  };
-
-  settings.global.excludes = [
-    "*.lock"
-    "*.patch"
-    "target/*"
-    "result/*"
+  runtimeInputs = [
+    pkgs.actionlint
+    pkgs.ast-grep
+    pkgs.nixfmt
+    pkgs.ruff
+    pkgs.rustfmt
+    pkgs.shellcheck
   ];
+  settings = {
+    excludes = [
+      "target/*"
+      "result/*"
+    ];
+    formatter = {
+      actionlint = {
+        command = "actionlint";
+        includes = [
+          ".github/workflows/*.yml"
+          ".github/workflows/*.yaml"
+        ];
+      };
+      ast-grep = {
+        command = "ast-grep";
+        options = [ "scan" ];
+        includes = [ "*.rs" ];
+      };
+      max-lines = {
+        command = pkgs.runtimeShell;
+        options = [ "${./max-lines.sh}" ];
+        includes = [
+          "*.rs"
+          "*.nix"
+        ];
+      };
+      nixfmt = {
+        command = "nixfmt";
+        includes = [ "*.nix" ];
+      };
+      ruff-check = {
+        command = "ruff";
+        options = [
+          "check"
+          "--fix"
+        ];
+        includes = [ "*.py" ];
+      };
+      ruff-format = {
+        command = "ruff";
+        options = [ "format" ];
+        includes = [ "*.py" ];
+      };
+      rustfmt = {
+        command = "rustfmt";
+        options = [
+          "--config"
+          "skip_children=true"
+          "--edition"
+          "2024"
+        ];
+        includes = [ "*.rs" ];
+      };
+      shellcheck = {
+        command = "shellcheck";
+        includes = [ "*.sh" ];
+      };
+    };
+  };
 }
