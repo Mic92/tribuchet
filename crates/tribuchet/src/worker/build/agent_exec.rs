@@ -39,13 +39,25 @@ impl ActiveBuild {
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Duration,
     ) -> Result<FinishedBuild> {
+        // Network only in a network of its own, which a macOS worker has
+        // none of, reused outputs or not; Linux refuses in sandbox::prepare
+        // and reuses no outputs.
+        #[cfg(target_os = "macos")]
+        let reuse = sandbox::reused(
+            &self.assignment,
+            &self.dir.join("top/build"),
+            self.ctx.fod_isolation,
+            self.reuse_outputs,
+        )?;
+        #[cfg(target_os = "linux")]
+        let reuse = self.reuse_outputs;
         #[cfg(target_os = "macos")]
         if requires_uid_range(&self.assignment) {
             return Err(err_msg(
                 "the uid-range feature is only supported on Linux workers",
             ));
         }
-        if self.reuse_outputs {
+        if reuse {
             return Ok(self.finish_reused());
         }
         let socket =
@@ -99,12 +111,7 @@ impl ActiveBuild {
         #[cfg(target_os = "macos")]
         let (profile, sandbox_json, spec) = (
             if self.ctx.sandbox {
-                agents::seatbelt_profile(
-                    &outputs,
-                    &self.ctx.secret_paths,
-                    a.fixed_output,
-                    a.local_networking,
-                )?
+                agents::seatbelt_profile(&outputs, &self.ctx.secret_paths, a.local_networking)?
             } else {
                 String::new()
             },

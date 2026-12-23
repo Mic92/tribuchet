@@ -14,7 +14,7 @@
 
   nodes = {
     hub =
-      { pkgs, ... }:
+      { nodes, pkgs, ... }:
       {
         environment.systemPackages = [ tribuchet ];
         networking.firewall.allowedTCPPorts = [ 7437 ];
@@ -33,6 +33,12 @@
             bash = "${pkgs.bash}";
             # containers give the agents no delegated cgroup
             checkCgroup = false;
+          }
+        '';
+        environment.etc."tt/fod.nix".text = ''
+          import ${./tests/fod.nix} {
+            bash = "${pkgs.bash}";
+            hubIp = "${nodes.hub.networking.primaryIPAddress}";
           }
         '';
 
@@ -120,5 +126,28 @@
 
     with subtest("single-uid build"):
         hub.succeed("nix-build /etc/tt/singleuid.nix --no-out-link")
+
+    # podman gives the container no /dev/net/tun: the worker gives a build
+    # with network no network of its own, so it advertises no
+    # `tribuchet-network`. No worker serves one, so the hub declines it to
+    # the client's Nix as it declines any build no worker serves; the
+    # worker, which would refuse it, never sees it.
+    with subtest("a build with network is not sent to a worker without network"):
+        worker.succeed(
+            "j=$(journalctl -u podman-worker) && grep 'resolved sandbox defaults' <<<\"$j\" | grep -q 'fod_isolation=false'"
+        )
+        hub.succeed(
+            "systemd-run --unit=fod -p StandardOutput=append:/root/fod.log"
+            " -p StandardError=append:/root/fod.log nix-build /etc/tt/fod.nix --no-out-link"
+        )
+        hub.wait_until_succeeds("! systemctl is-active --quiet fod", timeout=120)
+        # The journals read whole first, so that neither SIGPIPE nor
+        # journalctl failing passes a check.
+        worker.succeed(
+            "j=$(journalctl -u podman-worker) && ! grep -q 'refusing a build with network' <<<\"$j\""
+        )
+        hub.succeed(
+            "j=$(journalctl -u tribuchet-hub) && grep -q 'no capable worker; declining' <<<\"$j\""
+        )
   '';
 }
