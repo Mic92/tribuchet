@@ -20,11 +20,16 @@ use crate::fsutil::io_ctx;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/clientless.rs"]
+pub(super) mod clientless;
+#[path = "state/demand.rs"]
+mod demand;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
 
+use demand::may_take;
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
 
@@ -103,6 +108,7 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    pub(super) clientless: clientless::Clientless,
 }
 
 #[derive(Clone)]
@@ -188,6 +194,7 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            clientless: clientless::Clientless::default(),
         }
     }
 
@@ -270,13 +277,9 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
                 let pos = queue
                     .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                    .position(|j| may_take(caps, &held, worker, j))?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it

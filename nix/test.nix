@@ -4,13 +4,29 @@
 {
   tribuchet,
   nixosModule,
-  # "builds", "nspawn" or "lifecycle": independent derivations
+  # "builds", "nspawn", "lifecycle", or one whose tests are
+  # crates/tribuchet/tests/e2e/PHASE.rs: independent derivations
   # instead of one long serial run, and only nspawn seeds the ~900 MB
   # container closure into the VM stores.
   phase,
 }:
 { pkgs, lib, ... }:
 let
+  upstreamPhase = lib.elem phase [
+    "builds"
+    "nspawn"
+    "lifecycle"
+  ];
+  # A phase whose filter matches no test fails before any VM boots,
+  # instead of passing with "0 passed".
+  listed = lib.optionalString (!upstreamPhase) ''
+    import subprocess
+    listed = subprocess.run(
+        ["${tribuchet.e2eTests}/bin/tribuchet-e2e", "${phase}::", "--list"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert ": test\n" in listed, "no e2e test matches ${phase}::"
+  '';
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
@@ -166,7 +182,21 @@ in
           import ${./tests/reload.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/cancel.nix".text = ''
-          import ${./tests/cancel.nix} { bash = "${pkgs.bash}"; }
+          import ${./tests/cancel.nix} {
+            bash = "${pkgs.bash}";
+            name = "cancel";
+            seconds = 60;
+          }
+        '';
+        environment.etc."tt/kept.nix".text = ''
+          import ${./tests/cancel.nix} {
+            bash = "${pkgs.bash}";
+            name = "kept";
+            seconds = 150;
+          }
+        '';
+        environment.etc."tt/fill.nix".text = ''
+          import ${./tests/fill.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/stop.nix".text = ''
           import ${./tests/stop.nix} { bash = "${pkgs.bash}"; }
@@ -285,6 +315,7 @@ in
   };
 
   testScript = ''
+    ${listed}
     start_all()
     hub.wait_for_unit("multi-user.target")
     worker.wait_for_unit("multi-user.target")
@@ -354,6 +385,13 @@ in
     with subtest("NixOS container build"):
         subprocess.run(
             [e2e, "build_nspawn", "--nocapture"],
+            env=e2e_env, check=True,
+        )
+  ''
+  + lib.optionalString (!upstreamPhase) ''
+    with subtest("${phase}"):
+        subprocess.run(
+            [e2e, "${phase}::", "--nocapture", "--test-threads=1"],
             env=e2e_env, check=True,
         )
   ''
