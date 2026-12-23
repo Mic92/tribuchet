@@ -21,7 +21,11 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
+mod arbiter;
+mod frozen;
 mod harness;
+mod history;
+mod limits;
 
 use std::time::Instant;
 
@@ -361,6 +365,18 @@ fn lifecycle() {
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
 
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
+
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
     let out = succeed(
@@ -371,6 +387,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");
