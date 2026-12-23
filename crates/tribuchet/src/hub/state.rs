@@ -3,30 +3,37 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic;
+use std::sync::{Arc, Mutex as StdMutex, atomic};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::losses::Loss;
 use super::metrics::Metrics;
+use super::placement::{Rooms, Scan, Used};
+use super::producer;
+use super::record::Record;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
+use super::runs::Runs;
+use super::submit::resumes;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
-
+use crate::fsutil::write_atomic;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[cfg(test)]
+#[path = "state/caps_tests.rs"]
+mod caps_tests;
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/listed.rs"]
+mod listed;
 #[path = "state/replay.rs"]
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -46,14 +53,18 @@ pub(super) struct Job {
     /// The client's zstd-packed build tmp dir, buffered so redispatch can
     /// resend it without another round-trip to the client.
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
-    /// requiredSystemFeatures; only workers advertising them get the job.
+    /// requiredSystemFeatures, and CLIENT_LIMITS for a client's limit;
+    /// only workers advertising them get the job.
     pub(super) features: Vec<String>,
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Losses of a started run, losses in transport, each capped so a
+    /// crash-looping build cannot bounce forever, and the loss the next
+    /// dispatch settles (hub/losses.rs).
     pub(super) attempts: u32,
+    pub(super) transport_losses: u32,
+    pub(super) loss: Option<Loss>,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
 }
@@ -79,11 +90,21 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// What each connected session may still take, for the others' scans.
+    pub(super) rooms: Rooms,
+    /// What finished builds used, by name, and their record.
+    pub(super) used: Used,
+    pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,
+    /// worker id -> its declared build timeout; None: it sets no limit
+    pub(super) build_timeouts: StdMutex<HashMap<u64, Option<Duration>>>,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
     pub(super) worker_grace: Duration,
@@ -94,6 +115,8 @@ pub(super) struct HubState {
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker id -> heartbeats it sent, and the keys the last one listed
+    pub(super) listed: StdMutex<HashMap<u64, (u64, HashSet<String>)>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -103,6 +126,8 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// Numbers each dispatch's run.
+    pub(super) runs: Runs,
 }
 
 #[derive(Clone)]
@@ -142,16 +167,6 @@ fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String
     out
 }
 
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
-}
-
 impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
@@ -174,20 +189,27 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
+            rooms: Rooms::default(),
+            used: Used::default(),
+            record: Record::default(),
             next_worker_id: atomic::AtomicU64::default(),
+            build_timeouts: StdMutex::default(),
             worker_grace,
             started_at: Instant::now(),
             departed: StdMutex::default(),
             held: StdMutex::default(),
+            listed: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            runs: Runs::default(),
         }
     }
 
@@ -270,32 +292,58 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
+                let limits = self.build_timeouts.lock().unwrap();
+                let (own, now) = (held.get(&worker), Instant::now());
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &limits, now);
+                let all = self.worker_caps.lock().unwrap();
+                // A key is left to a holder that may be handed the job.
+                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
+                let elsewhere = |j: &Job| {
                     held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
+                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
                 };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
-                queue.remove(pos)?
+                let pos = queue.iter().position(|j| {
+                    caps.serves(&j.req.system, &j.features) && !elsewhere(j) && scan.keeps(j)
+                })?;
+                let job = queue.remove(pos)?;
+                // Its key's hold begins here, under the queue's lock, until
+                // the session routes it (Router::register).
+                self.taking(worker, Used::key(&job.req));
+                job
             };
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
+                // A fresh take of a relayed producer: no fresh run.
+                let Some(job) = producer::lost_relayed(self, job, "taken afresh").await else {
+                    // No session routes it: its key's hold ends here.
+                    self.taking(worker, None);
+                    continue;
+                };
                 return Some(job);
             }
+            self.taking(worker, None);
             tracing::info!(id = job.id, "dropping queued build: no client attached");
             self.finish(&job).await;
         }
     }
 
-    /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
-    pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
+    /// The key of the build session `worker` is taking (Scan::keeps).
+    fn taking(&self, worker: u64, key: Option<String>) {
+        if let Some(room) = self.rooms.lock().unwrap().get(&worker) {
+            *room.router.taking.lock().unwrap() = key;
+        }
+    }
+
+    /// Take a queued job `worker` can resume and `caps` may be handed,
+    /// regardless of its capacity. Each held key is honoured once.
+    pub(super) async fn take_job_by_key(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
         let mut held = self.held.lock().unwrap();
         let keys = held.get_mut(&worker)?;
-        let pos = queue.iter().position(|j| keys.contains(&j.key))?;
+        let pos = queue
+            .iter()
+            .position(|j| keys.contains(&j.key) && resumes(caps, j))?;
         let job = queue.remove(pos)?;
         keys.remove(&job.key);
         Some(job)
@@ -303,9 +351,10 @@ impl HubState {
 
     /// Put a job back in the queue after its worker session died,
     /// telling attach clients to drop any half-streamed output NARs
-    /// (the next attempt re-streams them from the start).
+    /// (the next attempt re-streams them from the start). A producer's
+    /// run is current no more.
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
+        job.replay.run_lost();
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -376,214 +425,5 @@ impl HubState {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl HubState {
-        pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
-            let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-            let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
-            Self::new(worker_grace, None, Arc::new(cache))
-        }
-    }
-
-    fn queued(system: &str, replay: Arc<Replay>) -> Job {
-        Job {
-            id: "j1".into(),
-            key: "k1".into(),
-            req: BuildRequest {
-                system: system.into(),
-                ..Default::default()
-            },
-            tmp_dir_pack: Arc::new(Vec::new()),
-            features: vec![],
-            replay,
-            listing: StdMutex::default(),
-            attempts: 0,
-            queued_at: Instant::now(),
-        }
-    }
-
-    #[tokio::test]
-    async fn queued_job_survives_worker_restart_within_grace() {
-        let mut state = Arc::new(HubState::for_test(Duration::from_secs(30)));
-        Arc::get_mut(&mut state).unwrap().started_at =
-            Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-        let replay = Arc::new(Replay::default());
-        let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
-        state.record_departed(caps("x86_64-linux", &[]));
-        state.fail_unservable().await;
-        assert_eq!(state.queue.lock().await.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn take_job_leaves_held_keys_to_their_holder() {
-        let state = HubState::for_test(Duration::ZERO);
-        let replay = Arc::new(Replay::default());
-        let _rx = replay.subscribe().await;
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay));
-        state
-            .held
-            .lock()
-            .unwrap()
-            .insert(7, ["k1".to_string()].into());
-        let c = caps("x86_64-linux", &[]);
-        assert!(state.take_job(&c, 8).await.is_none());
-        assert!(state.take_job(&c, 7).await.is_some());
-    }
-
-    #[tokio::test]
-    async fn queued_job_fails_when_last_capable_worker_leaves() {
-        let state = Arc::new(HubState::for_test(Duration::ZERO));
-        let replay = Arc::new(Replay::default());
-        state
-            .queue
-            .lock()
-            .await
-            .push_back(queued("x86_64-linux", replay.clone()));
-        state.fail_unservable().await;
-        assert!(state.queue.lock().await.is_empty());
-        let mut rx = replay.subscribe().await;
-        match rx.recv().await {
-            Some(Ok(AttachEvent {
-                event: Some(attach_event::Event::Error(e)),
-            })) => assert!(e.contains("no connected worker"), "{e}"),
-            other => panic!("expected error event, got {other:?}"),
-        }
-    }
-
-    fn caps(system: &str, features: &[&str]) -> WorkerCaps {
-        WorkerCaps {
-            name: "w".into(),
-            connected_at: Instant::now(),
-            systems: [(
-                system.to_owned(),
-                features.iter().map(|f| (*f).to_owned()).collect(),
-            )]
-            .into(),
-            max_jobs: 1,
-        }
-    }
-
-    #[test]
-    fn startup_window_awaits_then_unseen_platform_declines() {
-        // Within the startup window any platform is awaited (workers
-        // have not re-registered yet); once it lapses a never-seen
-        // platform with no departed worker declines at once.
-        let within = HubState::for_test(Duration::from_secs(30));
-        assert!(within.expected_deadline("aarch64-linux", &[]).is_some());
-        let lapsed = HubState::for_test(Duration::ZERO);
-        assert!(lapsed.expected_deadline("aarch64-linux", &[]).is_none());
-    }
-
-    #[test]
-    fn departed_worker_keeps_its_platform_expected() {
-        // Past the startup window but inside the reconnect window.
-        let mut state = HubState::for_test(Duration::from_secs(30));
-        state.started_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-        state.record_departed(caps("x86_64-linux", &["kvm"]));
-        let kvm = vec!["kvm".to_owned()];
-        let kvm_bp = vec!["kvm".to_owned(), "big-parallel".to_owned()];
-        // The exact platform it served is still awaited.
-        assert!(state.expected_deadline("x86_64-linux", &kvm).is_some());
-        // A feature it never offered, or another system, is not.
-        assert!(state.expected_deadline("x86_64-linux", &kvm_bp).is_none());
-        assert!(state.expected_deadline("aarch64-linux", &[]).is_none());
-    }
-
-    #[test]
-    fn nix_config_union_systems_and_capped_oversubscribed_jobs() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: "/nix/store/attach".into(),
-            oversubscribe_percent: 200,
-            max_jobs_cap: 256,
-        };
-        let mut workers = HashMap::new();
-        workers.insert(1, {
-            let mut c = caps("x86_64-linux", &[]);
-            c.max_jobs = 100;
-            c
-        });
-        workers.insert(2, {
-            let mut c = caps("aarch64-linux", &[]);
-            c.max_jobs = 50;
-            c
-        });
-        let out = render_nix_config(&workers, &cfg);
-        assert!(
-            out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
-            "{out}"
-        );
-        assert!(out.contains(r#""program":"/nix/store/attach""#), "{out}");
-        // (100 + 50) * 2 = 300, clamped to the cap.
-        assert!(out.contains("max-jobs = 256\n"), "{out}");
-    }
-
-    #[test]
-    fn nix_config_json_escapes_peer_supplied_systems() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: r"/nix/store/at\tach".into(),
-            oversubscribe_percent: 100,
-            max_jobs_cap: 1,
-        };
-        let mut workers = HashMap::new();
-        workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-        let out = render_nix_config(&workers, &cfg);
-        let json = out
-            .strip_prefix("external-builders = ")
-            .and_then(|s| s.lines().next())
-            .unwrap();
-        // Nix parses this as JSON; must be valid regardless of what a
-        // worker registered or how the attach path is spelled.
-        let v: serde_json::Value = serde_json::from_str(json).unwrap();
-        assert_eq!(v[0]["systems"][0], "x86_64-linux\u{2028}\"");
-        assert_eq!(v[0]["program"], r"/nix/store/at\tach");
-    }
-
-    #[test]
-    fn nix_config_without_workers_omits_max_jobs() {
-        let cfg = NixConfig {
-            path: "/run/x".into(),
-            attach_program: "/nix/store/attach".into(),
-            oversubscribe_percent: 200,
-            max_jobs_cap: 256,
-        };
-        let out = render_nix_config(&HashMap::new(), &cfg);
-        assert!(out.contains(r#""systems":[]"#), "{out}");
-        // No worker -> leave max-jobs to the base nix.conf default so a
-        // local fallback build is not run at the offload capacity.
-        assert!(!out.contains("max-jobs"), "{out}");
-    }
-
-    #[test]
-    fn worker_caps_feature_matching() {
-        let caps = WorkerCaps {
-            name: "w1".into(),
-            connected_at: Instant::now(),
-            systems: [
-                ("x86_64-linux".to_owned(), ["kvm".to_owned()].into()),
-                ("aarch64-linux".to_owned(), [].into()),
-            ]
-            .into(),
-            max_jobs: 1,
-        };
-        assert!(caps.serves("x86_64-linux", &[]));
-        assert!(caps.serves("x86_64-linux", &["kvm".into()]));
-        assert!(!caps.serves("x86_64-linux", &["kvm".into(), "uid-range".into()]));
-        assert!(caps.serves("aarch64-linux", &[]));
-        // emulated system must not inherit the host's kvm
-        assert!(!caps.serves("aarch64-linux", &["kvm".into()]));
-        assert!(!caps.serves("i686-linux", &[]));
-    }
-}
+#[path = "state/tests.rs"]
+mod tests;
