@@ -10,10 +10,10 @@ failing, keeping the already-held output locks. Foreign-system builds,
 which cannot run locally, still fail as before.
 
 diff --git a/src/libstore/build/derivation-building-goal.cc b/src/libstore/build/derivation-building-goal.cc
-index 81612b4db..295f98625 100644
+index c0fc8cc..127e12f 100644
 --- a/src/libstore/build/derivation-building-goal.cc
 +++ b/src/libstore/build/derivation-building-goal.cc
-@@ -22,6 +22,9 @@
+@@ -27,6 +27,9 @@
  #include <sys/types.h>
  #include <fcntl.h>
  #include <unistd.h>
@@ -23,14 +23,14 @@ index 81612b4db..295f98625 100644
  
  #include <nlohmann/json.hpp>
  
-@@ -1052,6 +1055,30 @@ Goal::Co DerivationBuildingGoal::buildLocally(
-         builtOutputs = builder->unprepareBuild();
-     } catch (BuilderFailureError & e) {
+@@ -1086,6 +1089,26 @@ Goal::Co<DerivationBuildingGoal::LocalBuildOutcome> DerivationBuildingGoal::buil
+     if (!statusOk(status)) {
+         builder->cleanupBuild(false);
          builder.reset();
 +
 +        /* External builder declined; build locally if this host can. */
-+        if (localBuildCap.externalBuilder && WIFEXITED(e.builderStatus)
-+            && WEXITSTATUS(e.builderStatus) == externalBuilderDeclinedExitCode) {
++        if (localBuildCap.externalBuilder && WIFEXITED(status)
++            && WEXITSTATUS(status) == externalBuilderDeclinedExitCode) {
 +            bool platformOk = drv->platform == settings.thisSystem.get()
 +                              || settings.extraPlatforms.get().count(drv->platform) || drv->isBuiltin();
 +            auto required = drvOptions.getRequiredSystemFeatures(*drv);
@@ -42,23 +42,19 @@ index 81612b4db..295f98625 100644
 +                    "external builder declined '%s'; falling back to a local build",
 +                    worker.store.printStorePath(drvPath));
 +                localBuildCap.externalBuilder = nullptr;
-+                co_return buildLocally(
-+                    std::move(localBuildCap),
-+                    std::move(inputPaths),
-+                    std::move(initialOutputs),
-+                    std::move(drvOptions),
-+                    std::move(outputLocks));
++                co_return co_await buildLocally(
++                    std::move(localBuildCap), inputPaths, initialOutputs, drvOptions, std::move(outputLocks));
 +            }
 +        }
 +
          outputLocks.unlock();
-         co_return doneFailure(fixupBuilderFailureErrorMessage(std::move(e), *buildLog));
-     } catch (BuildError & e) {
+         co_return fixupBuilderFailureErrorMessage(
+             {
 diff --git a/src/libstore/include/nix/store/build/derivation-builder.hh b/src/libstore/include/nix/store/build/derivation-builder.hh
-index ea2e46445..fef384da0 100644
+index eedfc0c..2e3b268 100644
 --- a/src/libstore/include/nix/store/build/derivation-builder.hh
 +++ b/src/libstore/include/nix/store/build/derivation-builder.hh
-@@ -27,6 +27,13 @@ void rethrowExceptionAsError();
+@@ -29,6 +29,13 @@ void rethrowExceptionAsError();
   */
  void handleChildException(bool sendException);
  
