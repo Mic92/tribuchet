@@ -423,6 +423,7 @@ mod chunks;
 mod claims;
 #[path = "build/validate.rs"]
 mod validate;
+pub(super) use agent_exec::orphan_cleanup_time;
 pub(super) use validate::validate_assignment;
 #[path = "build/import_pool.rs"]
 mod import_pool;

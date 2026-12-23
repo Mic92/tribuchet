@@ -215,11 +215,13 @@ in
         EnvironmentVariables.RUST_LOG = "info";
         # staging chunk cache; the rootless hub has no usable HOME
         EnvironmentVariables.XDG_CACHE_HOME = "/var/lib/tribuchet/hub/cache";
+        # the known workers (state: the only copy)
+        EnvironmentVariables.XDG_STATE_HOME = "/var/lib/tribuchet/hub/state";
       };
       system.activationScripts.preActivation.text = ''
         mkdir -p ${attachDir}
-        mkdir -p /var/lib/tribuchet/hub/cache
-        chown ${toString cfg.uid} /var/lib/tribuchet/hub/cache
+        mkdir -p /var/lib/tribuchet/hub/cache /var/lib/tribuchet/hub/state
+        chown ${toString cfg.uid} /var/lib/tribuchet/hub/cache /var/lib/tribuchet/hub/state
         chown root:${toString nixbldGid} ${attachDir}
         chmod 0750 ${attachDir}
         touch ${lib.escapeShellArg (toString hub.logFile)}
