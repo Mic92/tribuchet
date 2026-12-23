@@ -21,6 +21,12 @@ pub const DECLINE_EXIT_CODE: i32 = 222;
 /// up the peer and fill its disk.
 pub const MAX_NAR_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+/// The feature of a worker that gives a build with network a network of
+/// its own, which every such build requires. Not a Nix system feature:
+/// the hub adds it to a fixed-output build's required features, and the
+/// prefix keeps it apart from those a derivation names for itself.
+pub const NETWORK: &str = "tribuchet-network";
+
 /// Cap on input re-request rounds per build, enforced by both ends;
 /// the missing set shrinks each round, so a hub that cannot deliver
 /// fails the build instead of looping.
