@@ -1,22 +1,29 @@
 //! Per-job protocol with a worker: input staging, output relay and verification.
 
+pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
+pub(super) use daemon::{ANSWER as DAEMON_ANSWER, Evidence as DaemonEvidence};
 use outputs::{deliver_outputs, parse_extras, verify_set};
+use staging::Staging;
 pub(super) use staging::WorkerSession;
-use staging::{Staging, stream_tmp_dir};
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tonic::Status;
 
+use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
+use super::record::Of;
 use super::state::{HubState, Job, Replay};
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
     worker_message,
@@ -36,19 +43,75 @@ pub(super) async fn send(
         .map_err(|_| err_msg("worker connection lost"))
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// What the abandonment check keeps between its ticks.
+#[derive(Default)]
+struct Watch {
+    abandoned_since: Option<Instant>,
+    cancel_sent: bool,
+    /// The worker's heartbeats when it said it holds the build already.
+    resumed_after: Option<u64>,
+}
+
+impl Watch {
+    /// One abandonment check of `job` on worker session `session`: an
+    /// `Err` once the worker no longer lists the build it resumed, and the
+    /// build cancelled once no attach client listened for CANCEL_GRACE.
+    async fn tick(
+        &mut self,
+        state: &HubState,
+        job: &Job,
+        session: u64,
+        out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    ) -> Result<(), Box<Error>> {
+        let unlisted = |n| state.unlisted(session, &job.key, n);
+        if self.resumed_after.is_some_and(unlisted) {
+            tracing::warn!(
+                id = job.id,
+                "the worker no longer lists the build it resumed"
+            );
+            return Err(Box::new(Error::Unlisted));
+        }
+        if self.cancel_sent {
+            return Ok(());
+        }
+        if job.replay.has_subscribers().await {
+            self.abandoned_since = None;
+            return Ok(());
+        }
+        let since = self.abandoned_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > CANCEL_GRACE {
+            tracing::info!(id = job.id, "no attach client left; cancelling build");
+            job.unlist();
+            send(
+                out_tx,
+                hub_message::Msg::Cancel(CancelBuild {
+                    build_id: job.id.clone(),
+                    dedupe_key: job.key.clone(),
+                }),
+            )
+            .await?;
+            self.cancel_sent = true;
+        }
+        Ok(())
+    }
+}
+
+/// Drive one dispatched build to its verdict on worker session `session`.
+/// A failed build is not an `Err`. `dispatch` gets what the worker said
+/// of the build's run, which settles a loss of the session (hub/losses.rs).
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-    mut in_rx: mpsc::Receiver<worker_message::Msg>,
+    session: u64,
+    mut in_rx: Inbox,
     sess: Arc<WorkerSession>,
-    dispatched: &mut bool,
+    dispatch: &mut Dispatch,
 ) -> Result<()> {
     let req = &job.req;
-    let mut staging = Staging::new(state, job, &sess);
+    let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
-    *dispatched = true;
+    dispatch.sent = true;
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -65,14 +128,14 @@ pub(super) async fn run_job(
             inputs,
             required_features: job.features.clone(),
             local_networking: req.local_networking,
+            timeout_secs: req.timeout_secs,
+            max_silent_secs: req.max_silent_secs,
+            run: Some(state.runs.next()),
         }),
     )
     .await?;
 
-    stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
-
-    let mut abandoned_since: Option<Instant> = None;
-    let mut cancel_sent = false;
+    let mut watch = Watch::default();
     // An interval, not a per-iteration sleep: a build that logs
     // continuously must not starve the abandonment check.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
@@ -80,42 +143,30 @@ pub(super) async fn run_job(
 
     loop {
         let m = tokio::select! {
-            r = staging.progress(out_tx), if staging.busy() => {
+            r = staging.progress(&sess.bulk.0), if staging.busy() => {
                 r?;
                 continue;
             }
-            _ = abandon_check.tick(), if !cancel_sent => {
-                if job.replay.has_subscribers().await {
-                    abandoned_since = None;
-                } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
-                    > CANCEL_GRACE
-                {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    job.unlist();
-                    send(
-                        out_tx,
-                        hub_message::Msg::Cancel(CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        }),
-                    )
-                    .await?;
-                    cancel_sent = true;
-                }
+            _ = abandon_check.tick() => {
+                watch.tick(state, job, session, out_tx).await.map_err(|e| *e)?;
                 continue;
             }
             m = recv(&mut in_rx) => m?,
         };
+        dispatch.heard(&m);
         match m {
             // The worker already holds this build (it survived a hub
-            // restart). Its result arrives like any other.
+            // restart). Its result arrives like any other. Its run may
+            // go on whatever happens to this session.
             worker_message::Msg::Resumed(_) => {
+                watch.resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
             }
+            worker_message::Msg::Started(_) => staging.summarize(),
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
+            worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -127,12 +178,17 @@ pub(super) async fn run_job(
                         cpu_usec = u.cpu_usec,
                         peak_memory_bytes = u.peak_memory_bytes,
                         oom_killed = u.oom_killed,
+                        frozen_ms = u.frozen_ms,
                         "build usage"
                     );
+                    let of = &Of::new(job);
+                    state.record.result(&state.used, req, res.exit_code, u, of);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;
                 }
+                // The run succeeded: a loss from here on is its delivery's.
+                dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
@@ -162,18 +218,26 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 
-/// The channel carries only this build's messages (route_loop filters);
-/// it closes when the worker disconnects or goes silent.
-pub(super) async fn recv(
-    in_rx: &mut mpsc::Receiver<worker_message::Msg>,
-) -> Result<worker_message::Msg> {
-    in_rx
-        .recv()
-        .await
-        .ok_or_else(|| err_msg("worker disconnected or went silent"))
+/// One build's messages from its worker (Router::route): its output
+/// chunks apart, so that none of its control waits behind them.
+pub(in crate::hub) struct Inbox {
+    pub(in crate::hub) ctl: mpsc::UnboundedReceiver<worker_message::Msg>,
+    pub(in crate::hub) bulk: mpsc::Receiver<worker_message::Msg>,
+}
+
+/// The build's next message, control first; an error once the worker
+/// disconnects or goes silent.
+pub(super) async fn recv(in_rx: &mut Inbox) -> Result<worker_message::Msg> {
+    tokio::select! {
+        biased;
+        Some(m) = in_rx.ctl.recv() => Ok(m),
+        Some(m) = in_rx.bulk.recv() => Ok(m),
+        else => Err(err_msg("worker disconnected or went silent")),
+    }
 }
 
 async fn finish_relay(
