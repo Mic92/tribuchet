@@ -14,6 +14,8 @@ use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
+use super::losses::Loss;
+use super::lost::{Lost, Residence};
 use super::metrics::Metrics;
 use crate::config::NixConfig;
 use crate::fsutil::io_ctx;
@@ -24,6 +26,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 mod inflight;
 #[path = "state/replay.rs"]
 mod replay;
+#[path = "state/take.rs"]
+mod take;
 
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::Replay;
@@ -51,11 +55,15 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Losses of a started run (hub/losses.rs): capped so a crash-looping
+    /// build cannot bounce forever.
     pub(super) attempts: u32,
+    /// Losses in transport (hub/losses.rs), with a cap of their own.
+    pub(super) transport_losses: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
+    /// The loss the next dispatch settles (hub/losses.rs).
+    pub(super) loss: Option<Loss>,
 }
 
 impl Job {
@@ -84,6 +92,8 @@ pub(super) struct HubState {
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
     pub(super) next_worker_id: atomic::AtomicU64,
+    /// worker id -> its declared build timeout; None: it sets no limit
+    pub(super) build_timeouts: StdMutex<HashMap<u64, Option<Duration>>>,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
     pub(super) worker_grace: Duration,
@@ -103,6 +113,10 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// Keys whose run ended with no known cause, until an outcome.
+    pub(super) lost: Lost,
+    /// What each session holds, for a lost key's run alone.
+    pub(super) residence: StdMutex<Residence>,
 }
 
 #[derive(Clone)]
@@ -180,6 +194,7 @@ impl HubState {
             ),
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
+            build_timeouts: StdMutex::default(),
             worker_grace,
             started_at: Instant::now(),
             departed: StdMutex::default(),
@@ -188,6 +203,8 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            lost: Lost::default(),
+            residence: StdMutex::default(),
         }
     }
 
@@ -265,30 +282,6 @@ impl HubState {
             .max()
     }
 
-    pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
-        loop {
-            let job = {
-                let mut queue = self.queue.lock().await;
-                let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
-                let pos = queue
-                    .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
-                queue.remove(pos)?
-            };
-            // Abandoned while queued (every attach client gone): drop it
-            // here, at the moment it would have occupied a build slot.
-            if job.replay.has_subscribers().await {
-                return Some(job);
-            }
-            tracing::info!(id = job.id, "dropping queued build: no client attached");
-            self.finish(&job).await;
-        }
-    }
-
     /// Take a queued job `worker` can resume, regardless of its
     /// capacity. Each held key is honoured once.
     pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
@@ -305,7 +298,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -400,7 +392,9 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
         }
     }
 
