@@ -34,16 +34,6 @@
       packages = forAllSystems (
         pkgs:
         {
-          # Nix patched to let external builders implement recursive-nix:
-          # the rejection in external-derivation-builder.cc is dropped,
-          # and a result.json sidecar populates addedPaths so the output
-          # reference scan sees inner-built paths. Off-tree because the
-          # change is not upstream; opt in via
-          # services.tribuchet-hub.externalBuilders.recursiveNix.
-          nix-recursive = pkgs.nixVersions.latest.appendPatches [
-            ./nix/patches/recursive-nix-external-builders.patch
-          ];
-
           default = pkgs.callPackage ./nix/package.nix {
             craneLib = crane.mkLib pkgs;
           };
@@ -196,6 +186,38 @@
                 }
               )
             );
+
+          # Evaluation-only check that the NixOS module hands farmPath to the
+          # hub's nix-config; no VM test runs the hub in dynamic mode.
+          nixos-module-farm-path =
+            let
+              eval = nixpkgs.lib.nixosSystem {
+                modules = [
+                  self.nixosModules.default
+                  {
+                    nixpkgs.hostPlatform = "x86_64-linux";
+                    boot.isContainer = true;
+                    system.stateVersion = nixpkgs.lib.trivial.release;
+                    services.tribuchet-hub = {
+                      enable = true;
+                      externalBuilders = {
+                        enable = true;
+                        dynamic = true;
+                        farmPath = "/run/tribuchet/farm.json";
+                      };
+                    };
+                  }
+                ];
+              };
+              got = eval.config.services.tribuchet-hub.settings.nix-config.farm-path or "none";
+            in
+            pkgs.runCommand "nixos-module-farm-path" { } ''
+              if [ ${nixpkgs.lib.escapeShellArg got} != /run/tribuchet/farm.json ]; then
+                echo "farm-path in the hub's nix-config: ${got}" >&2
+                exit 1
+              fi
+              touch $out
+            '';
         }
       );
 

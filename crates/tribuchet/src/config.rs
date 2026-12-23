@@ -89,8 +89,9 @@ pub struct HubConfig {
     pub tailscale_allowed_tags: Vec<String>,
     /// When set, the hub rewrites a nix.conf fragment (the
     /// external-builders and max-jobs settings) whenever the
-    /// connected-worker set changes, so a local nix-daemon offloads to
-    /// whatever systems are available right now.
+    /// known or the connected workers change, so a local nix-daemon
+    /// hands it the builds of every known worker's systems, even while
+    /// those workers are away.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.
@@ -114,6 +115,16 @@ pub fn default_chunk_cache_dir() -> PathBuf {
     base.join("tribuchet").join("chunks")
 }
 
+/// XDG_STATE_HOME/tribuchet/known-workers, with the usual ~/.local/state
+/// fallback: the workers the hub knows (state, not cache: the only copy).
+pub fn default_known_workers() -> PathBuf {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib"))
+        .join("tribuchet/known-workers")
+}
+
 /// A hub-maintained nix.conf fragment. A local nix.conf `include`s the
 /// path; a systemd path unit watching it restarts nix-daemon to apply
 /// changes (in-flight build children survive the restart).
@@ -135,6 +146,13 @@ pub struct NixConfig {
     /// to local execution.
     #[serde(default = "default_max_jobs_cap")]
     pub max_jobs_cap: u32,
+    /// When set, the hub also writes its known workers to this file as
+    /// machines, for a scheduler that places builds by their free slots:
+    /// per worker, the features it honors for each system, and its
+    /// max-jobs scaled by `oversubscribe_percent` (at least 1), 0 while
+    /// it is not connected.
+    #[serde(default)]
+    pub farm_path: Option<PathBuf>,
 }
 
 fn default_oversubscribe_percent() -> u32 {
@@ -218,9 +236,8 @@ pub struct WorkerConfig {
     /// evaluated when a build opens an outbound connection.
     #[serde(default)]
     pub fod_network: NetPolicy,
-    /// Advertise the `recursive-nix` system feature so the hub routes
-    /// derivations using it here. Requires the patched Nix on the
-    /// client side (see `nix/patches/`).
+    /// Advertise the `recursive-nix` system feature. The hub routes no
+    /// build by it.
     #[serde(default)]
     pub recursive_nix: bool,
     /// Confine builds with a Seatbelt profile (macOS only).
@@ -335,6 +352,14 @@ mod tests {
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
         assert!(!parse("").sandbox);
         assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn nix_config_takes_a_farm_path() {
+        let set = "[nix-config]\npath = '/n'\nattach-program = '/a'\nfarm-path = '/f.json'";
+        let cfg: HubConfig = toml::from_str(set).unwrap();
+        let farm = cfg.nix_config.and_then(|n| n.farm_path);
+        assert_eq!(farm, Some(PathBuf::from("/f.json")), "farm-path");
     }
 
     #[test]
