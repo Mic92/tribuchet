@@ -205,3 +205,11 @@ fn agent_generator(
     }
     Ok(())
 }
+
+/// The doc comment above Cli is the description --help prints.
+#[test]
+fn help_describes_the_program() {
+    let cli = <Cli as clap::CommandFactory>::command();
+    let about = cli.get_about().map(ToString::to_string);
+    assert!(about.is_some_and(|a| a.starts_with("RBE-style")));
+}
