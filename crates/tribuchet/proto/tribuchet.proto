@@ -19,7 +19,8 @@ message WorkerMessage {
     // Output chunks answering the hub's Need, then one eof.
     ChunkFrame chunk = 5;
     // Worker-side admission: how many more assignments the worker
-    // accepts right now. Level-triggered: each one replaces the last.
+    // accepts right now. Level-triggered: each one replaces the last,
+    // less the assignments sent that it had not seen yet.
     RequestJob request_job = 6;
     // Answer to a BuildAssignment whose dedupe_key matches a build the
     // worker already runs (or has finished but not delivered): the hub
@@ -39,6 +40,13 @@ message Resumed {
 
 message RequestJob {
   uint32 capacity = 1;
+  // Assignments this session had received when the worker counted
+  // `capacity`. The hub takes off the ones it sent since. Unset by
+  // workers predating the field.
+  optional uint64 assignments = 2;
+  // Build slots with no build in them, without the one lookahead that
+  // `capacity` adds. Unset by workers predating the field.
+  optional uint32 free_slots = 3;
 }
 
 message HubMessage {
@@ -121,6 +129,13 @@ message Register {
   // Advisory capacity, summed across workers to size the max-jobs of
   // the generated nix.conf fragment. Not the RequestJob dispatch path.
   uint32 max_jobs = 4;
+  // What the worker's builds share: its CPUs (affinity and quota), and
+  // bytes of memory (MemTotal, or a container's lower memory limit).
+  // Unset where the worker cannot tell, and by workers older than the
+  // fields. Logged at registration. The hub weighs the cores where
+  // it places a build; nothing weighs the memory yet.
+  optional uint32 cores = 5;
+  optional uint64 build_memory = 6;
 }
 
 message Heartbeat {
@@ -246,6 +261,9 @@ message BuildRequest {
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
+  // Who asked for the build: build.json's client, else the nix-daemon
+  // connection running attach. Not part of the build.
+  optional string client = 15;
 }
 
 message AttachEvent {
