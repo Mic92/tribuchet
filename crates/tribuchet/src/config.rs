@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -99,10 +100,37 @@ pub struct HubConfig {
     /// Cache directory override. Defaults to XDG_CACHE_HOME/tribuchet.
     #[serde(default)]
     pub chunk_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub placement: PlacementConfig,
+}
+
+/// The `[placement]` table.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct PlacementConfig {
+    /// The build record, whose fold is what placement learned (state,
+    /// not cache: the only copy). Defaults to
+    /// XDG_STATE_HOME/tribuchet/record.sqlite.
+    #[serde(default)]
+    pub record: Option<PathBuf>,
 }
 
 fn default_chunk_cache_bytes() -> u64 {
     10 << 30
+}
+
+/// XDG_STATE_HOME/tribuchet/record.sqlite with the usual
+/// ~/.local/state fallback.
+pub fn default_record() -> PathBuf {
+    record_under(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+}
+
+fn record_under(state: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    state
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/var/lib"))
+        .join("tribuchet/record.sqlite")
 }
 
 /// XDG_CACHE_HOME/tribuchet/chunks with the usual ~/.cache fallback.
@@ -184,7 +212,8 @@ pub struct WorkerConfig {
     #[serde(default = "default_build_timeout")]
     pub build_timeout_secs: u64,
     /// Kill builds producing no log output for this many seconds
-    /// (Nix's max-silent-time); 0 disables.
+    /// (Nix's max-silent-time); 0 disables. Neither this nor the
+    /// timeout above counts the time a build's cgroup was frozen.
     #[serde(default)]
     pub max_silent_time_secs: u64,
     /// Kill builds whose log exceeds this many bytes (Nix's
@@ -335,6 +364,22 @@ mod tests {
             |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
         assert!(!parse("").sandbox);
         assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn the_build_record_is_where_placement_says_or_under_the_state_home() {
+        let hub = |text: &str| toml::from_str::<HubConfig>(text).unwrap();
+        assert_eq!(hub("").placement.record, None);
+        let set = hub("[placement]\nrecord = \"/srv/hub/record.sqlite\"");
+        let path = PathBuf::from("/srv/hub/record.sqlite");
+        assert_eq!(set.placement.record, Some(path));
+        let under = |state: Option<&str>, home: Option<&str>| {
+            record_under(state.map(OsString::from), home.map(OsString::from))
+        };
+        let at = |dir: &str| PathBuf::from(dir).join("tribuchet/record.sqlite");
+        assert_eq!(under(Some("/state"), Some("/h")), at("/state"));
+        assert_eq!(under(None, Some("/h")), at("/h/.local/state"));
+        assert_eq!(under(None, None), at("/var/lib"));
     }
 
     #[test]
