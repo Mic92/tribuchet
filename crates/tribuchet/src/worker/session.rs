@@ -85,6 +85,11 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         opts.max_jobs.max(1),
     )
     .await;
+    // The hub asks nothing more on this session, the only one: its
+    // results go by their age again. Its sender may stay open.
+    for e in ctx.resumable.lock().unwrap().values_mut() {
+        e.awaited = false;
+    }
     // Builds still staging when the session dies must not keep their
     // unpackers writing; executing builds finish on their own threads.
     for (_, build) in active.drain() {
@@ -92,6 +97,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     }
     result
 }
+
+#[cfg(test)]
+mod awaited_tests;
 
 async fn session_loop(
     inbound: &mut tonic::Streaming<HubMessage>,
@@ -119,6 +127,11 @@ async fn session_loop(
                 continue;
             }
             _ = heartbeat.tick() => {
+                // The loop still goes round: the reaper keeps what
+                // the hub may ask for until its next pass.
+                for e in ctx.resumable.lock().unwrap().values_mut() {
+                    e.live = true;
+                }
                 let staging = active.values().filter(|b| b.slot.is_some()).count();
                 let running = (max_jobs as usize)
                     .saturating_sub(ctx.slots.available_permits() + staging);
@@ -262,7 +275,12 @@ async fn handle_cancel(
         // set while holding the registry lock so a build finishing
         // concurrently in record_finished cannot slip between the
         // check and the insert.
-        let map = ctx.resumable.lock().unwrap();
+        let mut map = ctx.resumable.lock().unwrap();
+        // Running or finished, the reaper no longer keeps its result
+        // for the hub.
+        if let Some(e) = map.get_mut(&c.dedupe_key) {
+            e.awaited = false;
+        }
         if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
         }
@@ -358,6 +376,8 @@ fn launch_build(
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
+            awaited: true,
+            live: true,
             finished: None,
             delivering: false,
             dir: build.dir.clone(),
