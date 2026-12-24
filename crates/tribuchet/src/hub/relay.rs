@@ -37,6 +37,7 @@ pub(super) async fn send(
 }
 
 /// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// `started` is set once the worker says a run of the build exists.
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
@@ -44,6 +45,7 @@ pub(super) async fn run_job(
     mut in_rx: mpsc::Receiver<worker_message::Msg>,
     sess: Arc<WorkerSession>,
     dispatched: &mut bool,
+    started: &mut bool,
 ) -> Result<()> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
@@ -111,7 +113,9 @@ pub(super) async fn run_job(
             // restart). Its result arrives like any other.
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
+                *started = true;
             }
+            worker_message::Msg::Started(_) => *started = true,
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
@@ -162,6 +166,7 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 
