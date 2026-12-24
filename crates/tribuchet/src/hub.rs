@@ -445,6 +445,8 @@ async fn supervise_job(
     let started = route.as_ref().is_some_and(|r| r.started || r.listed);
     let gone = route.is_some_and(|r| r.tx.is_none());
     let unsent = !dispatched && job.attempts < MAX_JOB_ATTEMPTS;
+    // An unlisted job may have a successor of its key.
+    let verdict = res.is_ok() && job.listing.lock().unwrap().is_some();
     let session_dead = {
         let mut held = state.held.lock().unwrap();
         let dead = router.is_closed() || out_tx.is_closed();
@@ -456,7 +458,7 @@ async fn supervise_job(
                 // The worker may still run it: nobody else gets it until
                 // the worker is back or the grace ends (see CapsGuard).
                 held.insert(job.key.clone());
-            } else if !dead && !unsent {
+            } else if verdict || (!dead && !unsent) {
                 // Settled. The next build of this key is a new one.
                 held.remove(&job.key);
             }
