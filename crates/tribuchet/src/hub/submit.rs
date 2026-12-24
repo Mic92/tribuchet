@@ -1,5 +1,8 @@
 //! Build submission: request validation, dedupe keys, the AttachHub service.
 
+#[cfg(test)]
+mod stream_tests;
+
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
