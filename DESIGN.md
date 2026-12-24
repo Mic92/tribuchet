@@ -102,15 +102,17 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   get the emulator bound into the sandbox and registered in a per-userns
   binfmt_misc instance (kernel 6.7+); a nested user namespace drops the
   registration-time root back to uid 1000 for the build. On root
-  workers with `/dev/net/tun`, fixed-output builds get a private
+  workers with `/dev/net/tun` and io_uring, fixed-output builds get a private
   network namespace with user-mode NAT (the embedded
   [presto-pasta](https://github.com/Mic92/presto-pasta) datapath, run
   by a helper process that drops to an unprivileged uid) instead of
-  the host namespace: host abstract sockets and loopback services are
+  the host namespace: host abstract sockets, loopback services and
+  whatever else the kernel routes to the worker itself are
   unreachable. The worker's `[fod-network]` setting adds an ordered
   allow/deny rule list (destination CIDR or the `private` keyword,
   protocol, ports/port ranges; first match wins) evaluated for every
-  outbound connection of such builds.
+  outbound connection of such builds. Without a matching rule only
+  public destinations are reachable.
 * macOS: no mount namespace, but inputs already live at their real
   /nix/store paths thanks to the daemon import. The worker leases each
   build to a per-uid agent (`tribuchet agent`, a socket-activated
