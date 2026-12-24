@@ -11,6 +11,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
+use super::placement::enqueue;
 use super::state::{HubState, Inflight, Job, Replay, Servability};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, attach_event, attach_hub_server,
@@ -220,12 +221,14 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 continue;
             };
             let rx = replay.subscribe().await;
+            let path = self.state.used.path(&req);
             let job = Job {
                 id: new_id(),
                 key,
                 req,
                 tmp_dir_pack,
                 features,
+                path,
                 replay,
                 listing: Mutex::new(Some(listing)),
                 attempts: 0,
@@ -233,7 +236,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
             };
             tracing::info!(id = job.id, system = job.req.system, "queueing build");
             Metrics::inc(&self.state.metrics.submitted);
-            self.state.queue.lock().await.push_back(job);
+            enqueue(&mut *self.state.queue.lock().await, job);
             self.state.notify.notify_waiters();
             break rx;
         };

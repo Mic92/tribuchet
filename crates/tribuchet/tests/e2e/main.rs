@@ -184,6 +184,28 @@ fn build_ca() {
     build_grep("/etc/tt/ca.nix", "ca-ok");
 }
 
+/// The hub asks its daemon which inputs the build consumed by content
+/// and logs the digest of their sorted paths as it learns the run.
+#[test]
+fn build_sources() {
+    build_grep("/etc/tt/sources.nix", "sources-ok");
+    let paths = succeed(
+        Node::Hub,
+        "nix-instantiate --eval --strict --json -E \
+         'let d = import /etc/tt/sources.nix; in [ d.text d.fixed.outPath ]' \
+         | tr -d '[]\"' | tr , '\\n' | LC_ALL=C sort",
+    );
+    let digest = succeed(
+        Node::Hub,
+        &format!("printf %s '{}' | sha256sum | cut -d' ' -f1", paths.trim()),
+    );
+    let read = format!(
+        "run learned by its content-addressed inputs.*{}",
+        digest.trim()
+    );
+    wait_journal(Node::Hub, "tribuchet-hub", &read, 30);
+}
+
 #[test]
 fn build_impure() {
     // nix-build cannot print impure output paths, so use nix build.
