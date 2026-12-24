@@ -159,8 +159,37 @@ authenticated transport).
 
 ## Scale & state
 
+What a build is expected to use comes from the runs of its key
+(`hub/placement/used.rs`): its system and stem, the name less its
+versions and hashes. A key with no run takes the longest dash-prefix of
+its stem that has one, then its class (its system and whether it
+declares `big-parallel`), then a fixed prior. A `big-parallel`
+declaration picks the class (its runs, and the cores a key without a
+succeeded run takes) and the prior; nothing else in what a build is
+expected to use.
+
 MVP targets 2–10 workers and a few clients: all scheduler state is in
-memory (no database). The hub's replay buffer is capped at 256 MiB per
+memory. The one thing the hub keeps on disk is the build record, a
+SQLite file (`[placement] record`, by default
+`$XDG_STATE_HOME/tribuchet/record.sqlite`) with a row for every build
+result that carries usage: the time, the system, the derivation's
+name, the exit code and the usage, the build's id, dedupe key and
+output; and a `dispatch` row for every dispatch, with the worker, the
+session's admission, what the build is taken to use and from which
+runs (its name's, a prefix's, its class's or a prior) and the
+worker's cores. It is appended to and never
+changed, and what the hub learned of builds' cores and memory is its fold, taken
+at start. It is not a source of truth for scheduling: a hub whose
+record is unreadable or of another schema starts from nothing
+learned, as a hub without one, and does not write that file; one
+whose record another hub writes folds what it reads and records
+nothing. One thread commits the rows (WAL, every commit synced); a
+batch whose commit fails is kept and committed with the next rows, so
+the record stays the fold of what the hub learned. Alert on
+`tribuchet_hub_record_uncommitted_rows`: rows wait in memory while
+commits fail.
+
+The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
 ### Chunked staging
@@ -179,8 +208,12 @@ daemon's NAR-hash check backstops correctness, so the whole directory
 can be deleted at rest. A chunk evicted before use is requested again.
 
 Hub restarts cancel nothing, without any state handoff: on SIGTERM the
-hub exits immediately and the replacement reconstructs its state from
-the edges. Workers re-register and announce the dedupe keys of builds
+hub exits once the build record's writer has committed the rows queued
+to it (at most three commits, each waiting at most 5 s for SQLite's
+lock, its sync unbounded; the service manager's stop timeout bounds the
+rest, and the activated socket listens meanwhile), and the replacement
+reconstructs its state from the edges and what it learned from the
+record. Workers re-register and announce the dedupe keys of builds
 they still hold (running, or finished but undelivered); attach clients
 reconnect and resubmit the identical request, whose deterministic
 dedupe key routes it back to the worker holding the build, which
