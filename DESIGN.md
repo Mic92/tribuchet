@@ -102,7 +102,7 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   get the emulator bound into the sandbox and registered in a per-userns
   binfmt_misc instance (kernel 6.7+); a nested user namespace drops the
   registration-time root back to uid 1000 for the build. On root
-  workers with `/dev/net/tun`, fixed-output builds get a private
+  workers with `/dev/net/tun` and io_uring, fixed-output builds get a private
   network namespace with user-mode NAT (the embedded
   [presto-pasta](https://github.com/Mic92/presto-pasta) datapath, run
   by a helper process that drops to an unprivileged uid) instead of

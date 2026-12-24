@@ -29,6 +29,7 @@ pub use userns::{USERNS_HOLD_ARG, hold_stage as userns_hold_stage};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -75,7 +76,7 @@ struct WorkerCtx {
     /// system -> static emulator binary, from the emulate setting.
     emulators: HashMap<String, PathBuf>,
     /// Fixed-output builds get a private netns with the presto-pasta
-    /// user-mode NAT (Linux workers with /dev/net/tun).
+    /// user-mode NAT (Linux workers with /dev/net/tun and io_uring).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fod_isolation: bool,
     /// Flow policy for that network, from the fod-network setting.
@@ -296,6 +297,28 @@ fn resolve_emulators(opts: &mut WorkerConfig) -> Result<HashMap<String, PathBuf>
     Ok(emulators)
 }
 
+/// Whether presto-pasta can run here: opens the device and sets up the
+/// same ring as for a build, then closes both.
+#[cfg(target_os = "linux")]
+fn nat_starts() -> io::Result<()> {
+    let tun = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => e,
+            _ => io::Error::other(format!("/dev/net/tun: {e}")),
+        })?;
+    let tap = presto_pasta::tap::Tap::new(tun.into());
+    let config = presto_pasta::Config::default();
+    presto_pasta::uring::EventLoop::new(&config, tap, Vec::new()).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nat_starts() -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 async fn run_async(opts: WorkerConfig) -> Result<()> {
     let builds_dir = opts.state_dir.join("builds");
     fs::create_dir_all(&builds_dir).map_err(io_ctx("creating", &builds_dir))?;
@@ -351,16 +374,29 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     if cfg!(target_os = "macos") && opts.build_memory_max_bytes.is_some() {
         tracing::warn!("build-memory-max is not enforced on macOS");
     }
-    let fod_isolation = cfg!(target_os = "linux") && Path::new("/dev/net/tun").exists();
+    let nat = nat_starts();
+    // No device, or io_uring refused. Any other error may pass and must
+    // not open the worker's networks to the builds.
+    let absent = [
+        io::ErrorKind::NotFound,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::Unsupported,
+    ];
+    let fod_isolation = !nat.as_ref().is_err_and(|e| absent.contains(&e.kind()));
     // main logs the config before the baked-in bin_sh default applies;
     // log the effective values.
     tracing::info!(fod_isolation, bin_sh = ?opts.sandbox_bin_sh, "resolved sandbox defaults");
     let emulators = resolve_emulators(&mut opts)?;
-    if !fod_isolation {
-        tracing::warn!(
-            "fod-network, its default included, is not enforced without Linux and /dev/net/tun: \
-             fixed-output builds use the worker's own network"
-        );
+    match nat {
+        Ok(()) => {}
+        Err(e) if fod_isolation => tracing::warn!(
+            "presto-pasta failed to start ({e}): fixed-output builds stay isolated and will \
+             probably fail"
+        ),
+        Err(e) => tracing::warn!(
+            "fod-network, its default included, is not enforced without Linux, /dev/net/tun and \
+             io_uring ({e}): fixed-output builds use the worker's own network"
+        ),
     }
     let opts = opts;
     let ctx = Arc::new(WorkerCtx {

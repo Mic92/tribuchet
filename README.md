@@ -33,9 +33,9 @@ and owns transfer, scheduling and execution itself.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.
-- On Linux with `/dev/net/tun`, fixed-output derivations get network
-  through [presto-pasta], an embedded user-mode NAT, in an otherwise
-  isolated network namespace.
+- On Linux with `/dev/net/tun` and io_uring, fixed-output derivations
+  get network through [presto-pasta], an embedded user-mode NAT, in an
+  otherwise isolated network namespace.
   The worker's own networks are off limits unless the flow policy
   (`fod-network`) allows them.
 - Live build logs across reloads and restarts, with `max-log-size`,
@@ -233,11 +233,14 @@ and `connected_seconds`.
 
 ## Fixed-output network policy
 
-On Linux workers with `/dev/net/tun`, fixed-output builds run in a
-private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. On macOS, and on Linux without that
-device, as in the container above, they use the worker's own network:
-nothing below is enforced, and the worker warns about it at start.
+On Linux workers with `/dev/net/tun` and io_uring (the worker's own
+user needs it), fixed-output builds run in a private network namespace
+and reach the outside through the embedded [presto-pasta] user-mode
+NAT. On macOS, and on Linux without either, they use the worker's own
+network: nothing below is enforced, and the worker warns about it at
+start. The container above has neither; it needs the device and a
+seccomp profile that allows io_uring, which the builds in it can then
+use too.
 
 Inside the private namespace the worker's loopback services, its
 abstract sockets and its own addresses are never reachable, whatever
