@@ -51,7 +51,11 @@ fn ioerr(step: &'static str) -> impl Fn(io::Error) -> Error {
 
 fn send_message(sock: &UnixStream, body: &impl Message, fds: &[RawFd]) -> Result<()> {
     let body = body.encode_to_vec();
-    let len = u32::try_from(body.len()).map_err(|_| Error::LengthOutOfRange(body.len()))?;
+    // The peer would close without reading it, which looks like its death.
+    let len = match u32::try_from(body.len()) {
+        Ok(len) if body.len() <= MAX_MESSAGE => len,
+        _ => return Err(Error::LengthOutOfRange(body.len())),
+    };
     let mut buf = len.to_le_bytes().to_vec();
     buf.extend_from_slice(&body);
     let iov = [IoSlice::new(&buf)];
@@ -118,7 +122,7 @@ fn recv_message<M: Message + Default>(sock: &UnixStream) -> Result<(M, Vec<Owned
 /// Send a method call.
 ///
 /// # Errors
-/// Socket errors.
+/// Socket errors, or a call too large for the peer to accept.
 pub fn send_call(sock: &UnixStream, call: call::Call, fds: &[RawFd]) -> Result<()> {
     send_message(sock, &agent::Call { call: Some(call) }, fds)
 }

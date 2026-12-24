@@ -6,36 +6,39 @@
 //! with.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{self, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::mpsc;
 
 use super::{ActiveBuild, pack_outputs_and_extras, unix_now};
 use crate::errors::chain;
-use crate::errors::{Result, err_ctx, err_msg};
-use crate::fsutil::io_ctx;
+#[cfg(target_os = "macos")]
+use crate::errors::err_msg;
+use crate::errors::{Result, err_ctx};
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
 #[cfg(target_os = "linux")]
 use crate::worker::caps::requires_uid_range;
 #[cfg(target_os = "macos")]
 use crate::worker::caps::requires_uid_range;
+use crate::worker::lease::Lease;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
 use crate::worker::{WorkerCtx, agents, sandbox};
 
 impl ActiveBuild {
-    /// Lease a per-uid agent and run the build there. The agent
+    /// Run the build on the leased per-uid agent. The agent
     /// unpacks the tmp dir into its own scratch dir, confines and owns
     /// the builder process. The worker tails the log fd, polls its
     /// abort conditions, and packs the outputs once the agent made
     /// them readable.
     pub(in crate::worker) fn execute(
         &self,
+        lease: &mut Lease,
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Duration,
     ) -> Result<FinishedBuild> {
@@ -48,13 +51,7 @@ impl ActiveBuild {
         if self.reuse_outputs {
             return Ok(self.finish_reused());
         }
-        let socket =
-            self.ctx.agents.acquire().ok_or_else(|| {
-                err_msg("no free build agent (max-jobs exceeds the agent count?)")
-            })?;
-        let result = self.execute_on_agent(&socket, out_tx, timeout);
-        self.ctx.agents.release(socket);
-        result
+        self.execute_on_agent(lease, out_tx, timeout)
     }
 
     /// Pack existing outputs without running a builder. Agent cleanup
@@ -86,7 +83,7 @@ impl ActiveBuild {
 
     fn execute_on_agent(
         &self,
-        socket: &Path,
+        lease: &mut Lease,
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Duration,
     ) -> Result<FinishedBuild> {
@@ -143,13 +140,15 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let build = agents::AgentBuild::start(
-            socket,
-            &req,
-            &fs::File::open(self.dir.join("top.tmpdir.zst"))
-                .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
-            &log_w,
-        )?;
+        let tmp_pack = self.dir.join("top.tmpdir.zst");
+        let (socket, build) = lease.start(&req, &tmp_pack, &log_w, || {
+            self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key)
+        })?;
+        // Its age counts as the build's silence, which the wait for an
+        // agent is not.
+        log_w
+            .set_modified(SystemTime::now())
+            .map_err(err_ctx("setting the time of build.log"))?;
         drop(log_w);
         tracing::info!(
             id = a.build_id,
@@ -187,12 +186,12 @@ impl ActiveBuild {
             pid: build.pid,
             spec,
             deadline_unix: unix_now() + timeout.as_secs(),
-            agent_socket: socket.to_path_buf(),
+            agent_socket: socket,
         };
         if let Err(e) = resume.persist(&self.dir) {
             tracing::warn!(id = a.build_id, "persisting resume state: {}", chain(&e));
         }
-        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), socket, build);
+        let fin = supervise_agent(&self.ctx, &resume, self.dir.clone(), lease, build);
         log_done.store(true, Ordering::Relaxed);
         let _ = tailer.join();
         Ok(fin)
@@ -248,9 +247,10 @@ pub(in crate::worker) fn supervise_agent(
     ctx: &WorkerCtx,
     st: &ResumeState,
     dir: PathBuf,
-    socket: &Path,
+    lease: &mut Lease,
     build: agents::AgentBuild,
 ) -> FinishedBuild {
+    let socket = &st.agent_socket;
     let log_path = dir.join("build.log");
     // The exit notice arrives on the lease connection. Wait for it on
     // its own thread so the abort conditions keep being polled.
@@ -313,10 +313,8 @@ pub(in crate::worker) fn supervise_agent(
     };
     // The agent removes its scratch dir and the scratch outputs
     // (packing above already read them) and forgets the build.
-    if let Err(e) = agents::cleanup(socket, &st.build_id) {
+    if let Err(e) = lease.cleanup(&st.build_id) {
         tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
-    } else if let Err(e) = agents::shutdown(socket) {
-        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
     }
     FinishedBuild {
         exit_code,

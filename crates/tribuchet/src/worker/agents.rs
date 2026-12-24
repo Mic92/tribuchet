@@ -1,16 +1,16 @@
 //! Worker-side client for the per-uid build agents.
 //!
-//! Each build leases one agent from the fixed list in the worker
-//! config. The Start/Adopt connection stays open for the build's
-//! lifetime and delivers the exit notice. Kill, Finish and Cleanup go
-//! over fresh connections, so they work from any worker generation.
+//! Each build leases one agent (lease.rs). The Start/Adopt connection
+//! stays open for the build's lifetime and delivers the exit notice.
+//! Kill, Finish and Cleanup go over fresh connections, so they work from
+//! any worker generation.
 
 use std::fs;
+use std::io;
 
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
 use std::fmt::Write as _;
@@ -23,7 +23,7 @@ use sandbox_proto::agent::{
 };
 use sandbox_proto::framing;
 
-use crate::errors::{Result, err_ctx, err_msg};
+use crate::errors::{Error, Result, err_ctx, err_msg};
 use crate::sockpath;
 
 /// SBPL string literal escaping: a quote or backslash in an
@@ -113,42 +113,15 @@ pub(super) fn seatbelt_profile(
     Ok(profile)
 }
 
-/// Free agent sockets. One build per agent, so the pool size is the
-/// worker's effective max-jobs.
-pub(super) struct AgentPool {
-    all: Vec<PathBuf>,
-    free: Mutex<Vec<PathBuf>>,
-}
-
-impl AgentPool {
-    pub(super) fn new(sockets: Vec<PathBuf>) -> Self {
-        Self {
-            all: sockets.clone(),
-            free: Mutex::new(sockets),
-        }
-    }
-
-    /// Take a free agent socket. None when every agent is leased,
-    /// which only happens if max-jobs exceeds the agent count.
-    pub(super) fn acquire(&self) -> Option<PathBuf> {
-        self.free.lock().unwrap().pop()
-    }
-
-    pub(super) fn release(&self, socket: PathBuf) {
-        if self.all.contains(&socket) {
-            self.free.lock().unwrap().push(socket);
-        }
-    }
-
-    /// Take a specific agent out of the pool: an adopted build already
-    /// occupies it, so new builds must not be placed there.
-    pub(super) fn reserve(&self, socket: &Path) {
-        self.free.lock().unwrap().retain(|s| s != socket);
-    }
-
-    /// Sockets not occupied by an adopted build.
-    pub(super) fn idle_sockets(&self) -> Vec<PathBuf> {
-        self.free.lock().unwrap().clone()
+/// Nothing runs a build behind the socket: the connect failed (a stopped
+/// socket unit leaves its file behind), or the connection dropped
+/// unanswered. `connect_now` is the only step of a Start that yields a
+/// context-wrapped io::Error. An error the agent replies with is not this.
+pub(super) fn unreachable(e: &Error) -> bool {
+    match e {
+        Error::Context { source, .. } => source.is::<io::Error>(),
+        Error::Framing(framing::Error::ConnectionClosed | framing::Error::Io { .. }) => true,
+        _ => false,
     }
 }
 
@@ -168,7 +141,7 @@ impl AgentBuild {
         tmp_pack: &fs::File,
         log: &fs::File,
     ) -> Result<Self> {
-        let conn = connect(socket)?;
+        let conn = connect_now(socket)?;
         framing::send_call(
             &conn,
             call::Call::Start(Box::new(req.clone())),
@@ -218,11 +191,21 @@ impl AgentBuild {
     }
 }
 
+/// For calls only this agent can answer: waits while its backlog is full.
 fn connect(socket: &Path) -> Result<UnixStream> {
-    sockpath::connect(socket).map_err(err_ctx(format!(
+    sockpath::connect(socket).map_err(connecting(socket))
+}
+
+/// For calls another agent can take: a full backlog is an error.
+pub(super) fn connect_now(socket: &Path) -> Result<UnixStream> {
+    sockpath::connect_now(socket).map_err(connecting(socket))
+}
+
+fn connecting(socket: &Path) -> impl FnOnce(io::Error) -> Error {
+    err_ctx(format!(
         "connecting to the build agent at {}",
         socket.display()
-    )))
+    ))
 }
 
 /// Fire a control call that replies with an empty message.
@@ -233,11 +216,24 @@ fn control(socket: &Path, call: call::Call) -> Result<()> {
     Ok(())
 }
 
-/// The build the agent behind `socket` currently owns, if any.
-pub(super) fn current_build(socket: &Path) -> Result<Option<String>> {
-    let conn = connect(socket)?;
-    framing::send_call(&conn, call::Call::Status(StatusRequest {}), &[])?;
-    let (reply, _) = framing::recv_reply(&conn)?;
+/// Wait until the agent behind `socket` answers on `conn` and is ready
+/// for a build. One it still holds has no supervisor (a Start raced the
+/// worker's exit, or its cleanup failed) and would make every Start fail
+/// with Busy, so it is removed. The calls activated the agent; it is told
+/// to exit, so that it does not pin the binary it was started with.
+pub(super) fn make_ready(socket: &Path, conn: &UnixStream) -> Result<()> {
+    if let Some(id) = current_build(conn)? {
+        tracing::warn!(id, "cleaning up an orphaned agent build");
+        kill(socket, &id)?;
+        cleanup(socket, &id)?;
+    }
+    control(socket, call::Call::Shutdown(ShutdownRequest {}))
+}
+
+/// The build the agent currently owns, if any.
+fn current_build(conn: &UnixStream) -> Result<Option<String>> {
+    framing::send_call(conn, call::Call::Status(StatusRequest {}), &[])?;
+    let (reply, _) = framing::recv_reply(conn)?;
     let reply::Reply::Status(reply) = reply else {
         return Err(err_msg(format!("unexpected agent reply {reply:?}")));
     };
@@ -275,14 +271,8 @@ pub(super) fn cleanup(socket: &Path, build_id: &str) -> Result<()> {
     )
 }
 
-/// Ask an idle activated agent to exit. Sent while the caller still
-/// holds the agent slot, so nothing connects to the dying instance.
-pub(super) fn shutdown(socket: &Path) -> Result<()> {
-    control(socket, call::Call::Shutdown(ShutdownRequest {}))
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
@@ -293,7 +283,7 @@ mod tests {
 
     /// A dev-mode agent (self-bound socket, same uid) plus a staged
     /// tmp dir pack for it, shared by the tests below.
-    fn spawn_test_agent(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    pub(in crate::worker) fn spawn_test_agent(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         let socket = dir.join("agent.sock");
         let state_dir = dir.join("state");
         let listener = sockpath::bind(&socket)?;
@@ -316,7 +306,11 @@ mod tests {
         Ok((socket, pack_path))
     }
 
-    fn start_request(build_id: &str, script: String, outputs: Vec<String>) -> StartRequest {
+    pub(in crate::worker) fn start_request(
+        build_id: &str,
+        script: String,
+        outputs: Vec<String>,
+    ) -> StartRequest {
         StartRequest {
             build_id: build_id.into(),
             builder: "/bin/sh".into(),

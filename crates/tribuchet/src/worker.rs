@@ -17,6 +17,7 @@ mod agents;
 pub mod binfmt;
 mod build;
 mod caps;
+mod lease;
 mod logtail;
 mod pins;
 mod resume;
@@ -34,14 +35,15 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmonia_store_remote::DaemonClient;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 use caps::host_system;
 use logtail::spawn_log_tail;
-use resume::{ResumableBuild, adopt_builds, spawn_resumable_reaper, sweep_orphaned_agent_builds};
+use resume::{ResumableBuild, adopt_builds, spawn_resumable_reaper};
 
 use crate::chunkstore::ChunkStore;
 use crate::config::WorkerConfig;
@@ -65,10 +67,6 @@ struct WorkerCtx {
     secret_paths: Vec<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sandbox: bool,
-    /// One permit per concurrent build.
-    slots: Arc<Semaphore>,
-    /// A `Slot` dropped. The session loop re-declares capacity.
-    slot_freed: Notify,
     /// dedupe_key -> build past staging; survives session loss so a
     /// replacement hub can resume instead of rebuilding.
     resumable: Mutex<HashMap<String, ResumableBuild>>,
@@ -88,8 +86,8 @@ struct WorkerCtx {
     /// Builder gets the host nix-daemon socket bind-mounted in; the
     /// worker advertises the `recursive-nix` feature.
     pub(super) recursive_nix: bool,
-    /// The per-uid build agents, one leased per build.
-    agents: agents::AgentPool,
+    /// The per-uid build agents, one leased per build with its slot.
+    agents: Arc<lease::Pool>,
     /// Dedupe keys of builds the hub cancelled; the supervising loops
     /// abort them. Keyed like the registry, since a resumed build's
     /// build_id changes while it runs.
@@ -236,28 +234,6 @@ fn msg(m: worker_message::Msg) -> WorkerMessage {
     WorkerMessage { msg: Some(m) }
 }
 
-/// A build slot. Dropping it wakes the session loop.
-pub(crate) struct Slot {
-    _permit: OwnedSemaphorePermit,
-    ctx: Arc<WorkerCtx>,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.ctx.slot_freed.notify_one();
-    }
-}
-
-impl WorkerCtx {
-    fn try_slot(self: &Arc<Self>) -> Option<Slot> {
-        let permit = self.slots.clone().try_acquire_owned().ok()?;
-        Some(Slot {
-            _permit: permit,
-            ctx: self.clone(),
-        })
-    }
-}
-
 pub fn run(opts: WorkerConfig) -> Result<()> {
     let rt = rt::runtime("trib-worker").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(run_async(opts))
@@ -331,23 +307,13 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         }
     }
     if let Some(dir) = &opts.agent_sockets_dir {
-        let mut found: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|e| err_msg(format!("agent-sockets-dir {}: {e}", dir.display())))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "sock"))
-            .collect();
-        found.sort();
+        let found = lease::sockets_in(dir)
+            .map_err(|e| err_msg(format!("agent-sockets-dir {}: {e}", dir.display())))?;
         opts.agent_sockets.extend(found);
     }
-    // Every build runs on one agent, so the agent list bounds
-    // concurrency.
     if opts.agent_sockets.is_empty() {
         return Err(err_msg("agent-sockets must list at least one build agent"));
     }
-    opts.max_jobs = opts
-        .max_jobs
-        .min(u32::try_from(opts.agent_sockets.len()).unwrap_or(u32::MAX));
     if cfg!(target_os = "macos") && opts.build_memory_max_bytes.is_some() {
         tracing::warn!("build-memory-max is not enforced on macOS");
     }
@@ -362,8 +328,6 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         sandbox_bin_sh: opts.sandbox_bin_sh.clone(),
         secret_paths: vec![opts.key.clone()],
         sandbox: opts.sandbox,
-        slots: Arc::new(Semaphore::new(opts.max_jobs.max(1) as usize)),
-        slot_freed: Notify::new(),
         import_jobs: opts.import_jobs.max(1) as usize,
         chunks: open_chunk_store(&opts)?,
         cancelled: Mutex::new(HashSet::new()),
@@ -376,7 +340,11 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         max_log_size: opts.max_log_size,
         build_memory_max_bytes: opts.build_memory_max_bytes,
         recursive_nix: opts.recursive_nix,
-        agents: agents::AgentPool::new(opts.agent_sockets.clone()),
+        agents: lease::Pool::new(
+            opts.agent_sockets.clone(),
+            opts.agent_sockets_dir.clone(),
+            opts.max_jobs.max(1) as usize,
+        ),
     });
 
     // Ready once local setup is done, not once the hub answers: the
@@ -387,7 +355,10 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     spawn_resumable_reaper(ctx.clone());
     spawn_handover();
     adopt_builds(&ctx).await;
-    sweep_orphaned_agent_builds(&ctx);
+    // After adoption: an agent asked before would lose its build as an
+    // orphan.
+    ctx.agents.rescan();
+    spawn_agent_rescan(ctx.agents.clone());
 
     // Reconnect with backoff: a hub restart must not drain the fleet.
     let mut backoff = Duration::from_secs(1);
@@ -407,6 +378,17 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_mins(1));
     }
+}
+
+/// Agents that are back and sockets new in agent-sockets-dir join, also
+/// while the hub is away: a build may be waiting for one.
+fn spawn_agent_rescan(agents: Arc<lease::Pool>) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(30));
+            agents.rescan();
+        }
+    });
 }
 
 /// SIGTERM (unit stop or restart): exit immediately. All resumable

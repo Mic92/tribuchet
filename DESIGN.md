@@ -200,7 +200,8 @@ wait on disk until a worker starts again (or expire undelivered).
 
 ## Known limitations (MVP)
 
-* Workers run up to `max-jobs` concurrent builds over one session.
+* Workers run up to `max-jobs` concurrent builds over one session, one
+  per agent that answers.
 * The hub's tmp-dir tar and the worker's unpack walk their trees
   through directory fds with O_NOFOLLOW, but output packing (our NAR
   serializer) and unpacking (harmonia-file-nar) resolve paths. Output

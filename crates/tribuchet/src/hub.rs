@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+use tokio::task::spawn_blocking;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
@@ -169,6 +170,16 @@ async fn route_loop(
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.held.lock().unwrap().insert(worker, keys);
+            if let Some(jobs) = h.max_jobs {
+                let state = state.clone();
+                // Not awaited: this loop must not wait for the file.
+                spawn_blocking(move || {
+                    if let Some(caps) = state.worker_caps.lock().unwrap().get_mut(&worker) {
+                        caps.max_jobs = jobs;
+                    }
+                    state.regen_nix_config();
+                });
+            }
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;

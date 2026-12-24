@@ -11,6 +11,7 @@ use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::build::{ActiveBuild, StagingStatus, Wake, validate_assignment};
 use super::caps::system_caps;
+use super::lease::Lease;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
 };
@@ -64,7 +65,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             worker_name: hostname(),
             caps: system_caps(opts, ctx),
             resumable_keys: ctx.resumable_keys(),
-            max_jobs: opts.max_jobs.max(1),
+            max_jobs: u32::try_from(ctx.agents.room().max_jobs).unwrap_or(u32::MAX),
         })))
         .await?;
 
@@ -82,7 +83,6 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         &out_tx,
         ctx,
         Duration::from_secs(opts.build_timeout_secs),
-        opts.max_jobs.max(1),
     )
     .await;
     // Builds still staging when the session dies must not keep their
@@ -99,7 +99,6 @@ async fn session_loop(
     out_tx: &mpsc::Sender<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
     build_timeout: Duration,
-    max_jobs: u32,
 ) -> Result<()> {
     let env = LaunchEnv {
         ctx,
@@ -113,19 +112,20 @@ async fn session_loop(
     declare_capacity(active, &ready, &env).await?;
     loop {
         let m = tokio::select! {
-            () = ctx.slot_freed.notified() => {
+            () = ctx.agents.changed.notified() => {
                 grant_slots(active, &mut ready, &env);
                 declare_capacity(active, &ready, &env).await?;
                 continue;
             }
             _ = heartbeat.tick() => {
-                let staging = active.values().filter(|b| b.slot.is_some()).count();
-                let running = (max_jobs as usize)
-                    .saturating_sub(ctx.slots.available_permits() + staging);
+                let staging = active.values().filter(|b| b.lease.is_some()).count();
+                let room = ctx.agents.room();
+                let running = room.leases.saturating_sub(staging);
                 out_tx.send(msg(worker_message::Msg::Heartbeat(Heartbeat {
                     running_jobs: u32::try_from(running).unwrap_or(u32::MAX),
                     load1: loadavg1(),
                     resumable_keys: ctx.resumable_keys(),
+                    max_jobs: u32::try_from(room.max_jobs).ok(),
                 }))).await?;
                 declare_capacity(active, &ready, &env).await?;
                 continue;
@@ -186,14 +186,19 @@ async fn session_loop(
 }
 
 /// Free slots, plus one lookahead build staged while every slot is
-/// busy so a finishing build hands over without a round trip.
+/// busy so a finishing build hands over without a round trip. None ahead
+/// with no agent to run it, or while leases exceed the usable slots.
 async fn declare_capacity(
     active: &HashMap<String, ActiveBuild>,
     ready: &VecDeque<String>,
     env: &LaunchEnv<'_>,
 ) -> Result<()> {
-    let lookahead = ready.is_empty() && active.values().all(|b| b.slot.is_some());
-    let capacity = env.ctx.slots.available_permits() + usize::from(lookahead);
+    let room = env.ctx.agents.room();
+    let lookahead = room.usable > 0
+        && room.leases <= room.usable
+        && ready.is_empty()
+        && active.values().all(|b| b.lease.is_some());
+    let capacity = room.free + usize::from(lookahead);
     env.out_tx
         .send(msg(worker_message::Msg::RequestJob(RequestJob {
             capacity: u32::try_from(capacity).unwrap_or(u32::MAX),
@@ -226,15 +231,12 @@ async fn advance_staging(
         StagingStatus::InProgress => {}
         StagingStatus::Ready => {
             let build = active.get_mut(id).unwrap();
-            if build.slot.is_none() {
-                build.slot = env.ctx.try_slot();
-            }
-            if build.slot.is_none() {
+            let Some(lease) = build.lease.take().or_else(|| env.ctx.agents.lease()) else {
                 ready.push_back(id.to_string());
                 return Ok(());
-            }
+            };
             let build = active.remove(id).unwrap();
-            launch_build(env.ctx, build, env.out_tx, env.build_timeout);
+            launch_build(env.ctx, build, lease, env.out_tx, env.build_timeout);
             declare_capacity(active, ready, env).await?;
         }
     }
@@ -266,6 +268,9 @@ async fn handle_cancel(
         if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
         }
+        drop(map);
+        // The build may be waiting for an agent.
+        ctx.agents.wake();
     }
     Ok(())
 }
@@ -285,16 +290,15 @@ fn grant_slots(
 ) {
     while let Some(id) = ready.front() {
         // cancel may have removed it from active
-        let Some(build) = active.get_mut(id) else {
+        if !active.contains_key(id) {
             ready.pop_front();
             continue;
-        };
-        let Some(slot) = env.ctx.try_slot() else {
+        }
+        let Some(lease) = env.ctx.agents.lease() else {
             break;
         };
-        build.slot = Some(slot);
         let build = active.remove(&ready.pop_front().unwrap()).unwrap();
-        launch_build(env.ctx, build, env.out_tx, env.build_timeout);
+        launch_build(env.ctx, build, lease, env.out_tx, env.build_timeout);
     }
 }
 
@@ -330,7 +334,7 @@ async fn handle_assignment(
     let build_id = a.build_id.clone();
     match validate_assignment(&a).and_then(|()| ActiveBuild::new(a, ctx.clone(), wake.clone())) {
         Ok(mut b) => {
-            b.slot = ctx.try_slot();
+            b.lease = ctx.agents.lease();
             active.insert(build_id.clone(), b);
             Ok(Some(build_id))
         }
@@ -347,6 +351,7 @@ async fn handle_assignment(
 fn launch_build(
     ctx: &Arc<WorkerCtx>,
     build: ActiveBuild,
+    mut lease: Lease,
     out_tx: &mpsc::Sender<WorkerMessage>,
     build_timeout: Duration,
 ) {
@@ -366,8 +371,8 @@ fn launch_build(
         },
     );
     tokio::task::spawn_blocking(move || {
-        let fin = execute_to_finished(&build, &out_tx, build_timeout);
-        drop(build);
+        let fin = execute_to_finished(&build, &mut lease, &out_tx, build_timeout);
+        drop((build, lease));
         record_finished(&ctx, &key, fin);
     });
 }

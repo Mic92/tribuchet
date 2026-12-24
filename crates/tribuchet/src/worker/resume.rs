@@ -66,23 +66,19 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         // Something must tie the persisted state to live processes,
         // otherwise a recycled pid could be supervised as a build.
         // That tie is the agent that still knows the build.
-        let agent = {
-            let socket = st.agent_socket.clone();
-            ctx.agents.reserve(&socket);
-            match agents::AgentBuild::adopt(&socket, &st.build_id) {
-                Ok((build, _)) => (socket, build),
-                Err(e) => {
-                    tracing::warn!(
-                        id = st.build_id,
-                        "re-adopting build from its agent: {}",
-                        chain(&e)
-                    );
-                    ctx.agents.release(socket);
-                    remove_build_dir(&dir);
-                    continue;
-                }
+        let build = match agents::AgentBuild::adopt(&st.agent_socket, &st.build_id) {
+            Ok((build, _)) => build,
+            Err(e) => {
+                tracing::warn!(
+                    id = st.build_id,
+                    "re-adopting build from its agent: {}",
+                    chain(&e)
+                );
+                remove_build_dir(&dir);
+                continue;
             }
         };
+        let mut lease = ctx.agents.lease_running(&st.agent_socket);
         tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
         // The temp roots taken at negotiation died with the previous
         // generation's daemon connection; without new ones a GC could
@@ -95,60 +91,15 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             dir.clone(),
             None,
         );
-        let slot = ctx.try_slot();
         let task_ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let ctx = task_ctx;
             let key = st.dedupe_key.clone();
-            let fin = {
-                let (socket, build) = agent;
-                let fin = supervise_agent(&ctx, &st, dir, &socket, build);
-                ctx.agents.release(socket);
-                fin
-            };
+            let fin = supervise_agent(&ctx, &st, dir, &mut lease, build);
             // Roots live until the outputs are packed.
             drop(gc_roots);
-            drop(slot);
+            drop(lease);
             record_finished(&ctx, &key, fin);
-        });
-    }
-}
-
-/// Clean up agent builds without an on-disk record, left by a Start
-/// that raced the previous worker's shutdown. They fail every later
-/// Start on their agent with Busy. Runs after adoption, so adopted
-/// agents are already out of the pool. The query activates every agent,
-/// so idle ones are told to exit again.
-pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>) {
-    for socket in ctx.agents.idle_sockets() {
-        let id = match agents::current_build(&socket) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                if let Err(e) = agents::shutdown(&socket) {
-                    tracing::warn!("agent shutdown {}: {}", socket.display(), chain(&e));
-                }
-                continue;
-            }
-            Err(e) => {
-                tracing::warn!("querying agent {}: {}", socket.display(), chain(&e));
-                continue;
-            }
-        };
-        tracing::warn!(id, "cleaning up an orphaned agent build");
-        // Cleanup is slow. Run it in the background, with the agent
-        // reserved, so the hub connection is not delayed.
-        ctx.agents.reserve(&socket);
-        let slot = ctx.try_slot();
-        let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let _ = agents::kill(&socket, &id);
-            if let Err(e) = agents::cleanup(&socket, &id) {
-                tracing::warn!(id, "orphaned build cleanup failed: {}", chain(&e));
-            } else if let Err(e) = agents::shutdown(&socket) {
-                tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
-            }
-            ctx.agents.release(socket);
         });
     }
 }
