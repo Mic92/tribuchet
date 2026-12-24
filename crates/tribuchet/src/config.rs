@@ -73,7 +73,8 @@ pub struct HubConfig {
     /// (re)serve before declining (lets a patched Nix fall back to a
     /// local build). Covers the startup re-registration window and a
     /// worker's reconnect window; a never-seen platform declines at
-    /// once.
+    /// once. Workers pace their retries by the default, so a shorter
+    /// one may miss them.
     #[serde(default = "default_worker_grace_secs")]
     pub worker_grace_secs: u64,
     /// Optional address (e.g. 127.0.0.1:7438) for the Prometheus
@@ -153,7 +154,7 @@ fn default_hub_listen() -> String {
 fn default_hub_config_dir() -> PathBuf {
     "/etc/tribuchet".into()
 }
-fn default_worker_grace_secs() -> u64 {
+pub const fn default_worker_grace_secs() -> u64 {
     30
 }
 fn default_tailscale_socket() -> PathBuf {

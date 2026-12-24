@@ -14,7 +14,7 @@ use super::caps::system_caps;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
 };
-use super::{WorkerCtx, hostname, loadavg1, msg};
+use super::{HUB_RETRY, WorkerCtx, hostname, loadavg1, msg};
 use crate::chunkio;
 use crate::config::{Auth, WorkerConfig};
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
@@ -42,6 +42,10 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         endpoint = endpoint.tls_config(tls)?;
     }
     let channel = endpoint
+        .connect_timeout(HUB_RETRY)
+        // That ends with TCP, and the pings below start after TLS: notice a
+        // hub that dies in between.
+        .tcp_keepalive(Some(HUB_RETRY))
         // Detect a silently dead hub connection instead of waiting on a
         // half-open TCP session forever.
         .http2_keep_alive_interval(Duration::from_secs(30))
