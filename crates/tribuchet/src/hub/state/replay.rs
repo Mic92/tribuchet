@@ -26,8 +26,16 @@ struct ReplayInner {
     /// Buffer cap hit: the backlog is incomplete, so late dedupe
     /// subscribers must error instead of getting a truncated stream.
     overflowed: bool,
-    subs: Vec<EventTx>,
+    subs: Vec<Sub>,
     done: bool,
+}
+
+/// A client listening, and whether its own Nix can build the key
+/// (canLocal): a client's, not the build's, since clients sharing a key
+/// may differ.
+struct Sub {
+    tx: EventTx,
+    can_local: bool,
 }
 
 fn event_size(ev: &attach_event::Event) -> usize {
@@ -48,11 +56,9 @@ impl Replay {
         let sz = event_size(&ev);
         let ev = AttachEvent { event: Some(ev) };
         let mut inner = self.inner.lock().await;
-        for tx in mem::take(&mut inner.subs) {
-            match tokio::time::timeout(SUB_STALL, tx.send(Ok(ev.clone()))).await {
-                Ok(Ok(())) => inner.subs.push(tx),
-                Ok(Err(_)) => {}
-                Err(_) => tracing::warn!("dropping attach subscriber that stalled"),
+        for sub in mem::take(&mut inner.subs) {
+            if send(&sub.tx, &ev).await {
+                inner.subs.push(sub);
             }
         }
         if inner.overflowed {
@@ -69,7 +75,16 @@ impl Replay {
         inner.events.push(ev);
     }
 
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.subscribe_as(true).await
+    }
+
+    /// A client subscribes, whose own Nix can build the key or not.
+    pub(in crate::hub) async fn subscribe_as(
+        &self,
+        can_local: bool,
+    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
         let mut inner = self.inner.lock().await;
         if inner.overflowed {
             let (tx, rx) = mpsc::channel(1);
@@ -100,9 +115,47 @@ impl Replay {
                 )));
             }
         } else {
-            inner.subs.push(tx);
+            inner.subs.push(Sub { tx, can_local });
         }
         rx
+    }
+
+    /// Send `events` to each client still listening whose own Nix can
+    /// build the key, and drop it (it was declined); the others listen on.
+    /// When no other is left, `events` are published as the build's own,
+    /// as a decline of every client was. How many were declined, and how
+    /// many others still listen.
+    pub(in crate::hub) async fn decline_local(
+        &self,
+        events: Vec<attach_event::Event>,
+    ) -> (usize, usize) {
+        let mut inner = self.inner.lock().await;
+        let open = |s: &&Sub| !s.tx.is_closed();
+        let waiting = inner.subs.iter().filter(open).filter(|s| !s.can_local);
+        let waiting = waiting.count();
+        let declined = inner.subs.iter().filter(open).count() - waiting;
+        if waiting == 0 {
+            drop(inner);
+            for ev in events {
+                self.publish(ev).await;
+            }
+            return (declined, 0);
+        }
+        let events: Vec<_> = (events.into_iter())
+            .map(|e| AttachEvent { event: Some(e) })
+            .collect();
+        for sub in mem::take(&mut inner.subs) {
+            if !sub.can_local {
+                inner.subs.push(sub);
+                continue;
+            }
+            for ev in &events {
+                if !send(&sub.tx, ev).await {
+                    break;
+                }
+            }
+        }
+        (declined, waiting)
     }
 
     /// Close all subscriber streams.
@@ -116,7 +169,20 @@ impl Replay {
     /// dropped count as gone even before publish() prunes them.
     pub(in crate::hub) async fn has_subscribers(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.subs.iter().any(|tx| !tx.is_closed())
+        inner.subs.iter().any(|s| !s.tx.is_closed())
+    }
+}
+
+/// Send `ev` to one subscriber, waiting at most SUB_STALL: whether it
+/// still listens.
+async fn send(tx: &EventTx, ev: &AttachEvent) -> bool {
+    match tokio::time::timeout(SUB_STALL, tx.send(Ok(ev.clone()))).await {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            tracing::warn!("dropping attach subscriber that stalled");
+            false
+        }
     }
 }
 
