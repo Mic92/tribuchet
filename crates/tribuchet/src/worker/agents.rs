@@ -286,10 +286,17 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+    use std::time::Duration;
     use std::{env, thread};
 
+    use tokio::sync::{Notify, Semaphore};
+
+    use crate::chunkstore::ChunkStore;
+    use crate::netpolicy::NetPolicy;
     use crate::tmpdir::pack_zstd_dir;
-    use crate::worker::agent;
+    use crate::worker::resume::ResumeState;
+    use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 
     /// A dev-mode agent (self-bound socket, same uid) plus a staged
     /// tmp dir pack for it, shared by the tests below.
@@ -379,6 +386,52 @@ mod tests {
         assert!(!output.exists());
         assert!(!build.scratch_dir.exists());
         Ok(())
+    }
+
+    /// A build under supervision is ended for its timeout. The builder
+    /// ends by itself, failing, should nothing end it.
+    #[test]
+    fn a_supervised_build_is_ended_for_its_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+        let build_id = "00000000000000000000000000000002";
+        let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
+        let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
+        let pack = fs::File::open(&pack_path).unwrap();
+        let build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+        let chunks = ChunkStore::open(dir.path().join("chunks"), 0).unwrap();
+        let st = ResumeState {
+            dedupe_key: String::new(),
+            build_id: build_id.into(),
+            pid: build.pid,
+            spec: sandbox::SandboxSpec::default(),
+            deadline_unix: unix_now() + 1,
+            max_silent_secs: 0,
+            agent_socket: socket.clone(),
+        };
+        let ctx = WorkerCtx {
+            state_dir: dir.path().into(),
+            sandbox_bin_sh: None,
+            secret_paths: vec![],
+            sandbox: false,
+            slots: Arc::new(Semaphore::new(1)),
+            slot_freed: Notify::new(),
+            resumable: Mutex::default(),
+            emulators: HashMap::new(),
+            fod_isolation: false,
+            fod_network: NetPolicy::default(),
+            max_silent_time: Duration::ZERO,
+            max_log_size: 0,
+            build_memory_max_bytes: None,
+            recursive_nix: false,
+            agents: AgentPool::new(vec![]),
+            cancelled: Mutex::default(),
+            claims: build::Claims::default(),
+            import_jobs: 1,
+            chunks: Arc::new(Mutex::new(chunks)),
+        };
+        let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+        assert_eq!(fin.error, "build timed out");
     }
 
     /// The generated seatbelt profile, applied by a real agent: the

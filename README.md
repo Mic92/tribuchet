@@ -23,8 +23,8 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
