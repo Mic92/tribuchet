@@ -16,6 +16,13 @@ pub const MAX_MSG_SIZE: usize = 64 * 1024 * 1024;
 /// worker); a patched Nix treats it as "build locally instead".
 pub const DECLINE_EXIT_CODE: i32 = 222;
 
+/// The feature of a worker that applies a client's limits
+/// (BuildAssignment's `timeout_secs` and `max_silent_secs`). Not a Nix
+/// system feature: the hub requires it for a build that carries a limit,
+/// and the prefix keeps it apart from those a derivation names itself.
+/// Under the same name a hub's response says that it passes limits on.
+pub const CLIENT_LIMITS: &str = "tribuchet-client-limits";
+
 /// Cap on a single NAR transfer in either direction, enforced by both
 /// hub and worker; a `truncate -s 1P $out` build would otherwise tie
 /// up the peer and fill its disk.
