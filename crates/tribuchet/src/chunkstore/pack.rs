@@ -71,16 +71,21 @@ impl PackWriter {
 
 fn write_index(dir: &Path, id: u64, entries: &[(Hash, u64, u32)]) -> io::Result<()> {
     let tmp = dir.join(format!("{id:016x}.idx.tmp"));
-    let mut f = File::create(&tmp)?;
     let mut buf = Vec::with_capacity(entries.len() * 44);
     for (hash, offset, len) in entries {
         buf.extend_from_slice(hash);
         buf.extend_from_slice(&offset.to_le_bytes());
         buf.extend_from_slice(&len.to_le_bytes());
     }
-    f.write_all(&buf)?;
-    f.sync_data()?;
-    fs::rename(tmp, index_path(dir, id))
+    let write = || {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&buf)?;
+        f.sync_data()?;
+        fs::rename(&tmp, index_path(dir, id))
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub(super) fn load_index(dir: &Path, id: u64) -> io::Result<Vec<(Hash, u64, u32)>> {
