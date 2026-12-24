@@ -157,6 +157,26 @@ authenticated transport).
   builder, sandbox dir) before using it in filesystem operations — a
   compromised hub does not get filesystem primitives on workers.
 
+## Placement
+
+The worker that asks takes the first queued build it can, in the
+queue's order, unless another connected worker that serves it has an
+idle slot (a free slot, not the one build a worker stages ahead while
+every slot is busy) and would be less full with it, or the asker has
+only that lookahead. That worker is woken, and takes it when it asks;
+the asker goes on to the next build (`hub/placement.rs`). A tie stays
+with the asker, and among the others goes to the one connected first.
+
+A worker's fullness is its builds, this one counted, over the cores it
+reported when it registered. Fullness counts only where every worker
+compared, each with an idle slot that serves the build, reported cores
+above 0; otherwise none is less full. A build counts against its worker
+from its dispatch, just after the worker takes it from the queue,
+until it settles: a worker that asks in between ranks without it.
+After a hub restart the builds still running count against no worker
+until each is submitted again by its client and resumed by its
+worker; a worker registering again does not count them.
+
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
