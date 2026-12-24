@@ -81,7 +81,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         &mut active,
         &out_tx,
         ctx,
-        Duration::from_secs(opts.build_timeout_secs),
+        opts.build_timeout_secs.map(Duration::from_secs),
         opts.max_jobs.max(1),
     )
     .await;
@@ -98,7 +98,7 @@ async fn session_loop(
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
     max_jobs: u32,
 ) -> Result<()> {
     let env = LaunchEnv {
@@ -274,7 +274,7 @@ async fn handle_cancel(
 struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
     out_tx: &'a mpsc::Sender<WorkerMessage>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
 }
 
 /// Hand freed slots to staged builds waiting for one.
@@ -348,7 +348,7 @@ fn launch_build(
     ctx: &Arc<WorkerCtx>,
     build: ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
 ) {
     let ctx = ctx.clone();
     let out_tx = out_tx.clone();
