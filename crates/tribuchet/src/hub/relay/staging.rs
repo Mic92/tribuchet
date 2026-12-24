@@ -10,11 +10,12 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_remote::DaemonStore as _;
+use prost::Message as _;
 use tokio::sync::{Semaphore, mpsc};
 use tonic::Status;
 
-use super::send;
 use super::serve::{compute_recipe, serve_need};
+use super::{send, sendable};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -22,7 +23,7 @@ use crate::errors::{Result, err_ctx, err_msg};
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
-    ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
+    ChunkFrame, HubMessage, MAX_MSG_SIZE, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
 };
 
 /// Forget everything rather than track LRU. A miss costs one round trip.
@@ -99,6 +100,8 @@ impl<'a> Staging<'a> {
         };
         let infos = order_by_references(query_path_infos(&self.state.daemon_pool, &upfront).await?);
         let mut manifests: HashMap<String, Manifest> = HashMap::new();
+        // The request, two ids and length prefixes: under twice the request.
+        let mut room = MAX_MSG_SIZE.saturating_sub(2 * self.job.req.encoded_len());
         for info in infos {
             let Some(recipe) = self
                 .state
@@ -107,7 +110,13 @@ impl<'a> Staging<'a> {
             else {
                 continue;
             };
-            manifests.insert(info.store_path.clone(), manifest("", &info, &recipe));
+            let m = manifest("", &info, &recipe);
+            // The worker asks for those that do not fit.
+            let Some(left) = room.checked_sub(m.encoded_len()) else {
+                continue;
+            };
+            room = left;
+            manifests.insert(info.store_path.clone(), m);
             self.sent.push(Arc::new((info, recipe)));
         }
         Ok(self
@@ -143,7 +152,7 @@ impl<'a> Staging<'a> {
                 let m = manifest(&self.job.id, &info, &recipe);
                 self.computing.remove(&info.store_path);
                 self.sent.push(Arc::new((info, recipe)));
-                permit.send(Ok(HubMessage { msg: Some(hub_message::Msg::Manifest(m)) }));
+                permit.send(Ok(sendable(hub_message::Msg::Manifest(m))?));
                 Ok(())
             }
             Some(r) = self.tasks.next(), if !self.tasks.is_empty() => {
@@ -472,6 +481,7 @@ mod tests {
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         }
     }

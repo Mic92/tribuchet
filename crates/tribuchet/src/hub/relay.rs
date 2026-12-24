@@ -11,6 +11,7 @@ use staging::{Staging, stream_tmp_dir};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -18,20 +19,33 @@ use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildResult, CancelBuild, HubMessage, MAX_MSG_SIZE, ResultAck, attach_event,
+    hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
 /// before the hub cancels it on the worker.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
+/// A message over the limit would end the worker's session, and with it
+/// the staging of every other build there.
+fn sendable(msg: hub_message::Msg) -> Result<HubMessage> {
+    let msg = HubMessage { msg: Some(msg) };
+    let size = msg.encoded_len();
+    if size > MAX_MSG_SIZE {
+        return Err(err_msg(format!(
+            "message of {size} bytes for the worker exceeds the limit of {MAX_MSG_SIZE}"
+        )));
+    }
+    Ok(msg)
+}
+
 pub(super) async fn send(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     msg: hub_message::Msg,
 ) -> Result<()> {
     out_tx
-        .send(Ok(HubMessage { msg: Some(msg) }))
+        .send(Ok(sendable(msg)?))
         .await
         .map_err(|_| err_msg("worker connection lost"))
 }
@@ -48,7 +62,6 @@ pub(super) async fn run_job(
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
-    *dispatched = true;
     send(
         out_tx,
         hub_message::Msg::Assignment(BuildAssignment {
@@ -68,6 +81,7 @@ pub(super) async fn run_job(
         }),
     )
     .await?;
+    *dispatched = true;
 
     stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
 
@@ -162,6 +176,7 @@ pub(super) fn msg_name(msg: &worker_message::Msg) -> &'static str {
         worker_message::Msg::Chunk(_) => "ChunkFrame",
         worker_message::Msg::RequestJob(_) => "RequestJob",
         worker_message::Msg::Resumed(_) => "Resumed",
+        worker_message::Msg::Started(_) => "Started",
     }
 }
 

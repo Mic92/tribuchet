@@ -72,8 +72,8 @@ pub struct HubConfig {
     /// Seconds a build waits for a platform we expect a worker to
     /// (re)serve before declining (lets a patched Nix fall back to a
     /// local build). Covers the startup re-registration window and a
-    /// worker's reconnect window; a never-seen platform declines at
-    /// once.
+    /// worker's reconnect window, in which its started builds are kept
+    /// for it; a never-seen platform declines at once.
     #[serde(default = "default_worker_grace_secs")]
     pub worker_grace_secs: u64,
     /// Optional address (e.g. 127.0.0.1:7438) for the Prometheus
@@ -90,7 +90,8 @@ pub struct HubConfig {
     /// When set, the hub rewrites a nix.conf fragment (the
     /// external-builders and max-jobs settings) whenever the
     /// connected-worker set changes, so a local nix-daemon offloads to
-    /// whatever systems are available right now.
+    /// whatever systems are available right now or, for
+    /// `worker_grace_secs`, expected back.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.

@@ -229,6 +229,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 replay,
                 listing: Mutex::new(Some(listing)),
                 attempts: 0,
+                lost: false,
                 queued_at: Instant::now(),
             };
             tracing::info!(id = job.id, system = job.req.system, "queueing build");

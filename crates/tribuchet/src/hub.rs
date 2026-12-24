@@ -37,13 +37,15 @@ pub use serve::run;
 use crate::errors::{Result, chain};
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
-use state::{HubState, Job, WorkerCaps};
+use state::{HubState, Inflight, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-/// A worker-session loss requeues a job at most this many times.
+/// A job is requeued at most this many times after a lost run or a
+/// failure to assign it. A worker lost before the run starts says nothing
+/// about the build and is not counted.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
 /// In tailscale mode the hub asks tailscaled who the peer is on every
@@ -63,8 +65,8 @@ struct WorkerSvc {
     auth: Arc<PeerAuth>,
 }
 
-/// Registers the worker's capabilities while alive; removes them on
-/// drop so admission control tracks actual capacity.
+/// A worker's place in the hub: its capabilities while connected, then,
+/// for the grace, what is kept for its return. Dropping it forgets both.
 struct CapsGuard {
     state: Arc<HubState>,
     id: u64,
@@ -72,25 +74,68 @@ struct CapsGuard {
 }
 
 impl CapsGuard {
-    fn new(state: Arc<HubState>, caps: WorkerCaps) -> Self {
+    /// `keys` are the builds the worker still holds. They replace what
+    /// was kept for it since its last session.
+    fn new(state: Arc<HubState>, caps: WorkerCaps, keys: HashSet<String>) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        {
+            let mut held = state.held.lock().unwrap();
+            let mut workers = state.worker_caps.lock().unwrap();
+            state.departed.lock().unwrap().retain(|old, (c, _)| {
+                let back = c.name == caps.name;
+                if back {
+                    held.remove(old);
+                }
+                !back
+            });
+            held.insert(id, keys);
+            workers.insert(id, caps.clone());
+        }
         // Wake submissions waiting for a capable worker to appear.
         state.caps_changed.notify_waiters();
         state.regen_nix_config();
         Self { state, id, caps }
+    }
+
+    /// The session ended. The worker likely still runs its builds and
+    /// returns shortly: they and its platform wait for it, unless it is
+    /// back already.
+    fn depart(&self) {
+        {
+            let mut held = self.state.held.lock().unwrap();
+            let mut workers = self.state.worker_caps.lock().unwrap();
+            workers.remove(&self.id);
+            let back = |(id, c): (&u64, &WorkerCaps)| *id > self.id && c.name == self.caps.name;
+            if workers.iter().any(back) {
+                held.remove(&self.id);
+            } else {
+                let left = (self.caps.clone(), Instant::now());
+                self.state.departed.lock().unwrap().insert(self.id, left);
+            }
+        }
+        self.state.regen_nix_config();
     }
 }
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
         self.state.worker_caps.lock().unwrap().remove(&self.id);
+        self.state.departed.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
     }
+}
+
+/// A dispatched build's place in the session.
+struct Route {
+    key: String,
+    /// None once the session closed or the worker lost the build.
+    tx: Option<mpsc::Sender<worker_message::Msg>>,
+    since: Instant,
+    /// The worker sent more than a Need: the build has run or has ended.
+    started: bool,
+    /// The last heartbeat listed the key, perhaps for an earlier run.
+    listed: bool,
 }
 
 /// Routes the single worker stream to per-build channels so multiple
@@ -98,24 +143,44 @@ impl Drop for CapsGuard {
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
-    builds: Arc<Mutex<HashMap<String, mpsc::Sender<worker_message::Msg>>>>,
+    builds: Arc<Mutex<HashMap<String, Route>>>,
     closed: Arc<AtomicBool>,
 }
 
 impl Router {
-    fn register(&self, build_id: &str) -> mpsc::Receiver<worker_message::Msg> {
+    fn register(&self, job: &Job) -> mpsc::Receiver<worker_message::Msg> {
         let (tx, rx) = mpsc::channel(64);
-        self.builds.lock().unwrap().insert(build_id.to_string(), tx);
+        let route = Route {
+            key: job.key.clone(),
+            tx: Some(tx),
+            since: Instant::now(),
+            started: false,
+            listed: false,
+        };
+        self.builds.lock().unwrap().insert(job.id.clone(), route);
         rx
     }
 
-    fn unregister(&self, build_id: &str) {
-        self.builds.lock().unwrap().remove(build_id);
+    fn unregister(&self, build_id: &str) -> Option<Route> {
+        self.builds.lock().unwrap().remove(build_id)
+    }
+
+    /// The worker holds the builds `keys`, and no others: one that
+    /// started and is not among them will never have a result.
+    fn holds(&self, keys: &HashSet<String>) {
+        for (id, r) in self.builds.lock().unwrap().iter_mut() {
+            r.listed = keys.contains(&r.key);
+            if r.started && !r.listed && r.tx.take().is_some() {
+                tracing::warn!(id, "worker no longer holds the build");
+            }
+        }
     }
 
     fn close_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        self.builds.lock().unwrap().clear();
+        for r in self.builds.lock().unwrap().values_mut() {
+            r.tx = None;
+        }
     }
 
     fn is_closed(&self) -> bool {
@@ -129,6 +194,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Result(r) => Some(&r.build_id),
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
@@ -168,19 +234,34 @@ async fn route_loop(
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
-            state.held.lock().unwrap().insert(worker, keys);
+            // This adds no key: the hub may have settled the build since.
+            // Once the session is closed, what it held stays as it was.
+            if let Some(held) = state.held.lock().unwrap().get_mut(&worker)
+                && !router.is_closed()
+            {
+                held.retain(|k| keys.contains(k));
+            }
+            router.holds(&keys);
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
         };
         // clone outside the lock: a send must not block other routing
-        let tx = router.builds.lock().unwrap().get(&id).cloned();
-        if let Some(tx) = tx {
-            // send error = job already ended; drop the message
-            drop(tx.send(m).await);
-        } else {
+        let route = router.builds.lock().unwrap().get_mut(&id).map(|r| {
+            r.started |= !matches!(m, worker_message::Msg::Need(_));
+            (r.tx.clone(), r.since)
+        });
+        let Some((Some(tx), since)) = route else {
             tracing::warn!(id, "dropping worker message for unknown build");
+            continue;
+        };
+        if matches!(m, worker_message::Msg::Started(_)) {
+            let staging_ms = since.elapsed().as_millis();
+            tracing::info!(id, staging_ms, "build started");
+            continue;
         }
+        // send error = job already ended; drop the message
+        drop(tx.send(m).await);
     }
     router.close_all();
 }
@@ -267,17 +348,13 @@ async fn worker_loop(
             .collect(),
         max_jobs: register.max_jobs,
     };
-    let caps_guard = CapsGuard::new(state.clone(), caps.clone());
-    let router = Router::default();
-    // Builds this worker still holds from before a hub restart; jobs
-    // with these keys go to it regardless of capacity (their slots are
+    // Builds this worker still holds from before a restart; jobs with
+    // these keys go to it regardless of capacity (their slots are
     // already occupied by them).
+    let keys = register.resumable_keys.iter().cloned().collect();
+    let caps_guard = CapsGuard::new(state.clone(), caps.clone(), keys);
     let worker_id = caps_guard.id;
-    state
-        .held
-        .lock()
-        .unwrap()
-        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    let router = Router::default();
     // The worker's last declared free capacity, decremented per
     // dispatch until its next declaration replaces it.
     let capacity = Arc::new(AtomicU32::new(0));
@@ -300,7 +377,7 @@ async fn worker_loop(
                 break job;
             }
             if capacity.load(Ordering::SeqCst) > 0
-                && let Some(job) = state.take_job(&caps, worker_id).await
+                && let Some(job) = state.take_job(&caps).await
             {
                 capacity.fetch_sub(1, Ordering::SeqCst);
                 break job;
@@ -327,9 +404,10 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
-        let in_rx = router.register(&job.id);
+        let in_rx = router.register(&job);
         tokio::spawn(supervise_job(
             state.clone(),
+            worker_id,
             job,
             router.clone(),
             out_tx.clone(),
@@ -337,18 +415,23 @@ async fn worker_loop(
             sess.clone(),
         ));
     }
-    // Builds in flight fail through their closed router channels.
+    // Builds in flight are requeued through their closed router channels.
     route.abort();
     router.close_all();
-    drop(caps_guard);
+    drop(out_tx);
+    caps_guard.depart();
+    let grace = tokio::time::sleep(state.worker_grace);
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
+    grace.await;
+    drop(caps_guard);
 }
 
 /// Run one dispatched job and settle it: finish, requeue or fail.
 async fn supervise_job(
     state: Arc<HubState>,
-    job: Job,
+    worker: u64,
+    mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
@@ -357,21 +440,61 @@ async fn supervise_job(
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
-    router.unregister(&job.id);
-    // run_job counts the build verdict. Only session/hub-side errors
-    // reach the branches below.
-    let Err(err) = res else {
-        state.finish(&job).await;
-        return;
+    let route = router.unregister(&job.id);
+    // A worker without Started only lists the build.
+    let started = route.as_ref().is_some_and(|r| r.started || r.listed);
+    let gone = route.is_some_and(|r| r.tx.is_none());
+    let unsent = !dispatched && job.attempts < MAX_JOB_ATTEMPTS;
+    // An unlisted job may have a successor of its key.
+    let verdict = res.is_ok() && job.listing.lock().unwrap().is_some();
+    let session_dead = {
+        let mut held = state.held.lock().unwrap();
+        let dead = router.is_closed() || out_tx.is_closed();
+        if dead {
+            router.close_all();
+        }
+        if let Some(held) = held.get_mut(&worker) {
+            if dead && started && res.is_err() {
+                // The worker may still run it: nobody else gets it until
+                // the worker is back or the grace ends (see CapsGuard).
+                held.insert(job.key.clone());
+            } else if verdict || (!dead && !unsent) {
+                // Settled. The next build of this key is a new one.
+                held.remove(&job.key);
+            }
+        }
+        dead
     };
-    let err = chain(&err);
+    // run_job counts the build verdict, and unlists a build nobody waits
+    // for. Only session/hub-side errors reach the branches below.
+    let listed = {
+        let mut listing = job.listing.lock().unwrap();
+        if session_dead && res.is_err() && listing.is_none() {
+            // Its Cancel may be lost. Listed again, it follows the worker
+            // like any build, unless the same one is asked for already.
+            let paths = job.req.outputs.values().cloned().collect();
+            *listing = Inflight::list(&state.inflight, &job.key, paths, &job.replay);
+        }
+        listing.is_some()
+    };
+    let err = match res {
+        Err(e) if listed => chain(&e),
+        _ => {
+            state.finish(&job).await;
+            return;
+        }
+    };
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
-    let session_dead = router.is_closed() || out_tx.is_closed();
-    if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
+    // key) or another one picks it up. take_job counts the run as lost if
+    // the worker does not resume it.
+    job.lost |= (session_dead || gone) && started;
+    if session_dead || gone || unsent {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
+        if !session_dead && !gone {
+            job.attempts += 1;
+        }
         state.requeue(job).await;
     } else {
         tracing::warn!(id = job.id, "build failed: {err}");
@@ -386,7 +509,21 @@ async fn supervise_job(
             }),
         )
         .await;
-        job.replay.publish(attach_event::Event::Error(err)).await;
-        state.finish(&job).await;
+        job.fail(err);
     }
 }
+
+impl Job {
+    /// End the build with an error. No submission joins it any more, and
+    /// a client that stalls holds up nobody.
+    fn fail(self, error: String) {
+        self.unlist();
+        tokio::spawn(async move {
+            self.replay.publish(attach_event::Event::Error(error)).await;
+            self.replay.finish().await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

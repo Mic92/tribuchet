@@ -30,10 +30,16 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // The build is staged and its builder runs. Precedes its first log.
+    Started started = 9;
   }
 }
 
 message Resumed {
+  string build_id = 1;
+}
+
+message Started {
   string build_id = 1;
 }
 

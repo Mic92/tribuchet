@@ -26,7 +26,7 @@ pub(in crate::hub) struct Listing {
 }
 
 impl Inflight {
-    /// None if another in-flight job claims one of `paths`.
+    /// None if another in-flight job has the key or one of `paths`.
     pub(in crate::hub) fn list(
         this: &Arc<Mutex<Self>>,
         key: &str,
@@ -34,7 +34,7 @@ impl Inflight {
         replay: &Arc<Replay>,
     ) -> Option<Listing> {
         let mut inner = this.lock().unwrap();
-        if paths.iter().any(|p| inner.by_path.contains(p)) {
+        if inner.by_key.contains_key(key) || paths.iter().any(|p| inner.by_path.contains(p)) {
             return None;
         }
         inner.by_key.insert(key.to_owned(), replay.clone());

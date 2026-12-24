@@ -58,7 +58,7 @@ impl Drop for Running {
 }
 
 /// Names returned by `relay::msg_name`.
-const MSG_KINDS: [&str; 8] = [
+const MSG_KINDS: [&str; 9] = [
     "Register",
     "Heartbeat",
     "Log",
@@ -67,6 +67,7 @@ const MSG_KINDS: [&str; 8] = [
     "ChunkFrame",
     "RequestJob",
     "Resumed",
+    "Started",
 ];
 
 impl Metrics {
@@ -464,6 +465,7 @@ mod tests {
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         };
         state.queue.lock().await.push_back(job("x86_64-linux"));

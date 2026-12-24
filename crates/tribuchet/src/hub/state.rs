@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
+use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
 
+use super::MAX_JOB_ATTEMPTS;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use crate::config::NixConfig;
@@ -51,9 +53,11 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Times the job went back to the queue after its worker session
-    /// died; capped so a crash-looping build cannot bounce forever.
+    /// Started runs lost with their worker and failures to assign the
+    /// job; capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
+    /// A session ended in its run. Counted once a new run replaces it.
+    pub(super) lost: bool,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
 }
@@ -72,6 +76,7 @@ pub(super) enum Servability {
 }
 
 pub(super) struct HubState {
+    /// Every job here is listed in `inflight`, so a key is queued once.
     pub(super) queue: Mutex<VecDeque<Job>>,
     pub(super) inflight: Arc<StdMutex<Inflight>>,
     pub(super) notify: Notify,
@@ -87,20 +92,22 @@ pub(super) struct HubState {
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
     pub(super) worker_grace: Duration,
-    /// Hub start time and the capabilities of workers whose session
-    /// ended: together they tell `expected_deadline` which platforms are
-    /// still worth waiting for after a restart or a worker drop.
+    /// Hub start time and the workers awaited since their session (by
+    /// id) ended: together they tell `expected_deadline` which platforms
+    /// are still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
-    pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
-    /// worker id -> dedupe keys it can resume
+    pub(super) departed: StdMutex<HashMap<u64, (WorkerCaps, Instant)>>,
+    /// worker id -> dedupe keys it had before this session; for a departed
+    /// worker, those it may still run. No other worker gets these builds.
+    /// Locked before `worker_caps`, and that before `departed`.
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
-    /// When set, the connected-worker set is mirrored to this nix.conf
-    /// fragment on every register/deregister.
+    /// When set, the connected and the `departed` workers are mirrored
+    /// to this nix.conf fragment whenever either set changes.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
 }
@@ -117,13 +124,18 @@ pub(super) struct WorkerCaps {
     pub(super) max_jobs: u32,
 }
 
-/// nix.conf fragment for the connected workers: external-builders over
-/// every served system, and max-jobs at the oversubscribed, capped
-/// aggregate capacity. max-jobs is omitted with no workers, leaving the
-/// base nix.conf default to govern local fallback builds.
-fn render_nix_config(caps: &HashMap<u64, WorkerCaps>, cfg: &NixConfig) -> String {
+/// nix.conf fragment: external-builders over every system a connected or
+/// `departed` worker serves, and max-jobs at the oversubscribed, capped
+/// capacity of the connected ones. max-jobs is omitted with none, leaving
+/// the base nix.conf default to govern local fallback builds.
+fn render_nix_config(
+    caps: &HashMap<u64, WorkerCaps>,
+    departed: &HashMap<u64, (WorkerCaps, Instant)>,
+    cfg: &NixConfig,
+) -> String {
     let systems: BTreeSet<&str> = caps
         .values()
+        .chain(departed.values().map(|(c, _)| c))
         .flat_map(|c| c.systems.keys().map(String::as_str))
         .collect();
     // System names are peer-supplied; Rust Debug is not valid JSON.
@@ -191,8 +203,8 @@ impl HubState {
         }
     }
 
-    /// Mirror the connected-worker set to the nix.conf fragment. Called
-    /// after a register/deregister mutates `worker_caps`.
+    /// Mirror the workers to the nix.conf fragment. Called after
+    /// `worker_caps` or `departed` changes.
     pub(super) fn regen_nix_config(&self) {
         let Some(cfg) = &self.nix_config else {
             return;
@@ -200,7 +212,7 @@ impl HubState {
         // Render and write under the lock so concurrent register/
         // deregister serialize and never leave stale content behind.
         let caps = self.worker_caps.lock().unwrap();
-        let content = render_nix_config(&caps, cfg);
+        let content = render_nix_config(&caps, &self.departed.lock().unwrap(), cfg);
         // Skip the write, and the daemon restart the watching path unit
         // would trigger, when nothing changed (e.g. a worker reconnects
         // with the same capabilities).
@@ -218,29 +230,13 @@ impl HubState {
 }
 
 impl HubState {
-    /// Remember a departed worker's capabilities so a build for the
-    /// platform it served waits for it to reconnect rather than
-    /// declining at once.
-    pub(super) fn record_departed(&self, caps: WorkerCaps) {
-        let now = Instant::now();
-        let mut departed = self.departed.lock().unwrap();
-        // Prune here: expected_deadline() only runs for unservable
-        // submissions, so a healthy fleet would otherwise accumulate
-        // an entry per worker reconnect indefinitely.
-        departed.retain(|(_, at)| now < *at + self.worker_grace);
-        departed.push((caps, now));
-    }
-
     /// Whether a platform can be built now, once an expected worker is
     /// back, or never.
     pub(super) fn servability(&self, system: &str, features: &[String]) -> Servability {
-        if self
-            .worker_caps
-            .lock()
-            .unwrap()
-            .values()
-            .any(|c| c.serves(system, features))
-        {
+        // Held to the end: a worker that registers meanwhile would be in
+        // neither set.
+        let workers = self.worker_caps.lock().unwrap();
+        if workers.values().any(|c| c.serves(system, features)) {
             return Servability::Now;
         }
         self.expected_deadline(system, features)
@@ -256,29 +252,44 @@ impl HubState {
         if now < startup {
             return Some(startup);
         }
-        let mut departed = self.departed.lock().unwrap();
-        departed.retain(|(_, at)| now < *at + self.worker_grace);
-        departed
-            .iter()
+        self.departed
+            .lock()
+            .unwrap()
+            .values()
             .filter(|(c, _)| c.serves(system, features))
             .map(|(_, at)| *at + self.worker_grace)
+            .filter(|due| now < *due)
             .max()
     }
 
-    pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
+    /// Take a queued job for a free slot. One that a worker holds goes
+    /// to it by `take_job_by_key` alone.
+    pub(super) async fn take_job(&self, caps: &WorkerCaps) -> Option<Job> {
         loop {
-            let job = {
+            let mut job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
-                let elsewhere = |key: &str| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(key))
-                };
+                let is_held = |key: &str| held.values().any(|keys| keys.contains(key));
                 let pos = queue
                     .iter()
-                    .position(|j| caps.serves(&j.req.system, &j.features) && !elsewhere(&j.key))?;
+                    .position(|j| caps.serves(&j.req.system, &j.features) && !is_held(&j.key))?;
                 queue.remove(pos)?
             };
+            if mem::take(&mut job.lost) {
+                job.attempts += 1;
+                tracing::warn!(
+                    id = job.id,
+                    attempts = job.attempts,
+                    "build was lost with its worker"
+                );
+            }
+            if job.attempts > MAX_JOB_ATTEMPTS {
+                let err = format!("no worker finished the build in {} attempts", job.attempts);
+                tracing::warn!(id = job.id, "build failed: {err}");
+                Metrics::inc(&self.metrics.failed);
+                job.fail(err);
+                continue;
+            }
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
@@ -290,22 +301,19 @@ impl HubState {
     }
 
     /// Take a queued job `worker` can resume, regardless of its
-    /// capacity. Each held key is honoured once.
+    /// capacity. It keeps the key: the job may come back unsent.
     pub(super) async fn take_job_by_key(&self, worker: u64) -> Option<Job> {
         let mut queue = self.queue.lock().await;
-        let mut held = self.held.lock().unwrap();
-        let keys = held.get_mut(&worker)?;
+        let held = self.held.lock().unwrap();
+        let keys = held.get(&worker)?;
         let pos = queue.iter().position(|j| keys.contains(&j.key))?;
-        let job = queue.remove(pos)?;
-        keys.remove(&job.key);
-        Some(job)
+        queue.remove(pos)
     }
 
     /// Put a job back in the queue after its worker session died,
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -400,6 +408,7 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            lost: false,
             queued_at: Instant::now(),
         }
     }
@@ -416,7 +425,8 @@ mod tests {
             .lock()
             .await
             .push_back(queued("x86_64-linux", replay));
-        state.record_departed(caps("x86_64-linux", &[]));
+        let left = (caps("x86_64-linux", &[]), Instant::now());
+        state.departed.lock().unwrap().insert(1, left);
         state.fail_unservable().await;
         assert_eq!(state.queue.lock().await.len(), 1);
     }
@@ -437,8 +447,8 @@ mod tests {
             .unwrap()
             .insert(7, ["k1".to_string()].into());
         let c = caps("x86_64-linux", &[]);
-        assert!(state.take_job(&c, 8).await.is_none());
-        assert!(state.take_job(&c, 7).await.is_some());
+        assert!(state.take_job(&c).await.is_none());
+        assert!(state.take_job_by_key(7).await.is_some());
     }
 
     #[tokio::test]
@@ -490,7 +500,8 @@ mod tests {
         // Past the startup window but inside the reconnect window.
         let mut state = HubState::for_test(Duration::from_secs(30));
         state.started_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-        state.record_departed(caps("x86_64-linux", &["kvm"]));
+        let left = (caps("x86_64-linux", &["kvm"]), Instant::now());
+        state.departed.lock().unwrap().insert(1, left);
         let kvm = vec!["kvm".to_owned()];
         let kvm_bp = vec!["kvm".to_owned(), "big-parallel".to_owned()];
         // The exact platform it served is still awaited.
@@ -519,7 +530,7 @@ mod tests {
             c.max_jobs = 50;
             c
         });
-        let out = render_nix_config(&workers, &cfg);
+        let out = render_nix_config(&workers, &HashMap::new(), &cfg);
         assert!(
             out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
             "{out}"
@@ -539,7 +550,7 @@ mod tests {
         };
         let mut workers = HashMap::new();
         workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-        let out = render_nix_config(&workers, &cfg);
+        let out = render_nix_config(&workers, &HashMap::new(), &cfg);
         let json = out
             .strip_prefix("external-builders = ")
             .and_then(|s| s.lines().next())
@@ -559,7 +570,7 @@ mod tests {
             oversubscribe_percent: 200,
             max_jobs_cap: 256,
         };
-        let out = render_nix_config(&HashMap::new(), &cfg);
+        let out = render_nix_config(&HashMap::new(), &HashMap::new(), &cfg);
         assert!(out.contains(r#""systems":[]"#), "{out}");
         // No worker -> leave max-jobs to the base nix.conf default so a
         // local fallback build is not run at the offload capacity.
