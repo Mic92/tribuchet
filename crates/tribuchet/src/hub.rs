@@ -29,6 +29,8 @@ use crate::proto::{
 mod chunkcache;
 mod metrics;
 mod relay;
+#[cfg(test)]
+mod send_wait_tests;
 mod serve;
 mod state;
 mod submit;
@@ -42,6 +44,9 @@ use state::{HubState, Job, WorkerCaps};
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
 /// worker that would otherwise pin its builds (and dedupe keys) forever.
+/// A build that waits for room to send that worker something other
+/// than its assignment, in a send not raced with its channel's read,
+/// is still pinned until the worker makes room or the connection ends.
 const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// A worker-session loss requeues a job at most this many times.
 const MAX_JOB_ATTEMPTS: u32 = 3;
@@ -337,7 +342,8 @@ async fn worker_loop(
             sess.clone(),
         ));
     }
-    // Builds in flight fail through their closed router channels.
+    // Builds in flight fail through their closed router channels when
+    // they read them, or while their assignment waits to be sent.
     route.abort();
     router.close_all();
     drop(caps_guard);
