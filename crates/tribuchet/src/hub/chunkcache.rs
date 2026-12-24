@@ -144,11 +144,9 @@ impl ChunkCache {
     }
 
     /// Send the frame of every hash to `tx`, or none unless all are
-    /// cached. Stops at a failed read. Waits for the worker on the pool,
-    /// but a session serves one Need at a time.
+    /// cached and a thread can start. Stops at a failed read.
     pub fn send_all(&self, hashes: HashSet<Hash>, tx: mpsc::Sender<(Hash, Vec<u8>)>) {
-        let chunks = self.chunks.clone();
-        spawn_blocking(move || {
+        let _ = self.on_thread("trib-serve", move |chunks| {
             let frames: Option<Vec<(Hash, FrameRef)>> = {
                 let store = &mut chunks.0.lock().unwrap().store;
                 let locate = |h| store.locate(&h).map(|f| (h, f));
