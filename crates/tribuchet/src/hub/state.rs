@@ -103,8 +103,8 @@ pub(super) struct HubState {
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
     /// When set, the connected-worker set is mirrored to this nix.conf
-    /// fragment on every register/deregister.
-    pub(super) nix_config: Option<NixConfig>,
+    /// fragment on every register/deregister. Locked by the one writer.
+    pub(super) nix_config: Option<StdMutex<NixConfig>>,
     pub(super) chunks: Arc<ChunkCache>,
 }
 
@@ -191,7 +191,7 @@ impl HubState {
             held: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
-            nix_config,
+            nix_config: nix_config.map(StdMutex::new),
             chunks,
         }
     }
@@ -199,13 +199,18 @@ impl HubState {
     /// Mirror the connected-worker set to the nix.conf fragment. Called
     /// after a register/deregister mutates `worker_caps`.
     pub(super) fn regen_nix_config(&self) {
-        let Some(cfg) = &self.nix_config else {
-            return;
-        };
-        // Render and write under the lock so concurrent register/
-        // deregister serialize and never leave stale content behind.
-        let caps = self.worker_caps.lock().unwrap();
-        let content = render_nix_config(&caps, cfg);
+        if let Some(cfg) = &self.nix_config {
+            // A session just woken may be next on this thread.
+            tokio::task::block_in_place(|| self.write_nix_config(cfg));
+        }
+    }
+
+    fn write_nix_config(&self, cfg: &StdMutex<NixConfig>) {
+        // One writer at a time, each rendering at its turn, so concurrent
+        // register/deregister never leave stale content behind. Dispatch
+        // needs worker_caps, so it is not held over the disk.
+        let cfg = cfg.lock().unwrap();
+        let content = render_nix_config(&self.worker_caps.lock().unwrap(), &cfg);
         // Skip the write, and the daemon restart the watching path unit
         // would trigger, when nothing changed (e.g. a worker reconnects
         // with the same capabilities).

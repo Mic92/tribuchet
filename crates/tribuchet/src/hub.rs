@@ -84,14 +84,15 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        // Remember the platform so a build for it briefly waits for the
+        // worker to reconnect instead of declining immediately. Before
+        // the removal: in between, the platform would look unservable.
+        self.state.record_departed(self.caps.clone());
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         // What was left to this session is for the others now.
         self.state.notify.notify_waiters();
         self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
     }
 }
 
