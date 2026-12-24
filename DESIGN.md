@@ -157,6 +157,126 @@ authenticated transport).
   builder, sandbox dir) before using it in filesystem operations — a
   compromised hub does not get filesystem primitives on workers.
 
+## Placement
+
+The worker that asks takes the first queued build it can, in the
+queue's order, unless another connected worker that serves it has an
+idle slot (a free slot, not the one build a worker stages ahead while
+every slot is busy) and ranks before it for the build, or the asker
+has only that lookahead. That worker is woken, and takes it when it
+asks; the asker goes on to the next build (`hub/placement.rs`). A tie
+stays with the asker, and among the others goes to the one connected
+first.
+
+The workers compared for a build, each with an idle slot that serves
+it, rank by where it would finish first: its seconds on a worker of
+factor 1 from its key's runs, over the worker's factor (Worker speed),
+times one plus the worker's fullness with it. Where those seconds, or
+the factor of any worker compared, are unknown, they rank by fullness
+alone, the least full first: a worker never compared for speed has no
+measured factor, not 1. A short build, under 10 s on a worker of
+factor 1 (`SHORT`), ranks instead first where it fits, its worker's
+builds with it expected to use no more cores than the worker has; then
+on the slowest workers compared, those within 1.1x of the slowest
+factor among them (`TIER`); then by fullness. This keeps the faster
+ones' slots for longer builds.
+
+A worker's fullness is the cores its builds are expected to use, this
+one counted, over the cores it reported when it registered. Fullness,
+seconds and factors count only where every worker compared reported
+cores above 0; otherwise none ranks before another. A build counts
+against its worker, at what it was expected to use then, from its
+dispatch, just after the worker takes it from the queue, until it
+settles: a worker that asks in between ranks without it. After a hub
+restart the builds still running count against no worker until each is
+submitted again by its client and resumed by its worker; a worker
+registering again does not count them.
+
+What a build is expected to use comes from what builds of its key used
+(`hub/placement/used.rs`): its system and stem, the name less its
+versions and hashes (`ghc-9.14.1-with-packages` is `ghc-with-packages`,
+not the compiler's `ghc`). It is the median of the cores, CPU time over
+wall time, of the key's last 8 runs that succeeded with a wall time,
+or one core where the key has none.
+
+### Worker speed
+
+Workers differ in how fast they run the same build, and a worker can
+change. The hub models them as uniformly related machines
+(`hub/placement/speed.rs`): build b takes p_b / s_w on worker w, a
+time of its own over a speed factor of the worker's, the same for
+every build. A speed per build and worker would need runs of one key
+on every pair of workers.
+
+The factors are learned from runs whose dispatch was quiet. A run
+teaches speed if it succeeded with a wall time and its dispatch was
+quiet and not resumed. Quiet is tested once, when the build is
+dispatched, on what the hub knows then: the expected cores of the other
+builds dispatched to the worker and not yet settled at most a quarter
+of the cores it reported, not what they used; a worker that reported
+no figure for its cores is never quiet. Builds dispatched to the worker
+later, while the run goes on, are not seen: a busy worker's runs teach
+under load the test missed, and it reads slower than it is. A dispatch
+is resumed when the hub hands a worker a build it still holds, or when
+the worker answers an assignment that it already holds the build
+(`Resumed`): its run may have ended before the dispatch, under a load
+it did not see. A run that is not quiet still counts toward its key's
+seconds (below).
+
+Two runs are compared only if their mean length, in ln, reaches 1 s
+(`SHORTEST`). A build that short takes a worker's fixed cost per build
+more than its own work, and the workers' ratio there is not theirs on
+longer builds. The cut is on the pair's mean, a length both runs
+share, so that which run was noisily short selects neither.
+
+Each run that teaches is compared with each other worker's latest such
+run of its key that came since this worker's previous run of it
+(ln t_a - ln t_b = ln s_b - ln s_a, the build's own time cancelling):
+each pair of runs is compared once, so one run counts in at most two
+comparisons per other worker, with its latest run before and its next
+after. A run's key is the one its expected cores use (Placement), so
+the runs a factor compares are those counted as one build's. The
+factors fit the comparisons by least squares, with two departures:
+
+- A comparison is clamped to within 0.5 in ln of the fit when it is
+  made (`BOUND`). The clamp is not a Huber M-estimate: a comparison is
+  not revisited as the fit moves, so the factors depend on the order
+  runs arrive in.
+- Each pair of workers' comparisons decay with a window of 1,000
+  (`WINDOW`), counted in comparisons of either of its workers: each
+  comparison either takes part in weighs the pair's earlier ones by
+  (1 - 1/1000)^(1/2), so a pair compared only with itself decays by
+  1 - 1/1000 a comparison. A pair no longer compared, as of a worker
+  retired, fades as its other worker is compared with others. A worker
+  that is not compared, as when it is offline, or online with runs
+  never quiet, ages none of its pairs itself, but the others'
+  comparisons age them: its factor fades toward 1, and is relearned
+  when it is compared again. A pair ages by its own workers'
+  comparisons, not by every comparison the hub makes. The square root
+  is the window's unit, a pair's own comparison counting twice: without
+  it a pair compared only with itself decays as at a window of 500.
+
+A prior pulls each ln s toward 0 with the weight of 1.17 comparisons
+(`PRIOR`). A worker never compared has factor 1, and one compared a few
+times lies between 1 and what its comparisons say. Factor 1 is the
+mean, in ln, of each group of workers connected by comparisons,
+directly or through others, those no longer serving included: their
+factors stay in the fit. Factors are relative within a group only; a
+worker never compared is a group of one.
+
+The fit is renewed once per as many taught runs as there are workers
+with a timed run: between, comparisons are clamped around, and factors
+read from, the last fit. Solving costs O(workers^3), so renewing it so
+costs O(workers^2) a taught run.
+
+A build's seconds on a worker of factor 1 are the median, over its
+key's last 8 runs that succeeded with a wall time, of each one's wall
+time times its worker's factor, and on worker w it is expected to run
+them over w's factor. These are read from the factors when asked, not
+kept with the job, as a refit changes the factors. The take reads them
+(Placement): a build's seconds at factor 1 over each worker's measured
+factor, times one plus that worker's fullness.
+
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
@@ -225,6 +345,16 @@ wait on disk until a worker starts again (or expire undelivered).
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
+* Speed's quiet test reads the load at dispatch only: builds dispatched
+  to the worker later, while the run goes on, are not seen (Worker
+  speed). An open question for a later change: test the load over the
+  run's whole lifetime, as the result arrives.
+* While any worker compared for a build (one with an idle slot that
+  serves it) has never been compared for speed, finish and the short
+  rule are off for that build: fullness alone ranks the workers
+  (Placement). A new worker gets a factor once one of its quiet runs
+  and another worker's of the same key reach 1 s in their mean, in ln;
+  until then each build it could take is placed by fullness alone.
 
 ## Deployment
 
