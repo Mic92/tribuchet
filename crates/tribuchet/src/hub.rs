@@ -134,6 +134,8 @@ struct Route {
     since: Instant,
     /// The worker sent more than a Need: the build has run or has ended.
     started: bool,
+    /// The last heartbeat listed the key, perhaps for an earlier run.
+    listed: bool,
 }
 
 /// Routes the single worker stream to per-build channels so multiple
@@ -153,6 +155,7 @@ impl Router {
             tx: Some(tx),
             since: Instant::now(),
             started: false,
+            listed: false,
         };
         self.builds.lock().unwrap().insert(job.id.clone(), route);
         rx
@@ -166,7 +169,8 @@ impl Router {
     /// started and is not among them will never have a result.
     fn holds(&self, keys: &HashSet<String>) {
         for (id, r) in self.builds.lock().unwrap().iter_mut() {
-            if r.started && !keys.contains(&r.key) && r.tx.take().is_some() {
+            r.listed = keys.contains(&r.key);
+            if r.started && !r.listed && r.tx.take().is_some() {
                 tracing::warn!(id, "worker no longer holds the build");
             }
         }
@@ -230,11 +234,12 @@ async fn route_loop(
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
+            // This adds no key: the hub may have settled the build since.
             // Once the session is closed, what it held stays as it was.
             if let Some(held) = state.held.lock().unwrap().get_mut(&worker)
                 && !router.is_closed()
             {
-                held.clone_from(&keys);
+                held.retain(|k| keys.contains(k));
             }
             router.holds(&keys);
         }
@@ -436,7 +441,28 @@ async fn supervise_job(
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     let route = router.unregister(&job.id);
-    let started = route.as_ref().is_some_and(|r| r.started);
+    // A worker without Started only lists the build.
+    let started = route.as_ref().is_some_and(|r| r.started || r.listed);
+    let gone = route.is_some_and(|r| r.tx.is_none());
+    let unsent = !dispatched && job.attempts < MAX_JOB_ATTEMPTS;
+    let session_dead = {
+        let mut held = state.held.lock().unwrap();
+        let dead = router.is_closed() || out_tx.is_closed();
+        if dead {
+            router.close_all();
+        }
+        if let Some(held) = held.get_mut(&worker) {
+            if dead && started && res.is_err() {
+                // The worker may still run it: nobody else gets it until
+                // the worker is back or the grace ends (see CapsGuard).
+                held.insert(job.key.clone());
+            } else if !dead && !unsent {
+                // Settled. The next build of this key is a new one.
+                held.remove(&job.key);
+            }
+        }
+        dead
+    };
     // run_job counts the build verdict, and unlists a build nobody waits
     // for. Only session/hub-side errors reach the branches below.
     let listed = job.listing.lock().unwrap().is_some();
@@ -449,26 +475,13 @@ async fn supervise_job(
     };
     // Neither a dead session nor a failure before the worker saw the
     // assignment is a build verdict: requeue so this worker (by dedupe
-    // key) or another one picks it up.
-    let session_dead = router.is_closed() || out_tx.is_closed();
-    let gone = route.is_some_and(|r| r.tx.is_none());
-    // take_job counts the run as lost if the worker does not resume it.
+    // key) or another one picks it up. take_job counts the run as lost if
+    // the worker does not resume it.
     job.lost |= (session_dead || gone) && started;
-    if session_dead || gone || (!dispatched && job.attempts < MAX_JOB_ATTEMPTS) {
+    if session_dead || gone || unsent {
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
-        if session_dead {
-            // The worker may still run it: nobody else gets it until the
-            // worker is back or the grace ends (see CapsGuard).
-            router.close_all();
-            if let Some(held) = state.held.lock().unwrap().get_mut(&worker) {
-                if started {
-                    held.insert(job.key.clone());
-                }
-                // A worker without Started only lists the build.
-                job.lost |= held.contains(&job.key);
-            }
-        } else if !gone {
+        if !session_dead && !gone {
             job.attempts += 1;
         }
         state.requeue(job).await;

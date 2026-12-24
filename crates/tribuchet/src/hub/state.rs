@@ -97,8 +97,8 @@ pub(super) struct HubState {
     /// are still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<HashMap<u64, (WorkerCaps, Instant)>>,
-    /// worker id -> dedupe keys it can resume; for a departed worker,
-    /// those it may still run. No other worker gets these builds.
+    /// worker id -> dedupe keys it had before this session; for a departed
+    /// worker, those it may still run. No other worker gets these builds.
     /// Locked before `worker_caps`, and that before `departed`.
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// Woken when worker capabilities change so waiting submissions
