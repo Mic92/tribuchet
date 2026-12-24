@@ -6,11 +6,11 @@ let
       name = "tt-par-${n}";
       system = "x86_64-linux";
       builder = builtins.storePath bash + "/bin/bash";
-      # busy-wait 15s of wall clock; two of these finishing in
-      # well under 30s proves they overlapped on the worker
+      # busy-wait 15s, writing its start and end on the worker's clock: two
+      # of these overlapped iff each started before the other ended
       args = [
         "-c"
-        "while [ $SECONDS -lt 15 ]; do :; done; echo done-$n > $out"
+        "s=$EPOCHREALTIME; while [ $SECONDS -lt 15 ]; do :; done; echo \"$s $EPOCHREALTIME\" > $out"
       ];
       inherit n;
     };
