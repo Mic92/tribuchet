@@ -97,8 +97,9 @@ in
       ];
       # the per-build cgroup the sandbox roots its cgroup namespace in
       Delegate = true;
-      # Builders inherit this; match nix-daemon to avoid EMFILE.
+      # Builders inherit these; match nix-daemon to avoid EMFILE and EAGAIN.
       LimitNOFILE = 1048576;
+      TasksMax = 1048576;
       Environment = "RUST_LOG=info";
     };
   };
