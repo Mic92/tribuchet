@@ -14,9 +14,11 @@ pub mod agent;
 #[cfg(target_os = "linux")]
 pub(crate) mod agent_spawn;
 mod agents;
+mod arbiter;
 pub mod binfmt;
 mod build;
 mod caps;
+mod frozen;
 mod logtail;
 mod pins;
 mod resume;
@@ -90,6 +92,9 @@ struct WorkerCtx {
     pub(super) recursive_nix: bool,
     /// The per-uid build agents, one leased per build.
     agents: agents::AgentPool,
+    /// Freezes parallel builds behind the oldest one while that one
+    /// keeps every CPU busy.
+    arbiter: Arc<arbiter::Arbiter>,
     /// Dedupe keys of builds the hub cancelled; the supervising loops
     /// abort them. Keyed like the registry, since a resumed build's
     /// build_id changes while it runs.
@@ -103,24 +108,19 @@ struct WorkerCtx {
 
 impl WorkerCtx {
     /// Reason to abort a running build, evaluated each supervision
-    /// tick. Reads the log file (size for max-log-size, mtime for
-    /// max-silent-time): counters fed by a session-bound tailer freeze
-    /// when the hub session drops and would kill a healthy build.
-    /// `timed_out` carries the caller's deadline check (wall clock vs
-    /// the persisted unix deadline of an adopted build).
+    /// tick. Reads the log file's size for max-log-size (counters fed by
+    /// a session-bound tailer freeze when the hub session drops and
+    /// would kill a healthy build), and takes the caller's checks of its
+    /// deadline (`timed_out`) and max-silent-time (`silent`), both by
+    /// its running time.
     fn abort_reason(
         &self,
         dedupe_key: &str,
         log_path: &Path,
         timed_out: Option<String>,
+        silent: Option<String>,
     ) -> Option<String> {
-        let log = fs::metadata(log_path).ok();
-        let silent = log
-            .as_ref()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.elapsed().ok())
-            .unwrap_or_default();
-        let log_size = log.map_or(0, |m| m.len());
+        let log_size = fs::metadata(log_path).map_or(0, |m| m.len());
         if self.cancelled.lock().unwrap().remove(dedupe_key) {
             return Some("build cancelled".into());
         }
@@ -133,13 +133,7 @@ impl WorkerCtx {
                 self.max_log_size
             ));
         }
-        if !self.max_silent_time.is_zero() && silent > self.max_silent_time {
-            return Some(format!(
-                "build produced no output for {}s",
-                self.max_silent_time.as_secs()
-            ));
-        }
-        None
+        silent
     }
 
     fn resumable_keys(&self) -> Vec<String> {
@@ -377,6 +371,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         build_memory_max_bytes: opts.build_memory_max_bytes,
         recursive_nix: opts.recursive_nix,
         agents: agents::AgentPool::new(opts.agent_sockets.clone()),
+        arbiter: arbiter::Arbiter::new(),
     });
 
     // Ready once local setup is done, not once the hub answers: the
@@ -424,6 +419,40 @@ fn spawn_handover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WorkerCtx {
+        /// A context leasing builds to `agents`, every optional
+        /// feature off.
+        pub(in crate::worker) fn for_test(
+            state_dir: &Path,
+            max_jobs: usize,
+            agents: Vec<PathBuf>,
+        ) -> Arc<Self> {
+            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20).unwrap();
+            Arc::new(Self {
+                state_dir: state_dir.to_path_buf(),
+                sandbox_bin_sh: None,
+                secret_paths: vec![],
+                sandbox: false,
+                slots: Arc::new(Semaphore::new(max_jobs)),
+                slot_freed: Notify::new(),
+                resumable: Mutex::new(HashMap::new()),
+                emulators: HashMap::new(),
+                fod_isolation: false,
+                fod_network: NetPolicy::default(),
+                max_silent_time: Duration::ZERO,
+                max_log_size: 0,
+                build_memory_max_bytes: None,
+                recursive_nix: false,
+                agents: agents::AgentPool::new(agents),
+                cancelled: Mutex::new(HashSet::new()),
+                claims: build::Claims::default(),
+                import_jobs: 1,
+                chunks: Arc::new(Mutex::new(chunks)),
+                arbiter: arbiter::Arbiter::new(),
+            })
+        }
+    }
 
     #[test]
     fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
