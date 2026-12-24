@@ -32,6 +32,8 @@ mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
@@ -288,7 +290,9 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let mut sess = WorkerSession::new();
+    sess.worker.clone_from(&register.worker_name);
+    let sess = Arc::new(sess);
 
     'outer: loop {
         let job = loop {
