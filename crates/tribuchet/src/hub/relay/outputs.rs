@@ -13,10 +13,13 @@ use crate::chunker::{Recipe, decode_chunk, parse_recipe};
 use crate::chunkstore::{Hash, PinGuard};
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::hub::chunkcache::ChunkCache;
-use crate::hub::state::{HubState, Job};
+use crate::hub::state::{Delivery, HubState, Job};
 use crate::proto::{
     HubMessage, Manifest, Need, OutputNar, attach_event, hub_message, worker_message,
 };
+
+#[cfg(test)]
+mod late;
 
 pub(super) struct Announced {
     store_path: String,
@@ -28,6 +31,20 @@ impl Announced {
         let recipe = parse_recipe(&store_path, hashes, sizes)?;
         Ok(Self { store_path, recipe })
     }
+}
+
+/// What the replay keeps of a delivery for a client that joins late. The
+/// pin goes with it: repeats still read back from the cache.
+fn delivery(
+    state: &HubState,
+    pin: PinGuard,
+    outputs: &[Announced],
+    extras: &[(Announced, Manifest)],
+) -> Delivery {
+    let named = |a: &Announced| (a.store_path.clone(), a.recipe.clone());
+    let delivered = outputs.iter().map(named).collect();
+    let added = extras.iter().map(|e| e.0.store_path.clone()).collect();
+    Delivery::new(state.chunks.clone(), pin, delivered, added)
 }
 
 /// Checked to be exactly the requested set: a missing output is a
@@ -73,7 +90,6 @@ pub(super) fn parse_extras(reported: Vec<Manifest>) -> Result<Vec<(Announced, Ma
 struct ChunkSource<'a> {
     cache: &'a ChunkCache,
     needed: HashSet<Hash>,
-    _pin: PinGuard,
     in_rx: &'a mut mpsc::Receiver<worker_message::Msg>,
 }
 
@@ -166,10 +182,12 @@ pub(super) async fn deliver_outputs(
         }),
     )
     .await?;
+    job.replay
+        .deliver(delivery(state, pin, &outputs, &extras))
+        .await;
     let mut src = ChunkSource {
         cache,
         needed,
-        _pin: pin,
         in_rx,
     };
     for a in &outputs {

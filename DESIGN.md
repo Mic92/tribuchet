@@ -161,7 +161,10 @@ authenticated transport).
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
 memory (no database). The hub's replay buffer is capped at 256 MiB per
-build and slow dedupe subscribers are dropped rather than buffered.
+build and slow dedupe subscribers are dropped rather than buffered. A
+client that joins a build past that cap, or rejoins after it was
+dropped, misses the log lines the buffer no longer holds and gets the
+outputs in full: what the buffer let go of is read from the chunk cache.
 
 ### Chunked staging
 
