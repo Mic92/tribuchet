@@ -407,7 +407,8 @@ impl ChunkStore {
                 continue;
             }
             // PinGuard::drop waits for this lock, so no I/O under it.
-            if entry.freq == 0 && !self.pins.lock().unwrap().counts.contains_key(&hash) {
+            let pinned = self.pins.lock().unwrap().counts.contains_key(&hash);
+            if entry.freq == 0 && !pinned {
                 self.map.remove(&hash);
                 if queue == Queue::Small {
                     self.ghost_push(hash);
@@ -419,7 +420,7 @@ impl ChunkStore {
                 Queue::Main => entry.freq.saturating_sub(1),
             };
             let frame = self.frame(id, offset, len);
-            if frame.as_ref().is_err_and(pack::is_lost) {
+            if !pinned && frame.as_ref().is_err_and(pack::is_lost) {
                 self.map.remove(&hash);
                 continue;
             }
