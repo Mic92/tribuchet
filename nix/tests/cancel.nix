@@ -1,6 +1,6 @@
-# First run: the test kills the nix-build client mid-build and expects
-# the hub to cancel the build on the worker (well before the 30s are
-# up). Second run: the same derivation must build to completion,
+# First run: the test kills the nix-build client mid-build while another
+# build waits for a slot and expects the hub to cancel the build on the
+# worker (before the 30s are up). Second run: it must build to completion,
 # proving the cancellation left no stale per-derivation state behind.
 { bash }:
 derivation {

@@ -71,7 +71,7 @@ pub struct Out {
 }
 
 impl Out {
-    fn combined(&self) -> String {
+    pub fn combined(&self) -> String {
         format!("{}{}", self.stdout, self.stderr)
     }
 }
