@@ -48,7 +48,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                 tracing::info!(id = build_id, "adopted finished build awaiting delivery");
                 let fin = FinishedBuild {
                     exit_code,
-                    usage,
+                    usage: *usage,
                     error,
                     outputs,
                     extras,
@@ -199,7 +199,7 @@ pub(super) enum BuildState {
         build_id: String,
         exit_code: i32,
         #[serde(default)]
-        usage: Usage,
+        usage: Box<Usage>,
         error: String,
         outputs: Vec<PackedOutput>,
         #[serde(default)]
@@ -217,7 +217,15 @@ pub(super) struct ResumeState {
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
+    /// When its builder started, Unix seconds, by which the arbiter's
+    /// oldest build leads; absent from a state persisted before it, 0.
+    #[serde(default)]
+    pub(super) started_unix: u64,
     pub(super) deadline_unix: u64,
+    /// The client's max-silent-time (BuildAssignment's); absent from a
+    /// state persisted before it, 0.
+    #[serde(default)]
+    pub(super) max_silent_secs: u64,
     /// Socket of the agent that owns the build, for re-adoption.
     pub(super) agent_socket: PathBuf,
 }
@@ -241,6 +249,7 @@ impl ResumeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::{BuildProfile, BuildUsage};
 
     #[test]
     fn a_finished_state_written_before_usage_existed_still_loads() {
@@ -251,7 +260,7 @@ mod tests {
         else {
             panic!("old finished state did not load");
         };
-        assert_eq!((exit_code, usage), (0, Usage::default()));
+        assert_eq!((exit_code, *usage), (0, Usage::default()));
     }
 
     #[test]
@@ -261,12 +270,21 @@ mod tests {
             cpu_usec: 2_000_000,
             peak_memory_bytes: 1 << 30,
             oom_killed: true,
+            profile: Some(
+                BuildProfile {
+                    running_usec: vec![200_000],
+                    cpu_usec: vec![450_000],
+                    runnable_milli: vec![2500],
+                    memory_bytes: vec![1 << 30],
+                }
+                .into(),
+            ),
         };
         let st = BuildState::Finished {
             dedupe_key: "k".into(),
             build_id: "b".into(),
             exit_code: 1,
-            usage: u,
+            usage: Box::new(u.clone()),
             error: String::new(),
             outputs: vec![],
             extras: vec![],
@@ -275,7 +293,21 @@ mod tests {
         let Ok(BuildState::Finished { usage, .. }) = serde_json::from_str(&json) else {
             panic!("finished state did not round trip");
         };
-        assert_eq!(usage, u);
+        assert_eq!(*usage, u);
+        // A usage persisted before profiles has none.
+        let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
+        let old: Usage = serde_json::from_str(old).unwrap();
+        assert_eq!((old.cpu_usec, old.profile), (2, None));
+        // And the usage report carries the profile to the hub.
+        let sent = BuildUsage::from(u).profile.unwrap();
+        assert_eq!(
+            (sent.running_usec, sent.cpu_usec),
+            (vec![200_000], vec![450_000])
+        );
+        assert_eq!(
+            (sent.runnable_milli, sent.memory_bytes),
+            (vec![2500], vec![1 << 30])
+        );
     }
 
     /// persist() serializes through a borrowing mirror of BuildState.
@@ -287,7 +319,9 @@ mod tests {
             build_id: "b1".into(),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
+            started_unix: 5,
             deadline_unix: 7,
+            max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
         };
         st.persist(dir.path()).unwrap();
@@ -298,5 +332,17 @@ mod tests {
         assert_eq!(back.build_id, "b1");
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, 7);
+        assert_eq!(back.max_silent_secs, 60);
+        assert_eq!(back.started_unix, 5);
+        // A state persisted before the field existed is one without it.
+        let old = json.replace(r#""max_silent_secs":60,"#, "");
+        assert_ne!(old, json);
+        let older = old.replace(r#""started_unix":5,"#, "");
+        assert_ne!(older, old);
+        let BuildState::Running(back) = serde_json::from_str(&older).unwrap() else {
+            panic!("expected Running");
+        };
+        assert_eq!(back.max_silent_secs, 0);
+        assert_eq!(back.started_unix, 0);
     }
 }
