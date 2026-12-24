@@ -10,8 +10,9 @@
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::chown;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,11 +47,22 @@ pub(super) fn init() -> Option<PathBuf> {
 pub(super) fn create(base: &Path, build_id: &str, owner_uid: u32) -> Result<PathBuf> {
     let dir = base.join(format!("build-{build_id}"));
     fs::create_dir(&dir).map_err(err_ctx(format!("creating cgroup {}", dir.display())))?;
-    chown(&dir, Some(owner_uid), None)?;
-    for f in ["cgroup.subtree_control", "cgroup.threads"] {
-        chown(dir.join(f), Some(owner_uid), None)?;
-    }
+    hand_over(&dir, owner_uid, |p, uid, gid| chown(p, uid, gid))?;
     Ok(dir)
+}
+
+/// What of its cgroup `dir` the build's mapped root uid `owner_uid` gets,
+/// each path handed over by `chown`: the dir and the files it manages
+/// subgroups with. Never cgroup.freeze, by which it could thaw itself.
+fn hand_over(
+    dir: &Path,
+    owner_uid: u32,
+    mut chown: impl FnMut(&Path, Option<u32>, Option<u32>) -> io::Result<()>,
+) -> Result<()> {
+    for f in ["", "cgroup.subtree_control", "cgroup.threads"] {
+        chown(&dir.join(f), Some(owner_uid), None)?;
+    }
+    Ok(())
 }
 
 /// Cap the build's memory. memory.max stays agent-owned so the
@@ -71,6 +83,41 @@ pub(super) fn enter(dir: &Path, pid: i32, owner_uid: u32) -> Result<()> {
         .map_err(err_ctx(format!("moving pid {pid} into {}", dir.display())))?;
     chown(dir.join("cgroup.procs"), Some(owner_uid), None)?;
     Ok(())
+}
+
+/// The build's cgroup.freeze under `base`, write-only, for the worker to
+/// freeze and thaw it with while `lease` lasts, and the thread that thaws
+/// at the lease's end; none if that thaw cannot be set up. Opened by the
+/// agent, which owns the file: a worker that is not root can open none.
+pub(super) fn freeze_handle(
+    base: &Path,
+    build_id: &str,
+    lease: &UnixStream,
+) -> Option<(fs::File, thread::JoinHandle<()>)> {
+    let path = base.join(format!("build-{build_id}/cgroup.freeze"));
+    let freeze = fs::OpenOptions::new().write(true).open(path).ok()?;
+    let thaw = (lease.try_clone().ok()?, freeze.try_clone().ok()?);
+    Some((freeze, thaw_when_lease_ends(thaw.0, thaw.1, build_id)))
+}
+
+/// The worker freezes and thaws the build through `freeze`, its
+/// cgroup.freeze, sent with the lease; no freeze may outlive the lease,
+/// however the worker ends it, so the agent thaws the build at its end.
+/// The worker writes nothing on the connection after its call: a read
+/// of `lease` returns only at the end.
+fn thaw_when_lease_ends(
+    mut lease: impl Read + Send + 'static,
+    mut freeze: fs::File,
+    build_id: &str,
+) -> thread::JoinHandle<()> {
+    let id = build_id.to_owned();
+    thread::spawn(move || {
+        let ended = io::copy(&mut lease, &mut io::sink());
+        match freeze.write_all(b"0") {
+            Ok(()) => tracing::info!(id, ?ended, "the lease ended; build thawed"),
+            Err(e) => tracing::debug!(id, "thawing the build as the lease ended: {e}"),
+        }
+    })
 }
 
 /// Kill everything in the build cgroup, wait for it to drain and
@@ -140,7 +187,85 @@ pub(super) fn usage(dir: &Path) -> Usage {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    /// A lease that says when it is first read and ends when told to.
+    struct Lease(Option<mpsc::Sender<()>>, mpsc::Receiver<()>);
+
+    impl Read for Lease {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(reading) = self.0.take() {
+                let _ = reading.send(());
+            }
+            let _ = self.1.recv();
+            Ok(0)
+        }
+    }
+
+    /// The agent thaws a build through the handle's file once the lease
+    /// has ended, and not while it waits for that end.
+    #[test]
+    fn a_build_is_thawed_when_its_lease_ends_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cgroup.freeze");
+        fs::write(&path, "").unwrap();
+        let mut handle = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (reading, read) = mpsc::channel();
+        let (end, ended) = mpsc::channel();
+        let lease = Lease(Some(reading), ended);
+        handle.write_all(b"1").unwrap();
+        let thaw = thaw_when_lease_ends(lease, handle.try_clone().unwrap(), "b");
+        read.recv().expect("the lease is never read");
+        let frozen = fs::read_to_string(&path).unwrap();
+        assert_eq!(frozen, "1", "thawed while the lease lasts");
+        end.send(()).unwrap();
+        thaw.join().unwrap();
+        let thawed = fs::read_to_string(&path).unwrap();
+        assert_eq!(thawed, "10", "not thawed as the lease ended");
+    }
+
+    /// The worker's handle is on its build's cgroup.freeze, not the agent's
+    /// own, write-only, and the agent thaws through it once the worker's
+    /// end of the lease closes, its own end still open.
+    #[test]
+    fn the_freeze_handle_is_on_the_builds_own_cgroup_freeze() {
+        let base = tempfile::tempdir().unwrap();
+        let (own, build) = (base.path(), base.path().join("build-b"));
+        fs::create_dir(&build).unwrap();
+        for dir in [own, build.as_path()] {
+            fs::write(dir.join("cgroup.freeze"), "").unwrap();
+        }
+        let (worker, lease) = UnixStream::pair().unwrap();
+        let (mut handle, thaw) = freeze_handle(own, "b", &lease).expect("a handle");
+        handle.write_all(b"1").unwrap();
+        let read = |dir: &Path| fs::read_to_string(dir.join("cgroup.freeze")).unwrap();
+        assert_eq!((read(&build), read(own)), ("1".into(), String::new()));
+        assert!(handle.read(&mut [0]).is_err(), "readable");
+        drop(worker);
+        thaw.join().unwrap();
+        assert_eq!(read(&build), "10", "not thawed as the lease ended");
+    }
+
+    /// The build's mapped root uid, and only its uid, is handed its cgroup
+    /// and the files it manages subgroups with, not cgroup.freeze.
+    #[test]
+    fn a_build_is_handed_its_cgroup_but_not_its_cgroup_freeze() {
+        let dir = Path::new("/sys/fs/cgroup/agent.service/build-b");
+        let mut handed = Vec::new();
+        hand_over(dir, 100_000, |p, uid, gid| {
+            handed.push((p.to_owned(), uid, gid));
+            Ok(())
+        })
+        .unwrap();
+        let (control, threads) = ("cgroup.subtree_control", "cgroup.threads");
+        let to = |p: PathBuf| (p, Some(100_000), None);
+        assert_eq!(
+            handed,
+            [dir.to_owned(), dir.join(control), dir.join(threads)].map(to)
+        );
+    }
 
     #[test]
     fn usage_reads_cpu_and_peak_memory_from_the_cgroup_files() {
