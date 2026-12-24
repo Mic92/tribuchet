@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -69,19 +70,28 @@ pub struct ChunkStore {
     readers: HashMap<u64, Arc<File>>,
     small: VecDeque<u64>,
     main: VecDeque<u64>,
+    /// Packs not worth evicting until a pin drops.
+    parked: VecDeque<u64>,
     active_small: Option<PackWriter>,
     active_main: Option<PackWriter>,
     small_bytes: u64,
     main_bytes: u64,
     ghost: VecDeque<u64>,
     ghost_set: HashSet<u64>,
-    pins: Arc<Mutex<HashMap<Hash, u32>>>,
+    pins: Arc<Mutex<Pins>>,
     next_id: u64,
+}
+
+#[derive(Default)]
+struct Pins {
+    counts: HashMap<Hash, u32>,
+    /// A hash lost its last pin since the last eviction.
+    released: bool,
 }
 
 /// Keeps a set of hashes exempt from eviction while alive.
 pub struct PinGuard {
-    pins: Arc<Mutex<HashMap<Hash, u32>>>,
+    pins: Arc<Mutex<Pins>>,
     hashes: Vec<Hash>,
 }
 
@@ -89,10 +99,11 @@ impl Drop for PinGuard {
     fn drop(&mut self) {
         let mut pins = self.pins.lock().unwrap();
         for h in &self.hashes {
-            if let Some(n) = pins.get_mut(h) {
+            if let Some(n) = pins.counts.get_mut(h) {
                 *n -= 1;
                 if *n == 0 {
-                    pins.remove(h);
+                    pins.counts.remove(h);
+                    pins.released = true;
                 }
             }
         }
@@ -113,6 +124,7 @@ impl ChunkStore {
             readers: HashMap::new(),
             small: VecDeque::new(),
             main: VecDeque::new(),
+            parked: VecDeque::new(),
             active_small: None,
             active_main: None,
             small_bytes: 0,
@@ -208,7 +220,7 @@ impl ChunkStore {
         let hashes: Vec<Hash> = hashes.into_iter().collect();
         let mut pins = self.pins.lock().unwrap();
         for h in &hashes {
-            *pins.entry(*h).or_default() += 1;
+            *pins.counts.entry(*h).or_default() += 1;
         }
         drop(pins);
         PinGuard {
@@ -299,10 +311,12 @@ impl ChunkStore {
         }
     }
 
-    /// Stops once a full round over main freed nothing (all pinned or
-    /// hot).
+    /// Down to the budget, or until pinned chunks fill at least half
+    /// of every sealed pack in main.
     fn evict(&mut self) -> io::Result<()> {
-        let mut unfreed_round = 0;
+        if mem::take(&mut self.pins.lock().unwrap().released) {
+            self.main.append(&mut self.parked);
+        }
         while self.small_bytes + self.main_bytes > self.budget {
             if self.small_bytes > self.budget / SMALL_FRACTION {
                 if self.small.is_empty() {
@@ -314,37 +328,74 @@ impl ChunkStore {
                     continue;
                 }
             }
-            if self.main.is_empty() {
+            // With packs parked the active one fills up first, or each
+            // chunk would get a pack of its own.
+            if self.main.is_empty() && self.parked.is_empty() {
                 self.seal(Queue::Main)?;
             }
             let Some(id) = self.main.pop_front() else {
-                // Only unsealed small data left. Nothing to evict.
+                // Only parked packs, a little small data and the
+                // active pack left.
                 break;
             };
-            let before = self.small_bytes + self.main_bytes;
             self.retire(id, Queue::Main)
                 .inspect_err(|_| self.main.push_back(id))?;
-            if self.small_bytes + self.main_bytes < before {
-                unfreed_round = 0;
-            } else {
-                unfreed_round += 1;
-                if unfreed_round > self.main.len() {
-                    break;
-                }
-            }
         }
         Ok(())
     }
 
+    /// Bytes of a pack's chunks that are pinned, and that are only hot.
+    fn weigh(&self, id: u64, entries: &[(Hash, u64, u32)]) -> (u64, u64) {
+        let pins = self.pins.lock().unwrap();
+        let (mut pinned, mut hot) = (0, 0);
+        for (hash, offset, len) in entries {
+            if let Some(e) = self.map.get(hash)
+                && (e.pack, e.offset) == (id, *offset)
+            {
+                let bytes = pack::HEADER + u64::from(*len);
+                if pins.counts.contains_key(hash) {
+                    pinned += bytes;
+                } else if e.freq > 0 {
+                    hot += bytes;
+                }
+            }
+        }
+        (pinned, hot)
+    }
+
     /// Evict one pack: small survivors (freq > 0) promote to main,
     /// the rest leave a ghost. Main survivors are copied forward with
-    /// freq - 1 (S3-FIFO reinsertion as log compaction). After an error
-    /// the pack holds what was not copied, and can be tried again.
+    /// freq - 1 (S3-FIFO reinsertion as log compaction). A pack moves
+    /// as it is if a copy would free nothing, or less than its pinned
+    /// chunks weigh. After an error the pack holds what was not copied,
+    /// and can be tried again.
     fn retire(&mut self, id: u64, queue: Queue) -> io::Result<()> {
         let entries = pack::load_index(&self.dir, id).unwrap_or_else(|_| {
             let owned = self.map.iter().filter(|(_, e)| e.pack == id);
             owned.map(|(h, e)| (*h, e.offset, e.len)).collect()
         });
+        let size = self.packs[&id];
+        let (pinned, hot) = self.weigh(id, &entries);
+        let freed = size.saturating_sub(pinned + hot);
+        if freed < pinned || (freed == 0 && hot > 0) {
+            if queue == Queue::Small {
+                self.small_bytes -= size;
+                self.main_bytes += size;
+            } else if hot == 0 {
+                self.parked.push_back(id);
+                return Ok(());
+            } else {
+                for (hash, ..) in &entries {
+                    if let Some(e) = self.map.get_mut(hash)
+                        && e.pack == id
+                    {
+                        e.freq = e.freq.saturating_sub(1);
+                    }
+                }
+            }
+            self.main.push_back(id);
+            return Ok(());
+        }
         let mut copies = Vec::new();
         let mut copied = Ok(());
         for (hash, offset, len) in entries {
@@ -356,7 +407,7 @@ impl ChunkStore {
                 continue;
             }
             // PinGuard::drop waits for this lock, so no I/O under it.
-            if entry.freq == 0 && !self.pins.lock().unwrap().contains_key(&hash) {
+            if entry.freq == 0 && !self.pins.lock().unwrap().counts.contains_key(&hash) {
                 self.map.remove(&hash);
                 if queue == Queue::Small {
                     self.ghost_push(hash);
@@ -403,7 +454,7 @@ impl ChunkStore {
         }
         let _ = fs::remove_file(pack::index_path(&self.dir, id));
         self.readers.remove(&id);
-        let size = self.packs.remove(&id).expect("retiring an unknown pack");
+        self.packs.remove(&id);
         match queue {
             Queue::Small => self.small_bytes -= size,
             Queue::Main => self.main_bytes -= size,

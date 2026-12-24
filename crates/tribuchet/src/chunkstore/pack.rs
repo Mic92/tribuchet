@@ -11,7 +11,7 @@ use super::Hash;
 
 /// bytes preceding the frame payload: u32 len + 32 B hash
 const HEADER_LEN: usize = 4 + 32;
-const HEADER: u64 = HEADER_LEN as u64;
+pub(super) const HEADER: u64 = HEADER_LEN as u64;
 
 pub(super) fn pack_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.pack"))

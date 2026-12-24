@@ -111,7 +111,8 @@ fn pinned_survives_eviction() {
         pinned.iter().all(|p| s.peek(p).is_some()),
         "pinned chunk evicted"
     );
-    assert!(s.peek(&h(20)).is_none());
+    // h(20) stays in the pack it shares with four pinned chunks
+    assert!(s.peek(&h(21)).is_none());
     drop(guard);
     for n in 200..255u8 {
         s.insert(h(n), &frame).unwrap();
