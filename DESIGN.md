@@ -186,6 +186,10 @@ reconnect and resubmit the identical request, whose deterministic
 dedupe key routes it back to the worker holding the build, which
 resumes (or just re-delivers the finished result) instead of building
 again.
+A run of a build this hub itself dispatched and has since ended is
+cancelled once its worker, known by name, has announced it as held
+for longer than the cancellation grace period with no build asking
+for it.
 
 Worker redeploys are plain unit restarts: builds run under the
 per-uid agent services, which hold the log and exit status until a
