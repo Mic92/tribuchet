@@ -145,17 +145,19 @@ async fn stream_path_chunks(
     cache: &Arc<ChunkCache>,
     job: &Job,
     store_path: &str,
-    todo: HashSet<Hash>,
+    mut todo: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Chunk>(cores());
     let path = store_path.to_string();
     let packer = spawn_blocking(move || {
         chunk_store_path(Path::new(&path), |c| {
-            if todo.contains(&c.hash) && tx.blocking_send(c).is_err() {
+            if todo.remove(&c.hash) && tx.blocking_send(c).is_err() {
                 return Err(err_msg("chunk consumer gone"));
             }
-            Ok(true)
+            // With the last one the worker may start the build. An error
+            // in the rest of the path must not end it.
+            Ok(!todo.is_empty())
         })
     });
     let mut frames = ReceiverStream::new(rx)
