@@ -26,6 +26,8 @@ use crate::proto::{
     CancelBuild, HubMessage, Register, WorkerMessage, attach_event, hub_message, worker_message,
 };
 
+#[cfg(test)]
+mod abandon_tests;
 mod chunkcache;
 mod metrics;
 mod relay;
