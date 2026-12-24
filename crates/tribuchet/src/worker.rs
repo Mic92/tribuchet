@@ -29,31 +29,38 @@ pub use userns::{USERNS_HOLD_ARG, hold_stage as userns_hold_stage};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmonia_store_remote::DaemonClient;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, mpsc};
 
 use caps::host_system;
 use logtail::spawn_log_tail;
-use resume::{ResumableBuild, adopt_builds, spawn_resumable_reaper, sweep_orphaned_agent_builds};
+use resume::{
+    ResumableBuild, adopt_builds, spawn_agent_rescan, spawn_resumable_reaper,
+    sweep_orphaned_agent_builds,
+};
 
 use crate::chunkstore::ChunkStore;
 use crate::config::WorkerConfig;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
+use crate::proto::{BuildAssignment, LogChunk, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
+
+/// The numbers of waits for an agent and their takeovers, none given twice.
+static WAITS: AtomicU64 = AtomicU64::new(1);
 
 /// Per-process context threaded through builds.
 struct WorkerCtx {
@@ -65,9 +72,12 @@ struct WorkerCtx {
     secret_paths: Vec<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sandbox: bool,
-    /// One permit per concurrent build.
-    slots: Arc<Semaphore>,
-    /// A `Slot` dropped. The session loop re-declares capacity.
+    /// Slots taken (Slot), at most `jobs()` as read when each was.
+    held: Mutex<usize>,
+    /// The max-jobs setting.
+    max_jobs: usize,
+    /// A `Slot` dropped or an agent joined. The session loop
+    /// re-declares capacity.
     slot_freed: Notify,
     /// dedupe_key -> build past staging; survives session loss so a
     /// replacement hub can resume instead of rebuilding.
@@ -107,12 +117,14 @@ impl WorkerCtx {
     /// max-silent-time): counters fed by a session-bound tailer freeze
     /// when the hub session drops and would kill a healthy build.
     /// `timed_out` carries the caller's deadline check (wall clock vs
-    /// the persisted unix deadline of an adopted build).
+    /// the persisted unix deadline of an adopted build), `max_silent`
+    /// the build's own max-silent-time, zero for none.
     fn abort_reason(
         &self,
         dedupe_key: &str,
         log_path: &Path,
         timed_out: Option<String>,
+        max_silent: Duration,
     ) -> Option<String> {
         let log = fs::metadata(log_path).ok();
         let silent = log
@@ -133,10 +145,10 @@ impl WorkerCtx {
                 self.max_log_size
             ));
         }
-        if !self.max_silent_time.is_zero() && silent > self.max_silent_time {
+        if !max_silent.is_zero() && silent > max_silent {
             return Some(format!(
                 "build produced no output for {}s",
-                self.max_silent_time.as_secs()
+                max_silent.as_secs()
             ));
         }
         None
@@ -166,6 +178,15 @@ impl WorkerCtx {
                     // registry lock held right here.
                     t.done.store(true, Ordering::Relaxed);
                 }
+                // A session taking over a waiting build is told of the
+                // wait, under a new number: a note still pending for the
+                // session before is not. Telling spawns a task: this runs
+                // in a tokio runtime.
+                e.worker_name.clone_from(&a.worker_name);
+                if e.waiting_for_agent {
+                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
+                }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),
                     a.dedupe_key.clone(),
@@ -178,6 +199,59 @@ impl WorkerCtx {
             None => false,
         }
     }
+
+    /// Mark the build keyed `key` as waiting for a build agent, or not,
+    /// numbering the entry anew. A wait that starts is told to the
+    /// session the registry holds the build for, under its build id: not
+    /// the launching session, which a takeover may have replaced before
+    /// the wait; adopt_assignment tells each later one. Both decide under
+    /// the registry lock. A start runs in a tokio runtime (tell_wait).
+    fn wait_for_agent(self: &Arc<Self>, key: &str, waiting: bool) {
+        if let Some(e) = self.resumable.lock().unwrap().get_mut(key) {
+            e.waiting_for_agent = waiting;
+            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = e.out_tx.as_ref().filter(|_| waiting) {
+                self.tell_wait(key, e.wait, tx);
+            }
+        }
+    }
+
+    /// Tell session `tx` once, off the registry lock, that the build keyed
+    /// `key` waits for an agent: a full session holds up neither the build
+    /// nor its cancel and is told once it has room, unless the entry's
+    /// number moved on from `wait` or another session holds the build. A
+    /// closed session never: its end drops the receiver and ends the task.
+    fn tell_wait(self: &Arc<Self>, key: &str, wait: u64, tx: &mpsc::Sender<WorkerMessage>) {
+        let (ctx, key, tx) = (self.clone(), key.to_owned(), tx.clone());
+        tokio::spawn(async move {
+            let Ok(room) = tx.reserve().await else {
+                return;
+            };
+            let map = ctx.resumable.lock().unwrap();
+            let held =
+                |e: &&ResumableBuild| (e.out_tx.as_ref()).is_some_and(|t| t.same_channel(&tx));
+            if let Some(e) = map.get(&key).filter(|e| e.wait == wait).filter(held) {
+                room.send(waiting_note(e));
+            }
+        });
+    }
+}
+
+/// The note on a build's wait for a build agent, for the session in the
+/// registry entry `e`, naming the worker as the hub knows it.
+fn waiting_note(e: &ResumableBuild) -> WorkerMessage {
+    let name = if e.worker_name.is_empty() {
+        hostname()
+    } else {
+        e.worker_name.clone()
+    };
+    let data = format!(
+        "tribuchet: no build agent on worker {name} is free or reachable; waiting for one\n"
+    );
+    msg(worker_message::Msg::Log(LogChunk {
+        build_id: e.build_id.clone(),
+        data: data.into_bytes(),
+    }))
 }
 
 /// 1-minute load average for the heartbeat; informational only, the
@@ -236,25 +310,56 @@ fn msg(m: worker_message::Msg) -> WorkerMessage {
     WorkerMessage { msg: Some(m) }
 }
 
-/// A build slot. Dropping it wakes the session loop.
+/// A build slot. Dropping it frees the slot, then wakes the session
+/// loop to hand it to a staged build.
 pub(crate) struct Slot {
-    _permit: OwnedSemaphorePermit,
     ctx: Arc<WorkerCtx>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        // Free first: a loop woken before would find no free slot and
+        // wait for a wake that does not come.
+        *self.ctx.held.lock().unwrap() -= 1;
         self.ctx.slot_freed.notify_one();
     }
 }
 
 impl WorkerCtx {
+    /// Builds that can run at once: one per reachable agent, at most
+    /// max-jobs.
+    fn jobs(&self) -> usize {
+        self.max_jobs.min(self.agents.usable())
+    }
+
+    /// Slots a build can take now.
+    fn free_slots(&self) -> usize {
+        let held = *self.held.lock().unwrap();
+        self.jobs().saturating_sub(held)
+    }
+
+    /// A free slot, checked and taken under `held`'s lock: two callers
+    /// never take the same one.
     fn try_slot(self: &Arc<Self>) -> Option<Slot> {
-        let permit = self.slots.clone().try_acquire_owned().ok()?;
-        Some(Slot {
-            _permit: permit,
-            ctx: self.clone(),
-        })
+        self.slot_after(|| {})
+    }
+
+    /// Take agent `socket`, which runs a build already, out of the pool
+    /// with a slot, in one step: no caller takes the slot an agent back
+    /// from down frees before this one does.
+    fn reserve(self: &Arc<Self>, socket: &Path) -> Option<Slot> {
+        self.slot_after(|| self.agents.reserve(socket))
+    }
+
+    /// `first`, then a free slot, under `held`'s lock.
+    fn slot_after(self: &Arc<Self>, first: impl FnOnce()) -> Option<Slot> {
+        let mut held = self.held.lock().unwrap();
+        first();
+        if *held >= self.jobs() {
+            return None;
+        }
+        *held += 1;
+        Some(Slot { ctx: self.clone() })
     }
 }
 
@@ -331,23 +436,15 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         }
     }
     if let Some(dir) = &opts.agent_sockets_dir {
-        let mut found: Vec<PathBuf> = fs::read_dir(dir)
-            .map_err(|e| err_msg(format!("agent-sockets-dir {}: {e}", dir.display())))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "sock"))
-            .collect();
-        found.sort();
+        let found = agent_sockets_in(dir)
+            .map_err(|e| err_msg(format!("agent-sockets-dir {}: {e}", dir.display())))?;
         opts.agent_sockets.extend(found);
     }
-    // Every build runs on one agent, so the agent list bounds
-    // concurrency.
+    // Every build runs on one agent, so the reachable agents bound
+    // concurrency (WorkerCtx::jobs).
     if opts.agent_sockets.is_empty() {
         return Err(err_msg("agent-sockets must list at least one build agent"));
     }
-    opts.max_jobs = opts
-        .max_jobs
-        .min(u32::try_from(opts.agent_sockets.len()).unwrap_or(u32::MAX));
     if cfg!(target_os = "macos") && opts.build_memory_max_bytes.is_some() {
         tracing::warn!("build-memory-max is not enforced on macOS");
     }
@@ -362,7 +459,8 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         sandbox_bin_sh: opts.sandbox_bin_sh.clone(),
         secret_paths: vec![opts.key.clone()],
         sandbox: opts.sandbox,
-        slots: Arc::new(Semaphore::new(opts.max_jobs.max(1) as usize)),
+        held: Mutex::new(0),
+        max_jobs: opts.max_jobs.max(1) as usize,
         slot_freed: Notify::new(),
         import_jobs: opts.import_jobs.max(1) as usize,
         chunks: open_chunk_store(&opts)?,
@@ -387,7 +485,8 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     spawn_resumable_reaper(ctx.clone());
     spawn_handover();
     adopt_builds(&ctx).await;
-    sweep_orphaned_agent_builds(&ctx);
+    sweep_orphaned_agent_builds(&ctx, ctx.agents.idle_sockets());
+    spawn_agent_rescan(ctx.clone(), opts.agent_sockets_dir.clone());
 
     // Reconnect with backoff: a hub restart must not drain the fleet.
     let mut backoff = Duration::from_secs(1);
@@ -409,6 +508,17 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     }
 }
 
+/// The `*.sock` entries of agent-sockets-dir, sorted.
+fn agent_sockets_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "sock"))
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
 /// SIGTERM (unit stop or restart): exit immediately. All resumable
 /// state is already on disk and builds run in their own process
 /// groups/cgroups (KillMode=process), so a replacement worker
@@ -424,6 +534,40 @@ fn spawn_handover() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl WorkerCtx {
+        /// A context leasing builds to `agents`, every optional
+        /// feature off.
+        pub(in crate::worker) fn for_test(
+            state_dir: &Path,
+            max_jobs: usize,
+            agents: Vec<PathBuf>,
+        ) -> Result<Arc<Self>> {
+            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20)?;
+            Ok(Arc::new(Self {
+                state_dir: state_dir.to_path_buf(),
+                sandbox_bin_sh: None,
+                secret_paths: vec![],
+                sandbox: false,
+                held: Mutex::new(0),
+                max_jobs,
+                slot_freed: Notify::new(),
+                resumable: Mutex::new(HashMap::new()),
+                emulators: HashMap::new(),
+                fod_isolation: false,
+                fod_network: NetPolicy::default(),
+                max_silent_time: Duration::ZERO,
+                max_log_size: 0,
+                build_memory_max_bytes: None,
+                recursive_nix: false,
+                agents: agents::AgentPool::new(agents),
+                cancelled: Mutex::new(HashSet::new()),
+                claims: build::Claims::default(),
+                import_jobs: 1,
+                chunks: Arc::new(Mutex::new(chunks)),
+            }))
+        }
+    }
 
     #[test]
     fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
