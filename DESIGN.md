@@ -161,7 +161,11 @@ authenticated transport).
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
 memory (no database). The hub's replay buffer is capped at 256 MiB per
-build and slow dedupe subscribers are dropped rather than buffered.
+build; slow dedupe subscribers are left behind rather than buffered. A
+client that joins a build past that cap, or that the cap overtakes,
+misses the log lines the buffer no longer holds, told so, and gets the
+outputs in full: what the buffer let go of is read from the chunk cache,
+which keeps them until ten minutes after the build ends.
 
 ### Chunked staging
 
@@ -213,6 +217,9 @@ wait on disk until a worker starts again (or expire undelivered).
 * Results are kept until the hub acknowledges them, but log replay
   offsets advance when a chunk is handed to the session, so a few log
   lines in flight when a session dies are skipped on resume.
+* The attach socket sets no HTTP/2 keepalive: an attach client that
+  stays connected but reads nothing keeps its stream while its build
+  runs.
 * Cancellation is lazy: a dispatched build whose attach clients are
   all gone is killed only after a grace period, and an abandoned
   queued job is dropped when a worker would have picked it up, not
