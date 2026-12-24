@@ -89,7 +89,8 @@ pub struct Options {
 /// The one build this agent holds, from Start until Cleanup.
 struct Build {
     id: String,
-    /// Builder pid, also its process group.
+    /// Pid and process group of the builder, or in a Linux sandbox of the
+    /// setup stage, which the builder dies with.
     pid: i32,
     /// Scratch dir the build runs in (`<scratch_root>/build`).
     dir: PathBuf,

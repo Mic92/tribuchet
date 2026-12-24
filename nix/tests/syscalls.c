@@ -60,6 +60,7 @@ int main(void)
     answer("openat2", syscall(SYS_openat2, AT_FDCWD, "f", &how, sizeof how));
     answer("open-setuid", open("g", O_WRONLY | O_CREAT, 04755));
     answer("mkdir-setgid", mkdir("d", 02755));
+    printf("session %d\n", (int)getsid(0));
     answer("i386-getpid", i386_getpid());
     /* The filter judges the call before the kernel does; what the
      * kernel then answers depends on whether it has the x32 ABI. */

@@ -14,8 +14,8 @@ use rustix::net::{
     SocketType, recv, sendmsg, socket_with,
 };
 use rustix::process::{
-    DumpableBehavior, Gid, Pid, Resource, Rlimit, Uid, WaitOptions, getrlimit, pivot_root,
-    set_dumpable_behavior, setrlimit, umask, waitpid,
+    DumpableBehavior, Gid, Pid, Resource, Rlimit, Signal, Uid, WaitOptions, getrlimit, pivot_root,
+    set_dumpable_behavior, set_parent_process_death_signal, setrlimit, setsid, umask, waitpid,
 };
 use rustix::stdio::dup2_stdin;
 use rustix::system::{setdomainname, sethostname};
@@ -371,6 +371,12 @@ fn setup(p: &SetupParams) -> io::Result<()> {
     if !fork_into_pid_ns(p.status_file)? {
         unreachable!("parent never returns");
     }
+    // Out of the shim's process group, as under Nix, so that `kill 0` in
+    // the build spares the shim. A kill of that group still has to reach
+    // the builder, so it dies with the shim; that comes first, so that no
+    // kill falls between the two.
+    set_parent_process_death_signal(Some(Signal::KILL)).map_err(ioerr("PR_SET_PDEATHSIG"))?;
+    setsid().map_err(ioerr("setsid"))?;
 
     mount_filesystems(p)?;
 
