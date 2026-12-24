@@ -11,10 +11,16 @@ use rustix::thread::set_name;
 /// A multi-threaded runtime whose worker and blocking-pool threads carry
 /// `name`. Mirrors the defaults of `Runtime::new` otherwise.
 pub fn runtime(name: &'static str) -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name(name)
-        .build()
+    builder().thread_name(name).build()
+}
+
+/// Eager driver hand-off: a worker woken by the I/O or timer driver wakes
+/// another to take the driver over before it polls a task, so one
+/// blocked task no longer stops every timer and socket.
+pub(crate) fn builder() -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_multi_thread();
+    b.enable_all().enable_eager_driver_handoff();
+    b
 }
 
 /// Rename the calling OS thread (Linux caps the name at 15 bytes), to tag
