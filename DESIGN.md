@@ -163,6 +163,13 @@ MVP targets 2–10 workers and a few clients: all scheduler state is in
 memory (no database). The hub's replay buffer is capped at 256 MiB per
 build and slow dedupe subscribers are dropped rather than buffered.
 
+Each worker reports, when it registers (`worker/caps.rs`), the CPUs its
+own affinity and CPU quota allow, and the memory its builds may use:
+MemTotal, or the `memory.max` in `/sys/fs/cgroup` where that is lower
+(a container's limit). A worker that cannot tell leaves either unset,
+as one older than these fields does. The hub logs both; hub.toml holds
+no table of workers.
+
 ### Chunked staging
 
 A manifest is a path's FastCDC chunk boundaries and BLAKE3 hashes; the
