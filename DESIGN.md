@@ -49,9 +49,12 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
-   Otherwise it queues the request for a worker matching `system` (and
-   later: required features). A system no connected worker serves is
-   rejected immediately; otherwise submitters block and Nix's max-jobs
+   Otherwise it queues the request for a worker matching `system` and
+   its required features. A build for a system that no connected
+   worker serves is declined, so Nix can build it locally, once no
+   worker is expected for it: `worker-grace-secs` after the hub's
+   start or after the last worker serving it left. Otherwise
+   submitters block and Nix's max-jobs
    bounds parallelism.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
@@ -213,6 +216,8 @@ wait on disk until a worker starts again (or expire undelivered).
 * Results are kept until the hub acknowledges them, but log replay
   offsets advance when a chunk is handed to the session, so a few log
   lines in flight when a session dies are skipped on resume.
+* An output delivery fails its build when the hub's chunk cache cannot
+  store or read back a chunk of it.
 * Cancellation is lazy: a dispatched build whose attach clients are
   all gone is killed only after a grace period, and an abandoned
   queued job is dropped when a worker would have picked it up, not
@@ -222,6 +227,10 @@ wait on disk until a worker starts again (or expire undelivered).
   dedupe behaviour).
 * The Linux builder keeps the worker's kernel uid (remapped in the user
   namespace); there is no dedicated unprivileged build user yet.
+* Attach declines every build in a diverted store (`realStoreDir`
+  other than `storeDir`) before submitting it to the hub, fixed-output
+  ones included: a client Nix that can build locally then builds it in
+  its host's network.
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
