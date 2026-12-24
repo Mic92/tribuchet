@@ -30,7 +30,15 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
+    // Answer to the hub's Need for output chunks where the worker has
+    // no finished result under that build id, or has one and cannot
+    // read it. The run under that build id is lost.
+    ResultGone result_gone = 10;
   }
+}
+
+message ResultGone {
+  string build_id = 1;
 }
 
 message Resumed {
