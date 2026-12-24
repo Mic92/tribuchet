@@ -25,6 +25,9 @@ use crate::proto::{
     ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
 };
 
+#[cfg(test)]
+mod daemon_tests;
+
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
 
@@ -344,13 +347,35 @@ async fn query_path_info_chunk(
         .await
         .map_err(err_ctx("connecting to the local nix-daemon"))?;
     let mut out = Vec::with_capacity(paths.len());
+    // The pool keeps a connection whose daemon process has ended, and
+    // discards it when a query on it fails. So a query that fails on its
+    // connection, not by the daemon's answer, is asked again: once for
+    // each connection the pool kept at the first failure and once more,
+    // on a connection opened after it. What that one gives is final.
+    let mut again = None;
     for p in paths {
         let sp: StorePath = store_dir.parse(p)?;
-        let info = guard
-            .execute(|c| c.query_path_info(&sp))
-            .await
-            .map_err(err_ctx(format!("querying path info for {p}")))?
-            .ok_or_else(|| err_msg(format!("{p} is not a valid path in the local store")))?;
+        let info = loop {
+            let asked = guard.execute(|c| c.query_path_info(&sp)).await;
+            let lost = asked
+                .as_ref()
+                .is_err_and(|e| matches!(e.kind(), harmonia_store_remote::DaemonErrorKind::IO(_)));
+            if !lost {
+                break asked;
+            }
+            let left = again.unwrap_or(pool.stats().await.0 + 1);
+            if left == 0 {
+                break asked;
+            }
+            again = Some(left - 1);
+            drop(guard);
+            guard = pool
+                .acquire()
+                .await
+                .map_err(err_ctx("connecting to the local nix-daemon"))?;
+        }
+        .map_err(err_ctx(format!("querying path info for {p}")))?
+        .ok_or_else(|| err_msg(format!("{p} is not a valid path in the local store")))?;
         out.push(Info {
             store_path: p.clone(),
             msg: PathInfoMsg {
