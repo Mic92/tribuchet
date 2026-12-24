@@ -130,6 +130,14 @@
             }
           );
 
+          nixos-test-spread = pkgs.testers.runNixOSTest (
+            import ./nix/test.nix {
+              tribuchet = self.packages.x86_64-linux.default;
+              nixosModule = self.nixosModules.default;
+              phase = "spread";
+            }
+          );
+
           nixos-test-nspawn = pkgs.testers.runNixOSTest (
             import ./nix/test.nix {
               tribuchet = self.packages.x86_64-linux.default;
