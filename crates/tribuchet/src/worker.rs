@@ -48,7 +48,7 @@ use crate::config::WorkerConfig;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
-use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
+use crate::proto::{BuildAssignment, Resumed, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
 /// Connection to the local nix-daemon; one per active build so its
@@ -149,15 +149,19 @@ impl WorkerCtx {
     /// Re-point an already-held build (same dedupe key) at the
     /// assignment's new build_id and session; true if one existed.
     /// A tailer streams the log to the new session from the persisted
-    /// offset and keeps following it.
+    /// offset and keeps following it. Resumed is sent first: the build
+    /// may end just now and send its result.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
+        room: mpsc::Permit<'_, WorkerMessage>,
     ) -> bool {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
+                let build_id = a.build_id.clone();
+                room.send(msg(worker_message::Msg::Resumed(Resumed { build_id })));
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 if let Some(t) = e.log_tail.take() {

@@ -21,8 +21,7 @@ use crate::config::{Auth, WorkerConfig};
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, Heartbeat, HubMessage, MAX_MSG_SIZE, Need, Register,
-    RequestJob, Resumed, WorkerMessage, hub_message, worker_hub_client::WorkerHubClient,
-    worker_message,
+    RequestJob, WorkerMessage, hub_message, worker_hub_client::WorkerHubClient, worker_message,
 };
 use crate::sd;
 
@@ -323,17 +322,14 @@ async fn handle_assignment(
     out_tx: &mpsc::Sender<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
 ) -> Result<Option<String>> {
+    let room = out_tx.reserve().await;
+    let room = room.map_err(|_| err_msg("hub connection lost"))?;
     // A key we already hold means a hub (likely freshly restarted)
     // re-dispatched a build we are running or have finished: adopt
     // the new build_id and deliver the result when there is one,
     // instead of building again.
-    if ctx.adopt_assignment(&a, out_tx) {
+    if ctx.adopt_assignment(&a, out_tx, room) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
-        out_tx
-            .send(msg(worker_message::Msg::Resumed(Resumed {
-                build_id: a.build_id.clone(),
-            })))
-            .await?;
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key));
         return Ok(None);
