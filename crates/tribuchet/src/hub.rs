@@ -37,7 +37,7 @@ pub use serve::run;
 use crate::errors::{Result, chain};
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
-use state::{HubState, Job, WorkerCaps};
+use state::{HubState, Inflight, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
@@ -465,7 +465,16 @@ async fn supervise_job(
     };
     // run_job counts the build verdict, and unlists a build nobody waits
     // for. Only session/hub-side errors reach the branches below.
-    let listed = job.listing.lock().unwrap().is_some();
+    let listed = {
+        let mut listing = job.listing.lock().unwrap();
+        if session_dead && res.is_err() && listing.is_none() {
+            // Its Cancel may be lost. Listed again, it follows the worker
+            // like any build, unless the same one is asked for already.
+            let paths = job.req.outputs.values().cloned().collect();
+            *listing = Inflight::list(&state.inflight, &job.key, paths, &job.replay);
+        }
+        listing.is_some()
+    };
     let err = match res {
         Err(e) if listed => chain(&e),
         _ => {
