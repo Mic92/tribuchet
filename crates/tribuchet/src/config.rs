@@ -90,7 +90,9 @@ pub struct HubConfig {
     /// When set, the hub rewrites a nix.conf fragment (the
     /// external-builders and max-jobs settings) whenever the
     /// connected-worker set changes, so a local nix-daemon offloads to
-    /// whatever systems are available right now.
+    /// whatever systems are available right now. Beside it, at the
+    /// fragment's path with `.machines.json` appended, it keeps the
+    /// connected workers as a list of machines with their job slots.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.
