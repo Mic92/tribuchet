@@ -216,7 +216,9 @@ wait on disk until a worker starts again (or expire undelivered).
 * Cancellation is lazy: a dispatched build whose attach clients are
   all gone is killed only after a grace period, and an abandoned
   queued job is dropped when a worker would have picked it up, not
-  immediately.
+  immediately. The same build asked for again then waits for the
+  worker's cleanup; on macOS it can fail if the session is lost
+  meanwhile, since both runs write to the same store paths.
 * Dedupe attaches duplicates to the first attempt, so a transient
   failure propagates to all attached submitters (same as Buck2's RE
   dedupe behaviour).

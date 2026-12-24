@@ -27,7 +27,7 @@ pub(crate) mod userns;
 #[cfg(target_os = "linux")]
 pub use userns::{USERNS_HOLD_ARG, hold_stage as userns_hold_stage};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -90,10 +90,9 @@ struct WorkerCtx {
     pub(super) recursive_nix: bool,
     /// The per-uid build agents, one leased per build.
     agents: agents::AgentPool,
-    /// Dedupe keys of builds the hub cancelled; the supervising loops
-    /// abort them. Keyed like the registry, since a resumed build's
-    /// build_id changes while it runs.
-    cancelled: Mutex<HashSet<String>>,
+    /// Build dirs of cancelled runs that have not ended yet, each with
+    /// the build id and the session that wait for it.
+    cancelled: Mutex<HashMap<PathBuf, (String, mpsc::Sender<WorkerMessage>)>>,
     /// Input paths some build is importing. Other builds wait on it.
     claims: build::Claims,
     /// Parallel daemon connections importing input NARs per build.
@@ -110,7 +109,7 @@ impl WorkerCtx {
     /// the persisted unix deadline of an adopted build).
     fn abort_reason(
         &self,
-        dedupe_key: &str,
+        cancelled: bool,
         log_path: &Path,
         timed_out: Option<String>,
     ) -> Option<String> {
@@ -121,7 +120,7 @@ impl WorkerCtx {
             .and_then(|t| t.elapsed().ok())
             .unwrap_or_default();
         let log_size = log.map_or(0, |m| m.len());
-        if self.cancelled.lock().unwrap().remove(dedupe_key) {
+        if cancelled {
             return Some("build cancelled".into());
         }
         if let Some(reason) = timed_out {
@@ -140,6 +139,18 @@ impl WorkerCtx {
             ));
         }
         None
+    }
+
+    /// Act on the entry of the run in `dir`. None once the run was
+    /// cancelled: its key is free, or belongs to a later run.
+    fn with_run<T>(
+        &self,
+        key: &str,
+        dir: &Path,
+        act: impl FnOnce(&mut ResumableBuild) -> T,
+    ) -> Option<T> {
+        let mut map = self.resumable.lock().unwrap();
+        map.get_mut(key).filter(|e| e.dir == dir).map(act)
     }
 
     fn resumable_keys(&self) -> Vec<String> {
@@ -203,8 +214,10 @@ fn hostname() -> String {
 }
 
 /// Remove a build dir. Only worker-owned staging and packing files
-/// live here; the build's own files sit in agent scratch.
+/// live here; the build's own files sit in agent scratch. state.json
+/// goes first: a restarted worker must not adopt half a result.
 pub(super) fn remove_build_dir(dir: &Path) {
+    let _ = fs::remove_file(dir.join("state.json"));
     if let Err(e) = fs::remove_dir_all(dir) {
         tracing::warn!("cleaning up {}: {e}", dir.display());
     }
@@ -366,7 +379,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         slot_freed: Notify::new(),
         import_jobs: opts.import_jobs.max(1) as usize,
         chunks: open_chunk_store(&opts)?,
-        cancelled: Mutex::new(HashSet::new()),
+        cancelled: Mutex::default(),
         claims: build::Claims::default(),
         resumable: Mutex::new(HashMap::new()),
         emulators,

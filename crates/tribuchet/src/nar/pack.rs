@@ -38,7 +38,7 @@ fn nar_name(name: &[u8]) -> Vec<u8> {
 }
 
 /// Pack `root` as a NAR, handing pieces to `emit`. Stops early when
-/// `emit` returns false.
+/// `emit` returns false, and nothing can fail from then on.
 pub fn pack(root: &Path, mut emit: impl FnMut(Piece) -> io::Result<bool>) -> io::Result<()> {
     let mut out = Emitter {
         buf: Vec::with_capacity(2 * EMIT_CHUNK),
@@ -48,7 +48,10 @@ pub fn pack(root: &Path, mut emit: impl FnMut(Piece) -> io::Result<bool>) -> io:
         err: None,
     };
     out.str(b"nix-archive-1");
-    node(&mut out, root, &fs::symlink_metadata(root)?)?;
+    let res = node(&mut out, root, &fs::symlink_metadata(root)?);
+    if !out.stopped {
+        res?;
+    }
     out.finish()
 }
 

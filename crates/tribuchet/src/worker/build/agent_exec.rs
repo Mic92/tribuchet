@@ -25,7 +25,7 @@ use crate::worker::caps::requires_uid_range;
 #[cfg(target_os = "macos")]
 use crate::worker::caps::requires_uid_range;
 use crate::worker::logtail::tail_log;
-use crate::worker::resume::{FinishedBuild, ResumeState, Usage};
+use crate::worker::resume::{FinishedBuild, ResumeState, Usage, persist_finished};
 use crate::worker::{WorkerCtx, agents, sandbox};
 
 impl ActiveBuild {
@@ -259,8 +259,13 @@ pub(in crate::worker) fn supervise_agent(
     while !waiter.is_finished() {
         if aborted.is_none() {
             let timed_out = (unix_now() >= st.deadline_unix).then(|| "build timed out".to_string());
-            if let Some(r) = ctx.abort_reason(&st.dedupe_key, &log_path, timed_out) {
+            let cancelled = ctx.with_run(&st.dedupe_key, &dir, |_| ()).is_none();
+            if let Some(r) = ctx.abort_reason(cancelled, &log_path, timed_out) {
                 aborted = Some(r);
+                if cancelled {
+                    // A restarted worker must not adopt the killed run.
+                    let _ = fs::remove_file(dir.join("state.json"));
+                }
                 if let Err(e) = agents::kill(socket, &st.build_id) {
                     tracing::warn!(
                         id = st.build_id,
@@ -283,6 +288,11 @@ pub(in crate::worker) fn supervise_agent(
             (1, Usage::default())
         }
     };
+    // From here a cancel comes too late.
+    let kept = ctx.with_run(&st.dedupe_key, &dir, |e| e.exited = true);
+    if kept.is_none() {
+        aborted.get_or_insert("build cancelled".into());
+    }
     tracing::info!(id = st.build_id, exit_code = code, aborted = ?aborted, "builder finished");
     let (exit_code, error, outputs, extras) = if let Some(reason) = aborted {
         (1, reason, vec![], vec![])
@@ -311,14 +321,7 @@ pub(in crate::worker) fn supervise_agent(
             Err(e) => (1, chain(&e), vec![], vec![]),
         }
     };
-    // The agent removes its scratch dir and the scratch outputs
-    // (packing above already read them) and forgets the build.
-    if let Err(e) = agents::cleanup(socket, &st.build_id) {
-        tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
-    } else if let Err(e) = agents::shutdown(socket) {
-        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
-    }
-    FinishedBuild {
+    let fin = FinishedBuild {
         exit_code,
         usage,
         error,
@@ -326,5 +329,18 @@ pub(in crate::worker) fn supervise_agent(
         extras,
         dir,
         finished_at: Instant::now(),
+    };
+    if kept.is_some()
+        && let Err(e) = persist_finished(st, &fin)
+    {
+        tracing::warn!(id = st.build_id, "persisting the result: {}", chain(&e));
     }
+    // The agent removes its scratch dir and the scratch outputs
+    // (packing above already read them) and forgets the build.
+    if let Err(e) = agents::cleanup(socket, &st.build_id) {
+        tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
+    } else if let Err(e) = agents::shutdown(socket) {
+        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
+    }
+    fin
 }

@@ -1,8 +1,10 @@
 //! Hub session: connect, register, and drive the per-build message loop.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -241,10 +243,10 @@ async fn advance_staging(
     Ok(())
 }
 
-/// Cancel a build. Still staging: tear it down right here. Already
-/// executing: flag its dedupe key for the supervising loop. The key
-/// is the stable identity, the build_id the hub knows may predate a
-/// concurrent resume.
+/// Cancel a build. Every cancel gets an answer once the build is over.
+/// Still staging: tear it down right here. Already executing: take its
+/// key away, which the supervising loop sees. The key is the stable
+/// identity, the build_id the hub knows may predate a concurrent resume.
 async fn handle_cancel(
     c: CancelBuild,
     active: &mut HashMap<String, ActiveBuild>,
@@ -254,19 +256,27 @@ async fn handle_cancel(
     tracing::info!(id = c.build_id, "hub cancelled the build");
     if let Some(build) = active.remove(&c.build_id) {
         build.abort().await;
-        fail_build(out_tx, &c.build_id, &err_msg("build cancelled")).await?;
-    } else {
-        // Only flag builds that are still running: a key flagged for
-        // an already-finished build would never be consumed and would
-        // kill the next build sharing that dedupe key. The flag is
-        // set while holding the registry lock so a build finishing
-        // concurrently in record_finished cannot slip between the
-        // check and the insert.
-        let map = ctx.resumable.lock().unwrap();
-        if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
-            ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
+    } else if let Entry::Occupied(e) = ctx.resumable.lock().unwrap().entry(c.dedupe_key) {
+        // Once the builder has exited, the result is the answer.
+        if e.get().finished.is_none() && !e.get().exited {
+            let run = e.remove();
+            if let Some(t) = run.log_tail {
+                t.done.store(true, Ordering::Relaxed);
+            }
+            let mut cancelled = ctx.cancelled.lock().unwrap();
+            cancelled.insert(run.dir, (c.build_id, out_tx.clone()));
         }
+        return Ok(());
     }
+    let answer = BuildResult {
+        build_id: c.build_id,
+        exit_code: 1,
+        error: "build cancelled".into(),
+        ..Default::default()
+    };
+    out_tx
+        .send(msg(worker_message::Msg::Result(answer)))
+        .await?;
     Ok(())
 }
 
@@ -358,8 +368,8 @@ fn launch_build(
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
+            exited: false,
             finished: None,
-            delivering: false,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,

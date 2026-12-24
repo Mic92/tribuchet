@@ -91,7 +91,7 @@ pub(super) async fn run_job(
                     > CANCEL_GRACE
                 {
                     tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    job.unlist();
+                    job.close();
                     send(
                         out_tx,
                         hub_message::Msg::Cancel(CancelBuild {
@@ -116,6 +116,8 @@ pub(super) async fn run_job(
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
             worker_message::Msg::Need(n) => staging.handle_need(n, out_tx).await?,
+            // It stays on the worker for the next job, which reports it.
+            worker_message::Msg::Result(res) if cancel_sent && res.exit_code == 0 => return Ok(()),
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -129,6 +131,11 @@ pub(super) async fn run_job(
                         oom_killed = u.oom_killed,
                         "build usage"
                     );
+                }
+                if cancel_sent {
+                    // A client that joined as the job closed resubmits.
+                    ack_result(out_tx, job).await;
+                    return Ok(());
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;

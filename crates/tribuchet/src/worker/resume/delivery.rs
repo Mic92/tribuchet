@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use super::BuildState;
+use super::{BuildState, ResumeState};
 use crate::chunker::parse_hashes;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, chain, err_msg};
@@ -35,12 +35,9 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
             {
                 let mut map = ctx.resumable.lock().unwrap();
                 map.retain(|key, e| match &e.finished {
-                    Some(fin)
-                        if !e.delivering
-                            && Arc::strong_count(fin) == 1
-                            && fin.finished_at.elapsed() > TTL =>
-                    {
-                        expired.push((key.clone(), fin.dir.clone()));
+                    // Who delivers it, or serves its chunks, holds it too.
+                    Some(f) if Arc::strong_count(f) == 1 && f.finished_at.elapsed() > TTL => {
+                        expired.push((key.clone(), f.dir.clone()));
                         false
                     }
                     _ => true,
@@ -66,12 +63,12 @@ pub(in crate::worker) struct ResumableBuild {
     /// Sender of the session that issued that assignment. Kept here,
     /// not captured by the build thread: the session alive when the
     /// build *finishes* may not be the one that assigned it. None for
-    /// a freshly re-adopted build no session has assigned yet.
+    /// a freshly re-adopted build no session has assigned yet, and once
+    /// a delivery has taken it.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
+    /// The builder has exited: the run keeps its key if cancelled now.
+    pub(in crate::worker) exited: bool,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
-    /// A delivery is in flight; a concurrent re-assignment must not
-    /// start a second one.
-    pub(in crate::worker) delivering: bool,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -94,8 +91,8 @@ impl ResumableBuild {
             Self {
                 build_id,
                 out_tx: None,
+                exited: finished.is_some(),
                 finished,
-                delivering: false,
                 dir,
                 log_tail: None,
             },
@@ -192,33 +189,34 @@ pub(in crate::worker) struct PackedOutput {
     pub(in crate::worker) references: Vec<String>,
 }
 
-/// Record a build's result in the registry (persisted for redelivery
-/// across worker generations) and start delivering it. Shared by the
-/// normal execute path and re-adopted builds.
-pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
-    {
-        let mut map = ctx.resumable.lock().unwrap();
-        if let Some(e) = map.get_mut(key) {
-            // build_id may have changed via a resume assignment meanwhile
-            persist_finished(key, &e.build_id, &fin);
-            e.finished = Some(Arc::new(fin));
-        }
+/// Record a build's result in the registry and start delivering it. That
+/// of a cancelled run only tells the hub that the run is over. Shared by
+/// the normal execute path and re-adopted builds.
+pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, mut fin: FinishedBuild) {
+    // A long cleanup must not use up the time the result is kept.
+    fin.finished_at = Instant::now();
+    let fin = Arc::new(fin);
+    let kept = ctx.with_run(key, &fin.dir, |e| e.finished = Some(fin.clone()));
+    if kept.is_some() {
+        try_deliver(ctx, key);
+        return;
     }
-    // A cancel flag the abort loop did not get to consume (the build
-    // beat it to the finish line) must not linger and kill the next
-    // build with this dedupe key. Cleared after `finished` is set: the
-    // Cancel handler only adds the flag while the entry is unfinished
-    // (under the registry lock), so no new flag can appear afterwards.
-    ctx.cancelled.lock().unwrap().remove(key);
-    try_deliver(ctx, key);
+    remove_build_dir(&fin.dir);
+    let canceller = ctx.cancelled.lock().unwrap().remove(&fin.dir);
+    // The hub waits for this before it runs the build again.
+    if let Some((build_id, out_tx)) = canceller
+        && let Err(e) = deliver(&fin, &build_id, &out_tx)
+    {
+        tracing::warn!(id = build_id, "answering a cancel: {}", chain(&e));
+    }
 }
 
 /// Persist for redelivery by a replacement worker; the rename
 /// atomically supersedes the running state.
-fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
+pub(in crate::worker) fn persist_finished(st: &ResumeState, fin: &FinishedBuild) -> Result<()> {
     let state = BuildState::Finished {
-        dedupe_key: key.to_string(),
-        build_id: build_id.to_string(),
+        dedupe_key: st.dedupe_key.clone(),
+        build_id: st.build_id.clone(),
         exit_code: fin.exit_code,
         usage: fin.usage,
         error: fin.error.clone(),
@@ -226,11 +224,9 @@ fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
         extras: fin.extras.clone(),
     };
     let tmp = fin.dir.join("state.json.tmp");
-    if let Ok(json) = serde_json::to_vec(&state)
-        && fs::write(&tmp, json).is_ok()
-    {
-        let _ = fs::rename(&tmp, fin.dir.join("state.json"));
-    }
+    fs::write(&tmp, serde_json::to_vec(&state)?)?;
+    fs::rename(&tmp, fin.dir.join("state.json"))?;
+    Ok(())
 }
 
 /// Run a build to a FinishedBuild, whatever happens: errors and even
@@ -406,35 +402,28 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     }
 }
 
-/// Deliver `key`'s finished result if there is one and no other
-/// delivery is running, over the session that issued its latest
-/// assignment. The build is kept until the hub acknowledges the
-/// result; a failed or unacknowledged delivery is retried on the next
-/// assignment of the same key.
+/// Deliver `key`'s finished result if there is one, over the session
+/// that issued its latest assignment, and once for each assignment. The
+/// build is kept until the hub acknowledges the result; a failed or
+/// unacknowledged delivery is retried on the next assignment of the
+/// same key.
 pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
     let (build_id, out_tx, fin, log_tail) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
-        if e.delivering {
-            return;
-        }
-        let (Some(fin), Some(out_tx)) = (e.finished.clone(), e.out_tx.clone()) else {
+        let Some(fin) = e.finished.clone() else {
             return;
         };
-        e.delivering = true;
+        let Some(out_tx) = e.out_tx.take() else {
+            return;
+        };
         (e.build_id.clone(), out_tx, fin, e.log_tail.take())
     };
     // Flush any log replay first so the result arrives after the log.
     if let Some(t) = log_tail {
         t.stop();
     }
-    let result = deliver(&fin, &build_id, &out_tx);
-    let mut map = ctx.resumable.lock().unwrap();
-    // The ack may already have removed the entry; nothing to update then.
-    if let Some(entry) = map.get_mut(key) {
-        entry.delivering = false;
-    }
-    match result {
+    match deliver(&fin, &build_id, &out_tx) {
         Ok(()) => {
             tracing::info!(id = build_id, "build result sent, awaiting chunk request");
         }

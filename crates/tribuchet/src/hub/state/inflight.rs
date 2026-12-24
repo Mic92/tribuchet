@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Notify;
 
-use super::Replay;
+use super::{Job, Replay};
 
 #[derive(Default)]
 pub(in crate::hub) struct Inflight {
@@ -44,6 +44,40 @@ impl Inflight {
             key: key.to_owned(),
             paths,
         })
+    }
+}
+
+impl Job {
+    /// Free the job's key and output paths.
+    pub(in crate::hub) fn unlist(&self) {
+        drop(self.listing.lock().unwrap().take());
+    }
+
+    /// Stop deduping new submissions onto this job. Its output paths stay
+    /// taken until it ends, so the same build asked for again waits.
+    pub(in crate::hub) fn close(&self) {
+        if let Some(l) = &*self.listing.lock().unwrap() {
+            l.inflight.lock().unwrap().by_key.remove(&l.key);
+        }
+    }
+
+    /// The job is queued again, perhaps after a Cancel that was lost with
+    /// the session: it may be joined. A waiting submission wakes to do so.
+    pub(in crate::hub) fn reopen(&self) {
+        if let Some(l) = &*self.listing.lock().unwrap() {
+            let mut inner = l.inflight.lock().unwrap();
+            inner.by_key.insert(l.key.clone(), self.replay.clone());
+            inner.released.notify_waiters();
+        }
+    }
+
+    /// Whether submissions can still join. The paths keep any other job
+    /// from listing the same key.
+    pub(in crate::hub) fn is_open(&self) -> bool {
+        match &*self.listing.lock().unwrap() {
+            Some(l) => l.inflight.lock().unwrap().by_key.contains_key(&l.key),
+            None => false,
+        }
     }
 }
 
