@@ -85,6 +85,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         opts.max_jobs.max(1),
     )
     .await;
+    // The hub asks nothing more on this session, the only one: its
+    // results are kept a TTL on. Its sender may stay open.
+    ResumableBuild::release_held(ctx, &out_tx);
     // Builds still staging when the session dies must not keep their
     // unpackers writing; executing builds finish on their own threads.
     for (_, build) in active.drain() {
@@ -92,6 +95,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     }
     result
 }
+
+#[cfg(test)]
+mod awaited_tests;
 
 async fn session_loop(
     inbound: &mut tonic::Streaming<HubMessage>,
@@ -262,7 +268,14 @@ async fn handle_cancel(
         // set while holding the registry lock so a build finishing
         // concurrently in record_finished cannot slip between the
         // check and the insert.
-        let map = ctx.resumable.lock().unwrap();
+        let mut map = ctx.resumable.lock().unwrap();
+        // Running or finished, its result is kept a TTL on: its dispatch
+        // wants it no longer. A cancel for an earlier adoption leaves it
+        // to the later.
+        let latest = |e: &&mut ResumableBuild| e.build_id == c.build_id;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(latest) {
+            e.release();
+        }
         if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
         }
@@ -358,6 +371,8 @@ fn launch_build(
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
+            awaited: true,
+            released: None,
             finished: None,
             delivering: false,
             dir: build.dir.clone(),
