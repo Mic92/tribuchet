@@ -142,6 +142,14 @@ pub(super) fn read_frame(file: &File, offset: u64, len: u32) -> io::Result<Vec<u
     Ok(buf)
 }
 
+/// Whether the data itself is gone, not just out of reach for now.
+pub(super) fn is_lost(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
+    ) || e.raw_os_error() == Some(libc::EIO)
+}
+
 impl PackWriter {
     pub(super) fn sync(&self) -> io::Result<()> {
         self.file.sync_data()

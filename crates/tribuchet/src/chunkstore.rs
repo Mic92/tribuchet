@@ -227,13 +227,17 @@ impl ChunkStore {
         } else {
             Queue::Small
         };
-        self.append(queue, &hash, frame, 0)?;
-        self.evict()?;
+        let entry = self.append(queue, &hash, frame, 0)?;
+        self.map.insert(hash, entry);
+        // The chunk is stored, whatever becomes of the rest.
+        if let Err(e) = self.seal_full(queue).and_then(|()| self.evict()) {
+            tracing::warn!(error = %e, "chunk store cannot seal or evict a pack");
+        }
         self.trim_ghost();
         Ok(())
     }
 
-    fn append(&mut self, queue: Queue, hash: &Hash, frame: &[u8], freq: u8) -> io::Result<()> {
+    fn append(&mut self, queue: Queue, hash: &Hash, frame: &[u8], freq: u8) -> io::Result<Entry> {
         let (dir, next_id) = (&self.dir, &mut self.next_id);
         let writer = match queue {
             Queue::Small => &mut self.active_small,
@@ -247,26 +251,32 @@ impl ChunkStore {
         let w = writer.as_mut().unwrap();
         let before = w.len;
         let offset = w.append(hash, frame)?;
-        let (pack, grown, full) = (w.id, w.len - before, w.len >= self.seal_bytes);
-        self.map.insert(
-            *hash,
-            Entry {
-                pack,
-                offset,
-                len: u32::try_from(frame.len()).expect("append checked the frame size"),
-                freq,
-            },
-        );
+        let (pack, grown) = (w.id, w.len - before);
         match queue {
             Queue::Small => self.small_bytes += grown,
             Queue::Main => self.main_bytes += grown,
         }
-        if full {
-            self.seal(queue)?;
-        }
-        Ok(())
+        Ok(Entry {
+            pack,
+            offset,
+            len: u32::try_from(frame.len()).expect("append checked the frame size"),
+            freq,
+        })
     }
 
+    fn seal_full(&mut self, queue: Queue) -> io::Result<()> {
+        let writer = match queue {
+            Queue::Small => &self.active_small,
+            Queue::Main => &self.active_main,
+        };
+        match writer {
+            Some(w) if w.len >= self.seal_bytes => self.seal(queue),
+            _ => Ok(()),
+        }
+    }
+
+    /// A pack that fails here goes on without an index, so a restart
+    /// checks each of its frames.
     fn seal(&mut self, queue: Queue) -> io::Result<()> {
         let writer = match queue {
             Queue::Small => &mut self.active_small,
@@ -276,13 +286,17 @@ impl ChunkStore {
             return Ok(());
         };
         let (id, size) = (w.id, w.len);
-        w.seal(&self.dir)?;
+        let sealed = w.seal(&self.dir);
+        self.enqueue(queue, id, size);
+        sealed
+    }
+
+    fn enqueue(&mut self, queue: Queue, id: u64, size: u64) {
         self.packs.insert(id, size);
         match queue {
             Queue::Small => self.small.push_back(id),
             Queue::Main => self.main.push_back(id),
         }
-        Ok(())
     }
 
     /// Stops once a full round over main freed nothing (all pinned or
@@ -295,7 +309,8 @@ impl ChunkStore {
                     self.seal(Queue::Small)?;
                 }
                 if let Some(id) = self.small.pop_front() {
-                    self.retire(id, Queue::Small)?;
+                    self.retire(id, Queue::Small)
+                        .inspect_err(|_| self.small.push_back(id))?;
                     continue;
                 }
             }
@@ -307,7 +322,8 @@ impl ChunkStore {
                 break;
             };
             let before = self.small_bytes + self.main_bytes;
-            self.retire(id, Queue::Main)?;
+            self.retire(id, Queue::Main)
+                .inspect_err(|_| self.main.push_back(id))?;
             if self.small_bytes + self.main_bytes < before {
                 unfreed_round = 0;
             } else {
@@ -322,16 +338,21 @@ impl ChunkStore {
 
     /// Evict one pack: small survivors (freq > 0) promote to main,
     /// the rest leave a ghost. Main survivors are copied forward with
-    /// freq - 1 (S3-FIFO reinsertion as log compaction).
+    /// freq - 1 (S3-FIFO reinsertion as log compaction). After an error
+    /// the pack holds what was not copied, and can be tried again.
     fn retire(&mut self, id: u64, queue: Queue) -> io::Result<()> {
-        let entries = pack::load_index(&self.dir, id)?;
-        let mut promoted = false;
-        for (hash, ..) in entries {
+        let entries = pack::load_index(&self.dir, id).unwrap_or_else(|_| {
+            let owned = self.map.iter().filter(|(_, e)| e.pack == id);
+            owned.map(|(h, e)| (*h, e.offset, e.len)).collect()
+        });
+        let mut copies = Vec::new();
+        let mut copied = Ok(());
+        for (hash, offset, len) in entries {
             // Promotion rewrites entry.pack. Only current owners count.
             let Some(entry) = self.map.get(&hash) else {
                 continue;
             };
-            if entry.pack != id {
+            if (entry.pack, entry.offset) != (id, offset) {
                 continue;
             }
             // PinGuard::drop waits for this lock, so no I/O under it.
@@ -346,25 +367,47 @@ impl ChunkStore {
                 Queue::Small => entry.freq,
                 Queue::Main => entry.freq.saturating_sub(1),
             };
-            let (pack, offset, len) = (entry.pack, entry.offset, entry.len);
-            let frame = self.frame(pack, offset, len)?;
-            self.map.remove(&hash);
-            self.append(Queue::Main, &hash, &frame, freq)?;
-            promoted = true;
+            let frame = self.frame(id, offset, len);
+            if frame.as_ref().is_err_and(pack::is_lost) {
+                self.map.remove(&hash);
+                continue;
+            }
+            match frame.and_then(|f| self.append(Queue::Main, &hash, &f, freq)) {
+                Ok(copy) => copies.push((hash, copy)),
+                Err(e) => {
+                    copied = Err(e);
+                    break;
+                }
+            }
         }
+        // Fsync survivors before the map gives up their source, so a
+        // crash never loses a chunk the map claims to have.
+        if !copies.is_empty() {
+            self.seal_full(Queue::Main)?;
+            if let Some(w) = &self.active_main
+                && let Err(e) = w.sync()
+            {
+                // Another fsync would pass and prove nothing.
+                let (id, size) = (w.id, w.len);
+                self.active_main = None;
+                self.enqueue(Queue::Main, id, size);
+                return Err(e);
+            }
+            self.map.extend(copies);
+        }
+        copied?;
+        if let Err(e) = fs::remove_file(pack::pack_path(&self.dir, id))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        let _ = fs::remove_file(pack::index_path(&self.dir, id));
+        self.readers.remove(&id);
         let size = self.packs.remove(&id).expect("retiring an unknown pack");
         match queue {
             Queue::Small => self.small_bytes -= size,
             Queue::Main => self.main_bytes -= size,
         }
-        // Fsync survivors before unlinking their source, so a crash
-        // never loses a chunk the map claims to have.
-        if promoted && let Some(w) = &self.active_main {
-            w.sync()?;
-        }
-        self.readers.remove(&id);
-        fs::remove_file(pack::pack_path(&self.dir, id))?;
-        let _ = fs::remove_file(pack::index_path(&self.dir, id));
         Ok(())
     }
 
