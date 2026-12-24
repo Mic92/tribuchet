@@ -54,6 +54,10 @@ pub(super) struct Job {
     /// Times the job went back to the queue after its worker session
     /// died; capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
+    /// Those of them where the session died before a run of the job
+    /// started, while a run was resumed or its result delivered: counted
+    /// here instead, with a cap of their own.
+    pub(super) transport_losses: u32,
     /// When the job last entered the queue, for the queue-wait histogram.
     pub(super) queued_at: Instant,
 }
@@ -305,7 +309,6 @@ impl HubState {
     /// telling attach clients to drop any half-streamed output NARs
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
-        job.attempts += 1;
         job.queued_at = Instant::now();
         for path in job.req.outputs.values() {
             job.replay
@@ -400,6 +403,7 @@ mod tests {
             replay,
             listing: StdMutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
         }
     }
