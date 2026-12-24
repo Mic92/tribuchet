@@ -240,7 +240,7 @@ message BuildRequest {
   repeated string input_paths = 6;
   string tmp_dir_in_sandbox = 7;
   string store_dir = 8;
-  // Grants network in the sandbox (fixed-output or __impure).
+  // Attach told the build fixed-output by its output path (build_json.rs).
   bool fixed_output = 9;
   // requiredSystemFeatures, resolved by attach from env or .attrs.json.
   repeated string required_features = 10;

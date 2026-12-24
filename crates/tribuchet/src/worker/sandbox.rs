@@ -33,6 +33,8 @@ use rustix::pipe::{PipeFlags, pipe_with};
 #[cfg(target_os = "linux")]
 use super::binfmt;
 #[cfg(target_os = "linux")]
+use crate::build_json;
+#[cfg(target_os = "linux")]
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 #[cfg(target_os = "linux")]
@@ -144,6 +146,17 @@ pub struct PrepareOpts<'a> {
     pub nix_daemon_socket: Option<&'a Path>,
 }
 
+/// Whether the build `a` gets network: its derivation is fixed-output by
+/// its own env, structured attrs (in `build_dir`) and output path, as
+/// attach tells it (build_json::fixed_output); not by the assignment's
+/// `fixed_output`, which any peer of the hub's socket can set.
+#[cfg(target_os = "linux")]
+pub fn network(a: &BuildAssignment, build_dir: &Path) -> bool {
+    let env = |name: &str| a.env.get(name).map(String::as_str);
+    let attrs = build_json::read_attrs(build_dir, a.env.contains_key("NIX_ATTRS_JSON_FILE"));
+    build_json::fixed_output(&a.store_dir, &a.outputs, env, attrs.as_ref()) == Some(true)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -180,13 +193,14 @@ pub fn prepare(
 ) -> Result<SandboxSpec, Error> {
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
+    let network = network(a, &build_dir);
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
         args: a.args.clone(),
         env: a.env.clone().into_iter().collect(),
         cwd: a.tmp_dir_in_sandbox.clone(),
-        network: a.fixed_output,
+        network,
         root: dir.join("root"),
         build_dir,
         // inputs live at their real store paths (daemon import)
@@ -207,7 +221,7 @@ pub fn prepare(
         leased_userns: opts.leased_userns.clone(),
         leased_uid_count: opts.leased_uid_count,
         // filled in by the agent, like the namespace and cgroup
-        net_isolation: opts.net_isolation && a.fixed_output,
+        net_isolation: opts.net_isolation && network,
         net_policy: opts.net_policy.clone(),
         net_fwd_fd: None,
         emulator: opts.emulator.map(Path::to_path_buf),
@@ -302,6 +316,7 @@ mod platform;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI};
     use std::collections::BTreeMap;
     use std::{error, result};
     type Result<T> = result::Result<T, Box<dyn error::Error>>;
@@ -322,6 +337,41 @@ mod tests {
             fixed_output: false,
             inputs: vec![],
         }
+    }
+
+    /// A fixed-output build, from its env or structured attrs and its
+    /// output path, gets network; the hub's word that a build is
+    /// fixed-output gives none, nor does its absence take it.
+    #[test]
+    fn a_build_has_network_by_its_derivation_not_the_hubs_word() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str, env: &[(&str, &str)]| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts {
+            net_isolation: true,
+            ..PrepareOpts::default()
+        };
+        let network = |a: &BuildAssignment| -> Result<(bool, bool)> {
+            let spec = prepare(a, dir.path(), &[], &opts)?;
+            Ok((spec.network, spec.net_isolation))
+        };
+        let fod = build(false, SRI, &[("outputHash", HASH)]);
+        assert_eq!(network(&fod)?, (true, true));
+        let claimed = build(true, INPUT_ADDRESSED, &[("outputHash", HASH)]);
+        assert_eq!(network(&claimed)?, (false, false));
+        let attrs = build(false, SRI, &[("NIX_ATTRS_JSON_FILE", "/build/.attrs.json")]);
+        assert_eq!(network(&attrs)?, (false, false));
+        let file = dir.path().join("top/build/.attrs.json");
+        fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
+        assert_eq!(network(&attrs)?, (true, true));
+        Ok(())
     }
 
     /// recursive-nix flag toggles a daemon-socket bind; without it,
