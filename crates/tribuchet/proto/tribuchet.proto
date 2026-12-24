@@ -184,11 +184,8 @@ message BuildResult {
   // lacks with Need and assembles the NAR.
   repeated Manifest outputs = 3;
   string error = 4;
-  // Inner outputs and AddToStore'd paths the build's outputs
-  // reference (recursive-nix). The hub registers each in the local
-  // store via AddToStoreNar. Attach receives an AddedPath event per
-  // registered extra.
-  repeated Manifest extras = 5; // with info
+  // Was the recursive-nix extras; never reuse.
+  reserved 5;
   // What the build used on the worker; all 0 when unknown.
   BuildUsage usage = 6;
 }
@@ -249,6 +246,8 @@ message BuildRequest {
 }
 
 message AttachEvent {
+  // Was added_path, a recursive-nix extra; never reuse.
+  reserved 6;
   oneof event {
     bytes log = 1;
     OutputNar output = 2;
@@ -258,10 +257,6 @@ message AttachEvent {
     // build was handed to another worker attempt and the output will
     // be streamed again from the start.
     string output_restart = 5;
-    // Store path the hub registered locally on attach's behalf
-    // (recursive-nix extra). Goes into result.json for Nix's output
-    // reference scan.
-    string added_path = 6;
     // Name of the worker the build was dispatched to, for the client
     // to report where the build runs.
     string dispatched = 7;

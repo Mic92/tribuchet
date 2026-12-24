@@ -51,4 +51,3 @@ harmonia-store-path-info = { git = "https://github.com/nix-community/harmonia", 
 rusqlite = "0.40"
 harmonia-store-db = { git = "https://github.com/nix-community/harmonia", rev = "10a2228f94956fb568dfc799a1c918484bf33653" }
 harmonia-store-remote = { git = "https://github.com/nix-community/harmonia", rev = "10a2228f94956fb568dfc799a1c918484bf33653" }
-harmonia-store-ref-scan = { git = "https://github.com/nix-community/harmonia", rev = "10a2228f94956fb568dfc799a1c918484bf33653" }
