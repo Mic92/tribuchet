@@ -35,12 +35,9 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
             {
                 let mut map = ctx.resumable.lock().unwrap();
                 map.retain(|key, e| match &e.finished {
-                    Some(fin)
-                        if !e.delivering
-                            && Arc::strong_count(fin) == 1
-                            && fin.finished_at.elapsed() > TTL =>
-                    {
-                        expired.push((key.clone(), fin.dir.clone()));
+                    // Who delivers it, or serves its chunks, holds it too.
+                    Some(f) if Arc::strong_count(f) == 1 && f.finished_at.elapsed() > TTL => {
+                        expired.push((key.clone(), f.dir.clone()));
                         false
                     }
                     _ => true,
@@ -66,12 +63,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// Sender of the session that issued that assignment. Kept here,
     /// not captured by the build thread: the session alive when the
     /// build *finishes* may not be the one that assigned it. None for
-    /// a freshly re-adopted build no session has assigned yet.
+    /// a freshly re-adopted build no session has assigned yet, and once
+    /// a delivery has taken it.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
-    /// A delivery is in flight; a concurrent re-assignment must not
-    /// start a second one.
-    pub(in crate::worker) delivering: bool,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -95,7 +90,6 @@ impl ResumableBuild {
                 build_id,
                 out_tx: None,
                 finished,
-                delivering: false,
                 dir,
                 log_tail: None,
             },
@@ -406,35 +400,28 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     }
 }
 
-/// Deliver `key`'s finished result if there is one and no other
-/// delivery is running, over the session that issued its latest
-/// assignment. The build is kept until the hub acknowledges the
-/// result; a failed or unacknowledged delivery is retried on the next
-/// assignment of the same key.
+/// Deliver `key`'s finished result if there is one, over the session
+/// that issued its latest assignment, and once for each assignment. The
+/// build is kept until the hub acknowledges the result; a failed or
+/// unacknowledged delivery is retried on the next assignment of the
+/// same key.
 pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str) {
     let (build_id, out_tx, fin, log_tail) = {
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
-        if e.delivering {
-            return;
-        }
-        let (Some(fin), Some(out_tx)) = (e.finished.clone(), e.out_tx.clone()) else {
+        let Some(fin) = e.finished.clone() else {
             return;
         };
-        e.delivering = true;
+        let Some(out_tx) = e.out_tx.take() else {
+            return;
+        };
         (e.build_id.clone(), out_tx, fin, e.log_tail.take())
     };
     // Flush any log replay first so the result arrives after the log.
     if let Some(t) = log_tail {
         t.stop();
     }
-    let result = deliver(&fin, &build_id, &out_tx);
-    let mut map = ctx.resumable.lock().unwrap();
-    // The ack may already have removed the entry; nothing to update then.
-    if let Some(entry) = map.get_mut(key) {
-        entry.delivering = false;
-    }
-    match result {
+    match deliver(&fin, &build_id, &out_tx) {
         Ok(()) => {
             tracing::info!(id = build_id, "build result sent, awaiting chunk request");
         }

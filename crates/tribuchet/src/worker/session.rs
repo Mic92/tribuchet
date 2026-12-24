@@ -359,7 +359,6 @@ fn launch_build(
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
             finished: None,
-            delivering: false,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
