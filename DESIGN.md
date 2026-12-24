@@ -236,6 +236,9 @@ command line. `nixosModules.default` ships hub and worker services
 socket-activated, the worker unit delegates its cgroup subtree for
 per-build limits and restarts on package bumps and settings changes
 while running builds keep going (KillMode=process plus re-adoption).
+The agent units run at OOMScoreAdjust=-1000, which the kernel's OOM
+killer never picks; each build starts at score 0 and cannot lower
+it.
 The e2e test consumes the same module. macOS hosts use the
 `darwinModules.default` nix-darwin module, which ships both services:
 the hub adopts its listeners from launchd (`launch_activate_socket`,
