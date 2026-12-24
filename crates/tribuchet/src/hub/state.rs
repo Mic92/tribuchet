@@ -103,6 +103,9 @@ pub(super) struct HubState {
     /// fragment on every register/deregister.
     pub(super) nix_config: Option<NixConfig>,
     pub(super) chunks: Arc<ChunkCache>,
+    /// `for_test`'s directory, removed with the state.
+    #[cfg(test)]
+    scratch: Option<tempfile::TempDir>,
 }
 
 #[derive(Clone)]
@@ -188,6 +191,8 @@ impl HubState {
             metrics: Metrics::default(),
             nix_config,
             chunks,
+            #[cfg(test)]
+            scratch: None,
         }
     }
 
@@ -376,14 +381,19 @@ impl HubState {
 }
 
 #[cfg(test)]
+mod scratch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     impl HubState {
         pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
-            let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+            let dir = tempfile::tempdir().unwrap();
             let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
-            Self::new(worker_grace, None, Arc::new(cache))
+            let mut state = Self::new(worker_grace, None, Arc::new(cache));
+            state.scratch = Some(dir);
+            state
         }
     }
 
