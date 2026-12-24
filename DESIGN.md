@@ -225,6 +225,15 @@ wait on disk until a worker starts again (or expire undelivered).
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
+* With `externalBuilders.dynamic`, the hub's nix.conf fragment lists
+  only the systems a known worker serves, and nix.conf lists none of
+  its own: for a system no known worker serves, Nix never asks the
+  hub, and the hub host's own nix-daemon builds a fixed-output build
+  for it, in the host's network. A known system stays listed while its
+  workers are away, so its builds go to the hub, which declines them
+  once no worker is expected back within `worker-grace-secs`. No VM
+  test runs a hub in dynamic mode: only unit tests cover the fragment
+  and the known workers.
 
 ## Deployment
 
