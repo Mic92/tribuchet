@@ -3,13 +3,14 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::thread;
-use std::time::Instant;
 
 use futures_util::StreamExt as _;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use zstd::bulk::compress;
@@ -19,46 +20,73 @@ use crate::chunkstore::Hash;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::hub::chunkcache::{ChunkCache, Disposition, Recipe};
 use crate::hub::relay::send;
-use crate::hub::relay::staging::Info;
+use crate::hub::relay::staging::{Info, WorkerSession};
 use crate::hub::state::Job;
 use crate::proto::{ChunkFrame, HubMessage, hub_message};
 
-/// Each needed chunk ships once, from the first manifest holding it.
+/// What the hub served a staging, summed over its Needs as they are
+/// served: a Need cut off counts as far as it got, but in serve_us only
+/// once served whole.
+#[derive(Debug, Default)]
+pub(super) struct Served {
+    /// Chunks sent as the cache holds them: a manifest the cache lacks
+    /// one of is repacked whole.
+    pub(super) cached: AtomicU64,
+    pub(super) repacked: AtomicU64,
+    /// The chunks' plaintext, each needed chunk once.
+    pub(super) plain_bytes: AtomicU64,
+    /// Their frames, as handed to a send.
+    pub(super) wire_bytes: AtomicU64,
+    /// From each Need's start to its last chunk sent.
+    pub(super) serve_us: AtomicU64,
+}
+
+/// Each needed chunk ships once, from the first manifest holding it,
+/// each frame when this Need has the session's send permit. Returns
+/// how many chunks it sent.
 pub(super) async fn serve_need(
     cache: &Arc<ChunkCache>,
     job: &Job,
     sent: &[Arc<(Info, Recipe)>],
     needed: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
-) -> Result<()> {
+    (sess, total): (&WorkerSession, &Served),
+) -> Result<usize> {
     let t0 = Instant::now();
     let mut served: HashSet<Hash> = HashSet::new();
     for e in sent {
         let (info, recipe) = &**e;
-        let todo: HashSet<Hash> = recipe
-            .iter()
-            .map(|(h, _)| *h)
-            .filter(|h| needed.contains(h) && !served.contains(h))
-            .collect();
+        let mut todo = HashSet::new();
+        for (h, size) in recipe.iter().filter(|(h, _)| needed.contains(h)) {
+            if served.insert(*h) {
+                todo.insert(*h);
+                total.plain_bytes.fetch_add(*size, Relaxed);
+            }
+        }
         if todo.is_empty() {
             continue;
         }
-        served.extend(&todo);
-        let rest = serve_cached(cache, &job.id, todo, out_tx).await?;
+        let n = todo.len();
+        let rest = serve_cached(cache, &job.id, todo, out_tx, (sess, total)).await?;
+        total.cached.fetch_add((n - rest.len()) as u64, Relaxed);
         if rest.is_empty() {
             continue;
         }
-        stream_path_chunks(cache, job, &info.store_path, rest, out_tx).await?;
+        total.repacked.fetch_add(rest.len() as u64, Relaxed);
+        let path = &info.store_path;
+        stream_path_chunks(cache, job, path, rest, out_tx, (sess, total)).await?;
     }
     if served.len() != needed.len() {
         return Err(err_msg("worker needs chunks outside every manifest"));
     }
+    let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    total.serve_us.fetch_add(us, Relaxed);
     tracing::debug!(
         chunks = served.len(),
         elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
         "need served"
     );
-    Ok(())
+    Ok(served.len())
 }
 
 fn cores() -> usize {
@@ -103,10 +131,13 @@ pub(super) async fn compute_recipe(
 
 async fn send_frame(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    (sess, total): (&WorkerSession, &Served),
     build_id: &str,
     hash: &Hash,
     zstd: Vec<u8>,
 ) -> Result<()> {
+    total.wire_bytes.fetch_add(zstd.len() as u64, Relaxed);
+    let _permit = sess.send_permit().await;
     send(
         out_tx,
         hub_message::Msg::Chunk(ChunkFrame {
@@ -125,6 +156,7 @@ async fn serve_cached(
     build_id: &str,
     todo: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    to: (&WorkerSession, &Served),
 ) -> Result<HashSet<Hash>> {
     let Some(frames) = cache.locate_all(&todo) else {
         return Ok(todo);
@@ -133,7 +165,7 @@ async fn serve_cached(
     for (hash, fref) in frames {
         // Evicted between locate and read: the repack picks it up.
         let Ok(frame) = fref.read() else { break };
-        send_frame(out_tx, build_id, &hash, frame).await?;
+        send_frame(out_tx, to, build_id, &hash, frame).await?;
         rest.remove(&hash);
     }
     Ok(rest)
@@ -147,6 +179,7 @@ async fn stream_path_chunks(
     store_path: &str,
     todo: HashSet<Hash>,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    to: (&WorkerSession, &Served),
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel::<Chunk>(cores());
     let path = store_path.to_string();
@@ -166,7 +199,7 @@ async fn stream_path_chunks(
         .buffered(cores());
     while let Some(frame) = frames.next().await {
         let (hash, frame) = frame.map_err(err_ctx("compress task panicked"))??;
-        send_frame(out_tx, &job.id, &hash, frame).await?;
+        send_frame(out_tx, to, &job.id, &hash, frame).await?;
     }
     packer.await.map_err(err_ctx("pack task panicked"))?
 }
@@ -205,12 +238,18 @@ mod tests {
         cache.admit(a, &compress(b"hello", 3).unwrap()).unwrap();
 
         let (tx, mut rx) = mpsc::channel(8);
+        let sess = WorkerSession::new();
+        let to = (&sess, &Served::default());
 
         let todo: HashSet<Hash> = [a, b].into();
-        let rest = serve_cached(&cache, "b1", todo.clone(), &tx).await.unwrap();
+        let rest = serve_cached(&cache, "b1", todo.clone(), &tx, to)
+            .await
+            .unwrap();
         assert_eq!(rest, todo);
 
-        let rest = serve_cached(&cache, "b1", [a].into(), &tx).await.unwrap();
+        let rest = serve_cached(&cache, "b1", [a].into(), &tx, to)
+            .await
+            .unwrap();
         assert!(rest.is_empty());
         let msg = rx.recv().await.unwrap().unwrap();
         let Some(hub_message::Msg::Chunk(c)) = msg.msg else {

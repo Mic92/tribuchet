@@ -32,6 +32,8 @@ mod relay;
 mod serve;
 mod state;
 mod submit;
+#[cfg(test)]
+mod testlog;
 pub use serve::run;
 
 use crate::errors::{Result, chain};
@@ -130,6 +132,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
         | worker_message::Msg::RequestJob(_) => None,
@@ -288,7 +291,9 @@ async fn worker_loop(
         state.clone(),
         worker_id,
     ));
-    let sess = Arc::new(WorkerSession::new());
+    let mut sess = WorkerSession::new();
+    sess.worker.clone_from(&register.worker_name);
+    let sess = Arc::new(sess);
 
     'outer: loop {
         let job = loop {
