@@ -377,7 +377,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::hub::state::{Job, Replay, WorkerCaps};
+    use crate::hub::state::{Admission, Job, Replay, WorkerCaps};
     use crate::proto::BuildRequest;
 
     #[test]
@@ -478,6 +478,7 @@ mod tests {
                     connected_at: Instant::now(),
                     systems: [("x86_64-linux".to_owned(), HashSet::default())].into(),
                     max_jobs,
+                    admission: Admission::default(),
                 },
             );
         }

@@ -101,10 +101,11 @@ async fn session_loop(
     build_timeout: Duration,
     max_jobs: u32,
 ) -> Result<()> {
-    let env = LaunchEnv {
+    let mut env = LaunchEnv {
         ctx,
         out_tx,
         build_timeout,
+        assignments: 0,
     };
     // Builds staged to completion but waiting for a free slot.
     let mut ready: VecDeque<String> = VecDeque::new();
@@ -144,6 +145,7 @@ async fn session_loop(
         let Some(m) = m.msg else { continue };
         match m {
             hub_message::Msg::Assignment(a) => {
+                env.assignments += 1;
                 if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
                     let res = active.get_mut(&id).unwrap().negotiate().await;
                     advance_staging(active, &mut ready, &id, res, &env).await?;
@@ -193,10 +195,13 @@ async fn declare_capacity(
     env: &LaunchEnv<'_>,
 ) -> Result<()> {
     let lookahead = ready.is_empty() && active.values().all(|b| b.slot.is_some());
-    let capacity = env.ctx.slots.available_permits() + usize::from(lookahead);
+    let free = env.ctx.slots.available_permits();
+    let capacity = free + usize::from(lookahead);
     env.out_tx
         .send(msg(worker_message::Msg::RequestJob(RequestJob {
             capacity: u32::try_from(capacity).unwrap_or(u32::MAX),
+            assignments: Some(env.assignments),
+            free_slots: u32::try_from(free).unwrap_or(u32::MAX),
         })))
         .await?;
     Ok(())
@@ -275,6 +280,8 @@ struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
     out_tx: &'a mpsc::Sender<WorkerMessage>,
     build_timeout: Duration,
+    /// Received in this session.
+    assignments: u64,
 }
 
 /// Hand freed slots to staged builds waiting for one.

@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ pub use serve::run;
 use crate::errors::{Result, chain};
 use metrics::Metrics;
 use relay::{WorkerSession, run_job, send};
-use state::{HubState, Job, WorkerCaps};
+use state::{Admission, HubState, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
 /// its builds: heartbeats flow every 30s, so silence means a dead
@@ -84,12 +84,15 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        // Remember the platform so a build for it briefly waits for the
+        // worker to reconnect instead of declining immediately. Before
+        // the removal: in between, the platform would look unservable.
+        self.state.record_departed(self.caps.clone());
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
+        // What was left to this session is for the others now.
+        self.state.notify.notify_waiters();
         self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
     }
 }
 
@@ -141,7 +144,6 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
 async fn route_loop(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
-    capacity: Arc<AtomicU32>,
     state: Arc<HubState>,
     worker: u64,
 ) {
@@ -162,13 +164,13 @@ async fn route_loop(
             .metrics
             .count_msg(relay::msg_name(&m), m.encoded_len());
         if let worker_message::Msg::RequestJob(r) = &m {
-            capacity.store(r.capacity, Ordering::SeqCst);
-            state.notify.notify_waiters();
+            state.admission(worker, |a| a.declare(r));
             continue;
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.held.lock().unwrap().insert(worker, keys);
+            state.notify.notify_waiters();
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
@@ -266,8 +268,9 @@ async fn worker_loop(
             .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
             .collect(),
         max_jobs: register.max_jobs,
+        admission: Admission::default(),
     };
-    let caps_guard = CapsGuard::new(state.clone(), caps.clone());
+    let caps_guard = CapsGuard::new(state.clone(), caps);
     let router = Router::default();
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -278,20 +281,14 @@ async fn worker_loop(
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
-    // The worker's last declared free capacity, decremented per
-    // dispatch until its next declaration replaces it.
-    let capacity = Arc::new(AtomicU32::new(0));
-    let mut route = tokio::spawn(route_loop(
-        in_rx,
-        router.clone(),
-        capacity.clone(),
-        state.clone(),
-        worker_id,
-    ));
+    let mut route = tokio::spawn(route_loop(in_rx, router.clone(), state.clone(), worker_id));
     let sess = Arc::new(WorkerSession::new());
 
     'outer: loop {
         let job = loop {
+            // Created before the look at the queue, so that it sees any
+            // change since.
+            let changed = state.notify.notified();
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
@@ -299,16 +296,12 @@ async fn worker_loop(
             if let Some(job) = state.take_job_by_key(worker_id).await {
                 break job;
             }
-            if capacity.load(Ordering::SeqCst) > 0
-                && let Some(job) = state.take_job(&caps, worker_id).await
-            {
-                capacity.fetch_sub(1, Ordering::SeqCst);
+            if let Some(job) = state.take_job(worker_id).await {
                 break job;
             }
-            // notify_waiters() wakes only current waiters; the timeout
-            // closes the race between checking the queue and awaiting.
+            // The timeout is for out_tx, whose closing wakes nobody.
             tokio::select! {
-                () = state.notify.notified() => {}
+                () = changed => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut route => break 'outer,
             }
@@ -318,24 +311,27 @@ async fn worker_loop(
             worker = register.worker_name,
             "dispatching build"
         );
-        // Tell the attach client where its build runs.
-        job.replay
-            .publish(attach_event::Event::Dispatched(
-                register.worker_name.clone(),
-            ))
-            .await;
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
-        tokio::spawn(supervise_job(
+        let replay = job.replay.clone();
+        let dispatched = attach_event::Event::Dispatched(register.worker_name.clone());
+        let supervised = supervise_job(
             state.clone(),
+            worker_id,
             job,
             router.clone(),
             out_tx.clone(),
             in_rx,
             sess.clone(),
-        ));
+        );
+        tokio::spawn(async move {
+            // Tell the attach client where its build runs. A stalled one
+            // must not hold up the worker's next build.
+            replay.publish(dispatched).await;
+            supervised.await;
+        });
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
@@ -348,6 +344,7 @@ async fn worker_loop(
 /// Run one dispatched job and settle it: finish, requeue or fail.
 async fn supervise_job(
     state: Arc<HubState>,
+    worker: u64,
     job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
@@ -358,6 +355,9 @@ async fn supervise_job(
     let mut dispatched = false;
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
+    if !dispatched {
+        state.admission(worker, Admission::untake);
+    }
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
     let Err(err) = res else {
