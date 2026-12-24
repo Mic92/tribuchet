@@ -1,0 +1,333 @@
+//! What a build's own threads send the hub (logs, result, output
+//! chunks) beside what the session loop sends it.
+
+use std::io;
+use std::path::Path;
+use std::pin::pin;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use futures_util::FutureExt as _;
+use hyper_util::rt::TokioIo;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::{Server, Uri};
+use tonic::{Request, Response, Status, Streaming};
+use tower::service_fn;
+
+use super::*;
+use crate::proto::worker_hub_server::{WorkerHub, WorkerHubServer};
+use crate::worker::resume::{FinishedBuild, OutChunk, PackedOutput, Usage};
+
+type ToWorker = mpsc::Receiver<Result<HubMessage, Status>>;
+
+/// A hub that sends its one worker what the test puts on a channel.
+struct Hub(Mutex<Option<ToWorker>>);
+
+#[tonic::async_trait]
+impl WorkerHub for Hub {
+    type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
+
+    async fn session(
+        &self,
+        _: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        let to_worker = self.0.lock().unwrap().take();
+        let to_worker = to_worker.ok_or_else(|| Status::unavailable("one session"))?;
+        Ok(Response::new(ReceiverStream::new(to_worker)))
+    }
+}
+
+/// A session's stream from such a hub, over a connection in memory.
+async fn hub_stream(to_worker: ToWorker) -> Streaming<HubMessage> {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(
+        Server::builder()
+            .add_service(WorkerHubServer::new(Hub(Mutex::new(Some(to_worker)))))
+            .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(server))),
+    );
+    let mut client = Some(client);
+    let channel = Endpoint::from_static("http://hub.invalid")
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let io = client.take().map(TokioIo::new);
+            async move { io.ok_or_else(|| io::Error::other("connected once")) }
+        }))
+        .await
+        .unwrap();
+    let mut hub = WorkerHubClient::new(channel);
+    let session = hub.session(tokio_stream::pending()).await;
+    session.unwrap().into_inner()
+}
+
+/// The chunks of the finished build's one output. With their eof they
+/// are three messages: the one the test takes and two more.
+const CHUNKS: u8 = 2;
+
+/// A finished build of `CHUNKS` chunks of a byte each, held under the
+/// build id "held"; and the hashes of its chunks.
+fn finished(ctx: &Arc<WorkerCtx>, dir: &Path) -> Vec<u8> {
+    let frames_file = dir.join("frames");
+    fs::write(&frames_file, vec![0u8; usize::from(CHUNKS)]).unwrap();
+    let chunks: Vec<OutChunk> = (0..CHUNKS)
+        .map(|i| OutChunk {
+            hash: [i; 32],
+            size: 1,
+            off: u64::from(i),
+            len: 1,
+        })
+        .collect();
+    let hashes = chunks.iter().flat_map(|c| c.hash).collect();
+    let finished = FinishedBuild {
+        exit_code: 0,
+        usage: Usage::default(),
+        error: String::new(),
+        outputs: vec![PackedOutput {
+            scratch: String::new(),
+            frames_file,
+            chunks,
+            references: vec![],
+        }],
+        extras: vec![],
+        dir: dir.into(),
+        finished_at: Instant::now(),
+    };
+    ResumableBuild::insert(ctx, "k".into(), "held".into(), dir.into(), Some(finished));
+    hashes
+}
+
+/// The hub sends the worker `m`.
+async fn tell(to_worker: &mpsc::Sender<Result<HubMessage, Status>>, m: hub_message::Msg) {
+    let m = HubMessage { msg: Some(m) };
+    to_worker.send(Ok(m)).await.unwrap();
+}
+
+fn is_chunk(m: &WorkerMessage) -> bool {
+    matches!(m.msg, Some(worker_message::Msg::Chunk(_)))
+}
+
+/// A finished build's output chunks take the session's bulk channel:
+/// once the thread that reads them from disk has sent them all, none
+/// of them is on the channel of everything else. The test waits for
+/// the first chunk on either channel and for the thread.
+#[tokio::test]
+async fn output_chunks_take_the_bulk_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let hashes = finished(&ctx, dir.path());
+    let held = ctx.resumable.lock().unwrap()["k"].finished.clone().unwrap();
+    let (to_worker, from_hub) = mpsc::channel(64);
+    let mut inbound = hub_stream(from_hub).await;
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (bulk, mut bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let wait = Duration::ZERO;
+    let session = session_loop(&mut inbound, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let hub = async {
+        let need = Need {
+            build_id: "held".into(),
+            hashes,
+            ..Default::default()
+        };
+        tell(&to_worker, hub_message::Msg::Need(need)).await;
+        let mut on_channel = 0;
+        loop {
+            let m = tokio::select! {
+                m = out_rx.recv() => m.unwrap(),
+                _ = bulk_rx.recv() => break,
+            };
+            if is_chunk(&m) {
+                on_channel += 1;
+                break;
+            }
+        }
+        // The thread that reads the chunks holds the build until it
+        // has sent the last of them.
+        while Arc::strong_count(&held) > 2 {
+            tokio::task::yield_now().await;
+        }
+        while let Ok(m) = out_rx.try_recv() {
+            on_channel += usize::from(is_chunk(&m));
+        }
+        assert_eq!(on_channel, 0, "chunks on the channel");
+    };
+    tokio::select! {
+        r = session => panic!("the session ended: {r:?}"),
+        () = hub => {}
+    }
+}
+
+/// The logs and results that came on the channel and on the bulk
+/// channel until `results` results had come on either.
+async fn sent_by_builds(
+    out_rx: &mut mpsc::Receiver<WorkerMessage>,
+    bulk_rx: &mut mpsc::Receiver<WorkerMessage>,
+    results: usize,
+) -> (Vec<String>, Vec<String>) {
+    let (mut on_channel, mut on_bulk) = (vec![], vec![]);
+    let mut seen = 0;
+    while seen < results {
+        let (m, on) = tokio::select! {
+            m = out_rx.recv() => (m, &mut on_channel),
+            m = bulk_rx.recv() => (m, &mut on_bulk),
+        };
+        match m.unwrap().msg {
+            Some(worker_message::Msg::Log(l)) => on.push(format!("log of {}", l.build_id)),
+            Some(worker_message::Msg::Result(r)) => {
+                seen += 1;
+                on.push(format!("result of {}", r.build_id));
+            }
+            _ => {}
+        }
+    }
+    (on_channel, on_bulk)
+}
+
+/// A resumed build's log and its result take the bulk channel, the
+/// log first: the hub's reader of output chunks fails on a log that
+/// comes after the result. The test reads both channels until the
+/// result has come.
+#[tokio::test]
+async fn a_resumed_builds_log_and_result_take_the_bulk_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    finished(&ctx, dir.path());
+    fs::write(dir.path().join("build.log"), "log").unwrap();
+    let (to_worker, from_hub) = mpsc::channel(64);
+    let mut inbound = hub_stream(from_hub).await;
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (bulk, mut bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let wait = Duration::ZERO;
+    let session = session_loop(&mut inbound, &mut active, &out_tx, &bulk, &ctx, wait, 2);
+    let hub = async {
+        let again = BuildAssignment {
+            build_id: "again".into(),
+            dedupe_key: "k".into(),
+            ..Default::default()
+        };
+        tell(&to_worker, hub_message::Msg::Assignment(again)).await;
+        let sent = sent_by_builds(&mut out_rx, &mut bulk_rx, 1).await;
+        let on_bulk = vec!["log of again".to_string(), "result of again".to_string()];
+        assert_eq!(sent, (vec![], on_bulk), "(the channel, the bulk channel)");
+    };
+    tokio::select! {
+        r = session => panic!("the session ended: {r:?}"),
+        () = hub => {}
+    }
+}
+
+/// A build staged for its launch; with no agent to run it, its thread
+/// reports a failure at once.
+fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
+    let a = BuildAssignment {
+        build_id: id.into(),
+        dedupe_key: id.into(),
+        ..Default::default()
+    };
+    ActiveBuild::new(a, ctx.clone(), mpsc::unbounded_channel().0).unwrap()
+}
+
+/// The result of a build the loop launched takes the bulk channel, as
+/// its logs do, from both places that launch one. The test reads both
+/// channels until both results have come.
+#[tokio::test]
+async fn a_launched_builds_result_takes_the_bulk_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (bulk, mut bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    let env = LaunchEnv {
+        ctx: &ctx,
+        out_tx: &out_tx,
+        bulk: &bulk,
+        build_timeout: Duration::ZERO,
+    };
+    let mut active = HashMap::new();
+    let mut ready = VecDeque::new();
+    active.insert("staged".to_string(), staged(&ctx, "staged"));
+    let done = Ok((None, StagingStatus::Ready));
+    let launched = advance_staging(&mut active, &mut ready, "staged", done, &env).await;
+    launched.unwrap();
+    active.insert("granted".to_string(), staged(&ctx, "granted"));
+    ready.push_back("granted".to_string());
+    grant_slots(&mut active, &mut ready, &env);
+
+    let (on_channel, mut on_bulk) = sent_by_builds(&mut out_rx, &mut bulk_rx, 2).await;
+    on_bulk.sort_unstable();
+    let both = vec![
+        "result of granted".to_string(),
+        "result of staged".to_string(),
+    ];
+    assert_eq!(
+        (on_channel, on_bulk),
+        (vec![], both),
+        "(the channel, the bulk channel)"
+    );
+}
+
+/// A held build that ends while the loop waits for room to send
+/// Resumed sends no result until Resumed has its room: a result on
+/// the bulk channel would be handed on first, and the hub's reader of
+/// output chunks fails on a Resumed that comes after the result. The
+/// channel is full when the hub assigns the build's key again; the
+/// call is polled once and the build ends while it waits.
+#[tokio::test]
+async fn a_build_that_ends_while_resumed_waits_sends_no_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    ResumableBuild::insert(&ctx, "k".into(), "held".into(), dir.path().into(), None);
+    let (out_tx, _out_rx) = mpsc::channel(64);
+    let (bulk, mut bulk_rx) = mpsc::channel(64);
+    let bulk = chunkio::Bulk(bulk);
+    for _ in 0..64 {
+        let beat = msg(worker_message::Msg::Heartbeat(Heartbeat::default()));
+        out_tx.send(beat).await.unwrap();
+    }
+    let again = BuildAssignment {
+        build_id: "again".into(),
+        dedupe_key: "k".into(),
+        ..Default::default()
+    };
+    let mut active = HashMap::new();
+    let wake = mpsc::unbounded_channel().0;
+    let adopt = handle_assignment(again, &mut active, &wake, &out_tx, &bulk, &ctx);
+    let mut adopt = pin!(adopt);
+    let waits = adopt.as_mut().now_or_never().is_none();
+    assert!(waits, "the channel is full: the call waits for room");
+    let fin = FinishedBuild {
+        exit_code: 0,
+        usage: Usage::default(),
+        error: String::new(),
+        outputs: vec![],
+        extras: vec![],
+        dir: dir.path().into(),
+        finished_at: Instant::now(),
+    };
+    let ctx2 = ctx.clone();
+    let ended = tokio::task::spawn_blocking(move || record_finished(&ctx2, "k", fin));
+    ended.await.unwrap();
+    let sent = bulk_rx.try_recv().map(|m| m.msg);
+    assert!(sent.is_err(), "sent ahead of Resumed: {sent:?}");
+}
+
+/// An assignment for a build the worker does not hold gives the room
+/// back before anything else is sent: on a channel of one message the
+/// refusal of an invalid assignment goes out without a wait.
+#[tokio::test]
+async fn an_assignment_for_a_build_not_held_keeps_no_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]);
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    let (bulk, _bulk_rx) = mpsc::channel(1);
+    let bulk = chunkio::Bulk(bulk);
+    let mut active = HashMap::new();
+    let wake = mpsc::unbounded_channel().0;
+    let invalid = BuildAssignment::default();
+    let refused = handle_assignment(invalid, &mut active, &wake, &out_tx, &bulk, &ctx);
+    let refused = refused.now_or_never().expect("the call waits for room");
+    assert!(refused.unwrap().is_none());
+    let sent = out_rx.try_recv().unwrap().msg;
+    assert!(matches!(sent, Some(worker_message::Msg::Result(_))));
+}

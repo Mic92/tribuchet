@@ -1,6 +1,9 @@
 //! Input staging: manifests inline in the assignment where cheap, late
 //! manifests as recipes complete, chunks on every Need.
 
+#[cfg(test)]
+mod bulk_tests;
+
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::Pin;
@@ -35,13 +38,16 @@ pub(in crate::hub) struct WorkerSession {
     pub(super) serving: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The session's channel for chunk frames and tmp dirs.
+    pub(super) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
 
 impl WorkerSession {
-    pub(in crate::hub) fn new() -> Self {
+    pub(in crate::hub) fn new(bulk: chunkio::Bulk<Result<HubMessage, Status>>) -> Self {
         Self {
             serving: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            bulk,
         }
     }
 }
@@ -153,13 +159,13 @@ impl<'a> Staging<'a> {
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
                 r?;
-                self.serve_next(out_tx);
+                self.serve_next();
                 Ok(())
             }
         }
     }
 
-    fn serve_next(&mut self, out_tx: &mpsc::Sender<Result<HubMessage, Status>>) {
+    fn serve_next(&mut self) {
         let Some(needed) = self.queued.pop_front() else {
             return;
         };
@@ -169,7 +175,7 @@ impl<'a> Staging<'a> {
         // Snapshot suffices: a Need only names chunks of manifests
         // sent before it.
         let sent = self.sent.clone();
-        let out_tx = out_tx.clone();
+        let out_tx = sess.bulk.0.clone();
         self.serving = Some(Box::pin(async move {
             let _permit = sess.serving.acquire().await.expect("never closed");
             serve_need(cache, job, &sent, needed, &out_tx).await?;
@@ -232,7 +238,7 @@ impl<'a> Staging<'a> {
         self.queued
             .push_back(parse_hashes(&n.hashes)?.into_iter().collect());
         if self.serving.is_none() {
-            self.serve_next(out_tx);
+            self.serve_next();
         }
         Ok(())
     }
@@ -433,7 +439,7 @@ mod tests {
         }
     }
 
-    fn info(path: &str, refs: &[&str]) -> Info {
+    pub(super) fn info(path: &str, refs: &[&str]) -> Info {
         sized(path, refs, 0)
     }
 
@@ -462,7 +468,7 @@ mod tests {
         assert_eq!(seq(&ordered), vec![dep, lib]);
     }
 
-    fn test_job() -> Job {
+    pub(super) fn test_job() -> Job {
         Job {
             id: "0123456789abcdef0123456789abcdef".into(),
             key: "k".into(),
@@ -483,7 +489,7 @@ mod tests {
     async fn manifest_survives_full_channel() {
         let state = HubState::for_test(Duration::from_secs(1));
         let job = test_job();
-        let sess = WorkerSession::new();
+        let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
         let mut staging = Staging::new(&state, &job, &sess);
         let path = "/nix/store/00000000000000000000000000000000-x";
         staging.computing.insert(path.into());
