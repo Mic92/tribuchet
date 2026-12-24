@@ -356,6 +356,12 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
     // log the effective values.
     tracing::info!(fod_isolation, bin_sh = ?opts.sandbox_bin_sh, "resolved sandbox defaults");
     let emulators = resolve_emulators(&mut opts)?;
+    if !fod_isolation {
+        tracing::warn!(
+            "fod-network, its default included, is not enforced without Linux and /dev/net/tun: \
+             fixed-output builds use the worker's own network"
+        );
+    }
     let opts = opts;
     let ctx = Arc::new(WorkerCtx {
         state_dir: opts.state_dir.clone(),

@@ -215,7 +215,8 @@ pub struct WorkerConfig {
     pub emulate: BTreeMap<String, PathBuf>,
     /// Flow policy for the fixed-output build network: ordered
     /// allow/deny rules on destination address, protocol and port,
-    /// evaluated when a build opens an outbound connection.
+    /// evaluated when a build opens an outbound connection. Enforced
+    /// only on Linux with `/dev/net/tun`; the worker warns elsewhere.
     #[serde(default)]
     pub fod_network: NetPolicy,
     /// Advertise the `recursive-nix` system feature so the hub routes

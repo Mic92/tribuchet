@@ -33,8 +33,9 @@ and owns transfer, scheduling and execution itself.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.
-- Fixed-output derivations get network through [presto-pasta], an
-  embedded user-mode NAT, in an otherwise isolated network namespace.
+- On Linux with `/dev/net/tun`, fixed-output derivations get network
+  through [presto-pasta], an embedded user-mode NAT, in an otherwise
+  isolated network namespace.
   The worker's own networks are off limits unless the flow policy
   (`fod-network`) allows them.
 - Live build logs across reloads and restarts, with `max-log-size`,
@@ -234,9 +235,13 @@ and `connected_seconds`.
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. The worker's loopback services, its
-abstract sockets and its own addresses are never reachable from
-there, whatever the rules say. Other destinations that are not public
+[presto-pasta] user-mode NAT. On macOS, and on Linux without that
+device, as in the container above, they use the worker's own network:
+nothing below is enforced, and the worker warns about it at start.
+
+Inside the private namespace the worker's loopback services, its
+abstract sockets and its own addresses are never reachable, whatever
+the rules say. Other destinations that are not public
 (a mirror on the LAN, a cache on a VPN) need a rule in the optional
 `fod-network` setting, which can also deny public ones. It lives in the
 worker's freeform settings, so with the NixOS module it is plain Nix:
