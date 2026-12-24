@@ -66,7 +66,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    `/build`. Logs stream back live through hub to the shim's stdout/stderr
    (Nix shows them as ordinary build output).
 5. On success the worker chunks every scratch output's NAR (bounded in
-   size and by the build deadline) and announces the chunk manifests.
+   size and by the build deadline, where the build has one) and
+   announces the chunk manifests.
    The hub requests the chunks its cache lacks and assembles each NAR,
    checking every chunk's BLAKE3 against the manifest as it relays. The shim unpacks into a temp
    path next to each scratch path and renames into place only after the
