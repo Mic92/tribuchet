@@ -84,7 +84,7 @@ in
       ExecStartPre = [
         # scratch may belong to a previous uid
         "+${pkgs.coreutils}/bin/rm -rf ${stateDir}/scratch"
-        "+${pkgs.coreutils}/bin/install -d -m 0730 ${stateDir}"
+        "+${pkgs.coreutils}/bin/mkdir -p ${stateDir}"
       ];
       ReadWritePaths = "/var/lib/tribuchet";
       # Writing the uid/gid maps of the agent's user namespace needs

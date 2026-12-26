@@ -83,11 +83,18 @@ impl Confinement {
                 .as_deref()
                 .ok_or_else(|| msg("--slot needs a delegated cgroup v2 subtree"))?;
             cgroup::hand_over(base, uid)?;
-            chown(&opts.state_dir, opts.worker_uid, Some(block))
-                .map_err(io_ctx("chowning", &opts.state_dir))?;
             confine_to(uid, block).map_err(err_ctx(format!("dropping to uid {uid}")))?;
         }
         let uid_base = uids.map(|(_, block)| block).or(opts.uid_base);
+        if let Some(block) = uid_base.filter(|_| uids.is_some() || opts.dedicated_uid) {
+            // Owner the worker, group the block, 0730 (see confine_to). chmod
+            // needs the owner: the agent has CAP_CHOWN, not CAP_FOWNER.
+            let dir = &opts.state_dir;
+            chown(dir, Some(getuid().as_raw()), Some(block)).map_err(io_ctx("chowning", dir))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o730))
+                .map_err(io_ctx("setting permissions on", dir))?;
+            chown(dir, opts.worker_uid, None).map_err(io_ctx("chowning", dir))?;
+        }
         Ok(Self {
             userns: uid_base.map(Userns::create).transpose()?,
             cgroup_base,

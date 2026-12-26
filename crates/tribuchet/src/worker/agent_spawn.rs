@@ -5,7 +5,6 @@
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::{PermissionsExt, chown as chown_path};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -76,16 +75,10 @@ pub fn spawn(state_dir: &Path, count: u32, uid_base: Option<u32>) -> Result<Vec<
         let slot = Slot {
             socket,
             listener,
-            state_dir: dir.clone(),
+            state_dir: dir,
             uid: uids.map(|(uid, _)| uid),
             uid_base: uids.map(|(_, block)| block),
         };
-        if let Some(block) = slot.uid_base {
-            chown_path(&dir, Some(getuid().as_raw()), Some(block))
-                .map_err(err_ctx(format!("chowning {}", dir.display())))?;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o730))
-                .map_err(io_ctx("setting permissions on", &dir))?;
-        }
         sockets.push(slot.socket.clone());
         thread::spawn({
             let exe = exe.clone();
