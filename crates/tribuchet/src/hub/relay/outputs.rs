@@ -152,11 +152,7 @@ pub(super) async fn deliver_outputs(
             hashes.extend_from_slice(h);
         }
     }
-    tracing::debug!(
-        id = job.id,
-        needed = needed.len(),
-        "requesting output chunks"
-    );
+    tracing::debug!(needed = needed.len(), "requesting output chunks");
     send(
         out_tx,
         hub_message::Msg::Need(Need {

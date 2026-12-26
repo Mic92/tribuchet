@@ -90,7 +90,7 @@ pub(super) async fn run_job(
                 } else if abandoned_since.get_or_insert_with(Instant::now).elapsed()
                     > CANCEL_GRACE
                 {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
+                    tracing::info!("no attach client left; cancelling build");
                     job.unlist();
                     send(
                         out_tx,
@@ -110,7 +110,7 @@ pub(super) async fn run_job(
             // The worker already holds this build (it survived a hub
             // restart). Its result arrives like any other.
             worker_message::Msg::Resumed(_) => {
-                tracing::info!(id = job.id, "worker resumed an in-flight build");
+                tracing::info!("worker resumed an in-flight build");
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
@@ -120,7 +120,6 @@ pub(super) async fn run_job(
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
                     tracing::info!(
-                        id = job.id,
                         key = job.key,
                         exit_code = res.exit_code,
                         wall_ms = u.wall_ms,

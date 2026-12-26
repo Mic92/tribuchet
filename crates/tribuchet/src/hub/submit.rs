@@ -231,7 +231,13 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 attempts: 0,
                 queued_at: Instant::now(),
             };
-            tracing::info!(id = job.id, system = job.req.system, "queueing build");
+            tracing::info!(
+                id = job.id,
+                out_path = job.req.outputs.values().next(),
+                system = job.req.system,
+                features = ?job.features,
+                "queueing build"
+            );
             Metrics::inc(&self.state.metrics.submitted);
             self.state.queue.lock().await.push_back(job);
             self.state.notify.notify_waiters();

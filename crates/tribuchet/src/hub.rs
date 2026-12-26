@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
+use tracing::Instrument as _;
 
 use crate::proto::worker_hub_server::WorkerHub;
 use crate::tailscale;
@@ -313,11 +314,8 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
-        tracing::info!(
-            id = job.id,
-            worker = register.worker_name,
-            "dispatching build"
-        );
+        let span = job.span(Some(register.worker_name.as_str()));
+        tracing::info!(parent: &span, "dispatching build");
         // Tell the attach client where its build runs.
         job.replay
             .publish(attach_event::Event::Dispatched(
@@ -328,14 +326,17 @@ async fn worker_loop(
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
-        tokio::spawn(supervise_job(
-            state.clone(),
-            job,
-            router.clone(),
-            out_tx.clone(),
-            in_rx,
-            sess.clone(),
-        ));
+        tokio::spawn(
+            supervise_job(
+                state.clone(),
+                job,
+                router.clone(),
+                out_tx.clone(),
+                in_rx,
+                sess.clone(),
+            )
+            .instrument(span),
+        );
     }
     // Builds in flight fail through their closed router channels.
     route.abort();
@@ -343,6 +344,20 @@ async fn worker_loop(
     drop(caps_guard);
     state.fail_unservable().await;
     tracing::info!(worker = register.worker_name, "worker disconnected");
+}
+
+impl Job {
+    /// Names the build in the lines about it. At error level: a filter
+    /// that shows only warnings must not hide the name.
+    fn span(&self, worker: Option<&str>) -> tracing::Span {
+        tracing::error_span!(
+            parent: None,
+            "build",
+            id = self.id,
+            out_path = self.req.outputs.values().next(),
+            worker,
+        )
+    }
 }
 
 /// Run one dispatched job and settle it: finish, requeue or fail.
@@ -370,11 +385,11 @@ async fn supervise_job(
     // key) or another one picks it up.
     let session_dead = router.is_closed() || out_tx.is_closed();
     if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
-        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+        tracing::warn!("dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
         state.requeue(job).await;
     } else {
-        tracing::warn!(id = job.id, "build failed: {err}");
+        tracing::warn!("build failed: {err}");
         Metrics::inc(&state.metrics.failed);
         // The session is still up and may hold a half-staged or
         // running build for this id. Cancel frees that slot.

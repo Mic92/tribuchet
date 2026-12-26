@@ -198,19 +198,14 @@ impl<'a> Staging<'a> {
         let first = self.first_need;
         self.update_known(&n.paths);
         self.first_need = false;
-        if first {
-            tracing::info!(
-                id = self.job.id,
-                total = self.offered.len(),
-                missing = n.paths.len(),
-                "input path negotiation done"
-            );
-        }
+        let missing = n.paths.len();
+        let mut nar_bytes = 0;
         // A path asked for again (deferred to another build's import
         // that failed) gets its manifest re-sent.
         let mut new = Vec::new();
         for p in n.paths {
             if let Some(e) = self.sent.iter().find(|e| e.0.store_path == p) {
+                nar_bytes += e.0.msg.nar_size;
                 if !first {
                     let m = manifest(&self.job.id, &e.0, &e.1);
                     send(out_tx, hub_message::Msg::Manifest(m)).await?;
@@ -220,7 +215,17 @@ impl<'a> Staging<'a> {
             }
         }
         let cache = &self.state.chunks;
-        for info in order_by_references(query_path_infos(&self.state.daemon_pool, &new).await?) {
+        let infos = order_by_references(query_path_infos(&self.state.daemon_pool, &new).await?);
+        if first {
+            nar_bytes += infos.iter().map(|i| i.msg.nar_size).sum::<u64>();
+            tracing::info!(
+                total = self.offered.len(),
+                missing,
+                nar_bytes,
+                "input path negotiation done"
+            );
+        }
+        for info in infos {
             self.tasks.push(Box::pin(async move {
                 let recipe = compute_recipe(cache, &info.store_path, &info.msg.nar_sha256).await?;
                 Ok((info, recipe))
