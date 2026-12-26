@@ -9,12 +9,15 @@ use std::io;
 use std::net::TcpListener;
 use std::os::fd::{BorrowedFd, FromRawFd as _, RawFd};
 use std::os::unix::net::UnixListener;
-use std::time::Duration;
-use std::{env, future, process};
+use std::time::{Duration, Instant};
+use std::{future, thread};
 #[cfg(target_os = "macos")]
 use std::{ptr, slice};
 
 use rustix::net::{AddressFamily, getsockname};
+use tokio::runtime::Handle;
+
+use crate::rt;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -200,25 +203,25 @@ pub async fn stop_requested() {
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
 }
 
-/// Keep the systemd watchdog fed (WatchdogSec=); a wedged runtime
-/// stops the pings and gets the service killed and restarted.
+/// Keep the systemd watchdog fed (WatchdogSec=): each ping answers a task
+/// spawned after the previous one and woken by the runtime's timer driver.
 pub fn spawn_watchdog() {
-    let Some(timeout) = env::var("WATCHDOG_USEC")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_micros)
-        .filter(|_| {
-            env::var("WATCHDOG_PID")
-                .ok()
-                .is_none_or(|p| p == process::id().to_string())
-        })
-    else {
+    let Some(timeout) = sd_notify::watchdog_enabled() else {
         return;
     };
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(timeout / 2);
+    let rt = Handle::current();
+    thread::spawn(move || {
+        rt::name_current_thread("trib-watchdog");
+        let mut next = Instant::now();
         loop {
-            tick.tick().await;
+            thread::sleep(next.saturating_duration_since(Instant::now()));
+            next = Instant::now() + timeout / 2;
+            // a deadline the timer wheel has not passed: only the driver completes it
+            let probe = rt.spawn(async { tokio::time::sleep(Duration::ZERO).await });
+            // Err: the runtime dropped the task, or it panicked
+            if rt.block_on(probe).is_err() {
+                return;
+            }
             let _ = sd_notify::notify(&[sd_notify::NotifyState::Watchdog]);
         }
     });
