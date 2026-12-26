@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use nix::unistd::Group;
 use rustix::fs::Mode;
-use rustix::process::umask;
+use rustix::process::{Resource, getrlimit, setrlimit, umask};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 
@@ -128,7 +128,18 @@ fn configure_auth(
     })
 }
 
+/// A descriptor per attach client: raise the soft open-file limit to
+/// the hard one.
+fn raise_open_file_limit() {
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = limit.maximum;
+    if let Err(e) = setrlimit(Resource::Nofile, limit) {
+        tracing::warn!("cannot raise the open-file limit: {e}");
+    }
+}
+
 pub fn run(cfg: HubConfig) -> Result<()> {
+    raise_open_file_limit();
     let rt = rt::runtime("trib-hub").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(run_async(cfg))
 }

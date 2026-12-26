@@ -18,8 +18,8 @@ use super::metrics::Metrics;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Result, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, HubMessage, ResultAck, attach_event, hub_message,
-    worker_message,
+    BuildAssignment, BuildResult, CancelBuild, DECLINE_EXIT_CODE, HubMessage, ResultAck,
+    attach_event, hub_message, worker_message,
 };
 
 /// How long a dispatched build may run with no attach client listening
@@ -189,7 +189,8 @@ async fn finish_relay(
 
 /// Report a worker-side build failure to attached clients: forward
 /// the error text and exit code, count the failure, and ack so the
-/// worker can drop the build.
+/// worker can drop the build. The decline code is the hub's own answer
+/// (a patched Nix then builds locally), so a builder's is sent as 1.
 async fn publish_worker_failure(
     state: &HubState,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
@@ -212,8 +213,16 @@ async fn publish_worker_failure(
             .await;
     }
     Metrics::inc(&state.metrics.failed);
+    let mut exit_code = res.exit_code;
+    if exit_code == DECLINE_EXIT_CODE {
+        let note = format!("tribuchet: builder exit code {exit_code} is passed on as 1\n");
+        job.replay
+            .publish(attach_event::Event::Log(note.into_bytes()))
+            .await;
+        exit_code = 1;
+    }
     job.replay
-        .publish(attach_event::Event::ExitCode(res.exit_code))
+        .publish(attach_event::Event::ExitCode(exit_code))
         .await;
     ack_result(out_tx, job).await;
     Ok(())

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
@@ -84,12 +85,13 @@ impl CapsGuard {
 
 impl Drop for CapsGuard {
     fn drop(&mut self) {
+        // Remember the platform so a build for it briefly waits for the
+        // worker to reconnect instead of declining immediately. Before
+        // the removal: in between, the platform would look unservable.
+        self.state.record_departed(self.caps.clone());
         self.state.worker_caps.lock().unwrap().remove(&self.id);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
-        // Remember the platform so a build for it briefly waits for the
-        // worker to reconnect instead of declining immediately.
-        self.state.record_departed(self.caps.clone());
     }
 }
 
@@ -239,10 +241,20 @@ impl WorkerHub for WorkerSvc {
 
         let (out_tx, out_rx) = mpsc::channel::<Result<HubMessage, Status>>(64);
         let (in_tx, in_rx) = mpsc::channel::<WorkerMessage>(64);
+        let worker = register.worker_name.clone();
         tokio::spawn(async move {
-            while let Ok(Some(m)) = inbound.message().await {
-                if in_tx.send(m).await.is_err() {
-                    break;
+            loop {
+                match inbound.message().await {
+                    Ok(Some(m)) => {
+                        if in_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::info!(worker, "worker stream ended: {e}");
+                        break;
+                    }
                 }
             }
         });
@@ -257,6 +269,8 @@ async fn worker_loop(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<WorkerMessage>,
 ) {
+    // Taken off the stream before route_loop, which counts the rest.
+    state.metrics.count_msg("Register", register.encoded_len());
     let caps = WorkerCaps {
         name: register.worker_name.clone(),
         connected_at: Instant::now(),
