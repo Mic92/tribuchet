@@ -158,6 +158,22 @@ fn build_uidrange() {
     build_grep("/etc/tt/uidrange.nix", "uid-range-ok");
 }
 
+/// A build gets the system-call answers it gets from the worker's own
+/// nix-daemon.
+#[test]
+fn build_syscalls() {
+    let build = |node, variant| {
+        let cmd = format!(
+            "out=$(nix-build /etc/tt/syscalls.nix --argstr variant {variant} --option substituters '' --no-out-link) && cat \"$out\""
+        );
+        succeed(node, &cmd)
+    };
+    assert_eq!(
+        build(Node::Hub, "tribuchet"),
+        build(Node::Worker, "nix-daemon")
+    );
+}
+
 #[test]
 fn build_singleuid() {
     let out = succeed(Node::Hub, "nix-build /etc/tt/singleuid.nix --no-out-link");

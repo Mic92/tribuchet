@@ -303,6 +303,7 @@ mod tests {
                 listen_fd: Some(listener.into_raw_fd()),
                 state_dir,
                 worker_uid: None,
+                slot: None,
                 uid_base: None,
                 dedicated_uid: false,
             });

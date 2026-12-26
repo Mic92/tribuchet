@@ -77,6 +77,10 @@ pub struct Options {
     /// builds run without a pre-mapped user namespace.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uid_base: Option<u32>,
+    /// The worker's agent-uid-base and this agent's number: the agent
+    /// starts as root and drops to that agent's uid and block (Linux).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub slot: Option<(u32, u32)>,
     /// The agent owns its uid even without socket activation, so it
     /// kill-sweeps the uid and exits after each build.
     pub dedicated_uid: bool,
@@ -85,7 +89,8 @@ pub struct Options {
 /// The one build this agent holds, from Start until Cleanup.
 struct Build {
     id: String,
-    /// Builder pid, also its process group.
+    /// Pid and process group of the builder, or in a Linux sandbox of the
+    /// setup stage, which the builder dies with.
     pid: i32,
     /// Scratch dir the build runs in (`<scratch_root>/build`).
     dir: PathBuf,

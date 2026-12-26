@@ -99,8 +99,8 @@ exec tribuchet attach "$1" --socket /run/tribuchet/hub.sock
 A worker needs its own nix-daemon. Inputs are imported through it and
 held by temp roots against garbage collection. The worker runs
 unprivileged and leases each build to a per-uid agent service (set up
-by the NixOS and nix-darwin modules) that owns the builder process and
-its uid block.
+by the NixOS and nix-darwin modules, on Linux with cgroup v2) that owns
+the builder process and its uid block.
 
 `/etc/tribuchet/worker.toml`:
 
@@ -192,7 +192,9 @@ $ podman run -d --name tribuchet-worker \
 
 The one extra syscall rule the sandbox needs is also available on its
 own in [`nix/seccomp-additions.json`](nix/seccomp-additions.json), to
-append to a base profile of your choice.
+append to a base profile of your choice. The base profile must also
+let a build load a seccomp filter of its own, as podman's default does:
+each build loads Nix's system-call filter for itself.
 
 For docker replace `unmask=ALL` with `systempaths=unconfined`. On
 Kubernetes ship the profile as a `Localhost` seccomp profile, or fall

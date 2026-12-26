@@ -14,6 +14,9 @@ let
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
+  syscallProbe = pkgs.runCommandCC "tt-syscall-probe" { } ''
+    $CC -Wall -Werror -o $out ${./tests/syscalls.c}
+  '';
   # the container closure and the stdenvNoCC that builds it stay out
   # of the other phases' VM stores
   nspawnPaths = lib.optionals (phase == "nspawn") [
@@ -39,6 +42,16 @@ in
   defaults.services.openssh.settings.LogLevel = "ERROR";
   defaults.services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "notice";
   defaults.boot.kernelParams = [ "loglevel=4" ];
+  # On both nodes: build_syscalls compares a build through tribuchet
+  # with one by the worker's own nix-daemon.
+  defaults.environment.etc."tt/syscalls.nix".text = ''
+    { variant }:
+    import ${./tests/syscalls.nix} {
+      bash = "${pkgs.bash}";
+      probe = "${syscallProbe}";
+      inherit variant;
+    }
+  '';
   defaults.systemd.services =
     lib.genAttrs [ "tribuchet-hub" "tribuchet-worker" "nix-daemon" "tribuchet-agent@" ]
       (_: {
@@ -241,6 +254,8 @@ in
         };
         systemd.tmpfiles.rules = [ "d /var/lib/dnsmasq-fod 0755 root root -" ];
         networking.nameservers = [ "127.0.0.1" ];
+        # build_syscalls: Nix filters listxattr only since 2.35
+        nix.package = pkgs.nixVersions.latest;
         # Private store image instead of the shared host store, so input
         # paths the worker lacks really travel over the wire.
         virtualisation.useNixStoreImage = true;

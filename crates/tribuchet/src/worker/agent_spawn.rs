@@ -5,7 +5,6 @@
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::chown as chown_path;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -72,17 +71,14 @@ pub fn spawn(state_dir: &Path, count: u32, uid_base: Option<u32>) -> Result<Vec<
         let _ = fs::remove_file(&socket);
         let listener =
             sockpath::bind(&socket).map_err(err_ctx(format!("binding {}", socket.display())))?;
+        let uids = uid_base.map(|b| agent_uids(b, i)).transpose()?;
         let slot = Slot {
             socket,
             listener,
-            state_dir: dir.clone(),
-            uid: uid_base.map(|b| b + i - 1),
-            uid_base: uid_base.map(|b| b + i * UID_BLOCK),
+            state_dir: dir,
+            uid: uids.map(|(uid, _)| uid),
+            uid_base: uids.map(|(_, block)| block),
         };
-        if let Some(uid) = slot.uid {
-            chown_path(&dir, Some(uid), Some(uid))
-                .map_err(err_ctx(format!("chowning {}", dir.display())))?;
-        }
         sockets.push(slot.socket.clone());
         thread::spawn({
             let exe = exe.clone();
@@ -95,6 +91,22 @@ pub fn spawn(state_dir: &Path, count: u32, uid_base: Option<u32>) -> Result<Vec<
         "spawned build agents"
     );
     Ok(sockets)
+}
+
+/// Agent `slot`'s uid and the first uid of its block: the agents take the
+/// 65536 uids from `base`, their blocks follow. None of them may be a host
+/// user's (below 65536) or 4294967295, which means no uid.
+pub(crate) fn agent_uids(base: u32, slot: u32) -> Result<(u32, u32)> {
+    slot.checked_add(1)
+        .and_then(|n| n.checked_mul(UID_BLOCK))
+        .and_then(|n| n.checked_add(base))
+        .filter(|_| base >= 1 << 16 && (1..UID_BLOCK).contains(&slot))
+        .map(|end| (base + slot - 1, end - UID_BLOCK))
+        .ok_or_else(|| {
+            err_msg(format!(
+                "uids of agent {slot} from {base} leave 65536..4294967295"
+            ))
+        })
 }
 
 /// Restart the agent whenever it exits. Exiting after each build is
@@ -127,15 +139,15 @@ fn run_once(exe: &Path, slot: &Slot) -> Result<ExitStatus> {
     if slot.uid.is_some() {
         cmd.arg("--dedicated-uid");
     }
-    let uid = slot.uid;
+    let uids = slot.uid.zip(slot.uid_base);
     // SAFETY: only async-signal-safe calls before exec.
     unsafe {
         cmd.pre_exec(move || {
             // inherit the listener across exec
             let l = BorrowedFd::borrow_raw(fd);
             fcntl_setfd(l, fcntl_getfd(l)? - FdFlags::CLOEXEC)?;
-            match uid {
-                Some(uid) => confine_to(uid),
+            match uids {
+                Some((uid, block)) => confine_to(uid, block),
                 None => Ok(()),
             }
         });
@@ -146,13 +158,17 @@ fn run_once(exe: &Path, slot: &Slot) -> Result<ExitStatus> {
         .map_err(err_ctx("waiting for the agent"))
 }
 
-/// Switch the child to the agent uid while keeping the capabilities
+/// Switch to the agent uid while keeping the capabilities
 /// the agent needs: SETUID/SETGID for its uid-block map write, CHOWN
-/// for handing build cgroups to the mapped root uid.
-fn confine_to(uid: u32) -> io::Result<()> {
+/// for handing build cgroups to the mapped root uid. The state dir is
+/// closed to other users, as Nix's build directories are: the worker
+/// enters as its owner, the builds' in-ns root and the agent through
+/// its group, the first gid of the uid `block`. Credentials are per
+/// thread, so the process must have only one.
+pub(super) fn confine_to(uid: u32, block: u32) -> io::Result<()> {
     let keep = CapabilitySet::SETUID | CapabilitySet::SETGID | CapabilitySet::CHOWN;
     let (u, g) = (Uid::from_raw(uid), Gid::from_raw(uid));
-    set_thread_groups(&[g])?;
+    set_thread_groups(&[g, Gid::from_raw(block)])?;
     set_keep_capabilities(true)?;
     set_thread_res_gid(g, g, g)?;
     set_thread_res_uid(u, u, u)?;

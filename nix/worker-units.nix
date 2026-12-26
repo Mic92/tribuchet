@@ -1,8 +1,10 @@
 # Worker and agent units shared by the NixOS module and the flakelet.
 # The worker runs unprivileged and leases every build to a per-uid,
 # socket-activated agent, which owns the builder process and its user
-# namespace, so builds survive worker restarts. Users are DynamicUser:
-# a host that defines tribuchet / tribuchet-agent-N statically wins.
+# namespace, so builds survive worker restarts. The worker is a
+# DynamicUser: a host that defines tribuchet statically wins. Agents
+# drop to a numeric uid of their own, as their count is only known at
+# boot.
 {
   pkgs,
   lib,
@@ -16,16 +18,20 @@
   keyFile,
   workerToml,
 }:
+assert lib.assertMsg (agentUidBase - 65536 >= 65536)
+  "agentUidBase must leave the agents a whole 65536-uid range below it, above the host's 16-bit uids";
 let
   auto = agents == "auto";
   agentIds = map toString (lib.range 1 agents);
   agentSocket = i: "${agentUnit}${i}.socket";
   stateDir = "/var/lib/tribuchet/a%i";
-  # ExecStart cannot do arithmetic or resolve the worker's uid
+  # ExecStart cannot resolve the worker's uid. agent_uids' base is the
+  # agents' own uids; the option names the first block.
   agentStart = pkgs.writeShellScript "tribuchet-agent" ''
     exec ${lib.getExe' package "tribuchet"} agent \
+      --slot "$1" \
       --state-dir "/var/lib/tribuchet/a$1" \
-      --uid-base "$(( ${toString agentUidBase} + ($1 - 1) * 65536 ))" \
+      --agent-uid-base ${toString (agentUidBase - 65536)} \
       --worker-uid "$(${lib.getExe' pkgs.coreutils "id"} -u tribuchet)"
   '';
 in
@@ -64,26 +70,26 @@ in
     restartIfChanged = false;
     serviceConfig = {
       ExecStart = "${agentStart} %i";
-      DynamicUser = true;
-      User = "tribuchet-agent-%i";
-      # Not StateDirectory: DynamicUser would move it below the 0700
-      # /var/lib/private, out of reach for the worker and the uid block.
-      # Traverse-only: the per-build scratch dirs are world-writable for
-      # the block, but their names are random.
+      # Not DynamicUser: it forces RestrictSUIDSGID, whose filter builds
+      # inherit and which fails every openat2 with ENOSYS. The rest of
+      # what it implies follows, but for RemoveIPC, which needs User=:
+      # the agent makes no IPC objects, and builds have a namespace.
+      RestrictSUIDSGID = false;
+      NoNewPrivileges = true;
+      PrivateTmp = true;
+      ProtectSystem = "strict";
+      ProtectHome = "read-only";
+      # The agent gives the state dir to the worker and the uid block;
+      # the per-build scratch dirs in it are world-writable.
       ExecStartPre = [
-        # scratch may belong to a previous DynamicUser uid
+        # scratch may belong to a previous uid
         "+${pkgs.coreutils}/bin/rm -rf ${stateDir}/scratch"
-        "+${pkgs.coreutils}/bin/install -d -m 0711 -o tribuchet-agent-%i -g tribuchet-agent-%i ${stateDir}"
+        "+${pkgs.coreutils}/bin/mkdir -p ${stateDir}"
       ];
       ReadWritePaths = "/var/lib/tribuchet";
       # Writing the uid/gid maps of the agent's user namespace needs
       # CAP_SETUID/CAP_SETGID over the uid block, dropped right after.
       # CAP_CHOWN stays: each build cgroup is handed to its mapped root.
-      AmbientCapabilities = [
-        "CAP_SETUID"
-        "CAP_SETGID"
-        "CAP_CHOWN"
-      ];
       CapabilityBoundingSet = [
         "CAP_SETUID"
         "CAP_SETGID"
@@ -91,8 +97,9 @@ in
       ];
       # the per-build cgroup the sandbox roots its cgroup namespace in
       Delegate = true;
-      # Builders inherit this; match nix-daemon to avoid EMFILE.
+      # Builders inherit these; match nix-daemon to avoid EMFILE and EAGAIN.
       LimitNOFILE = 1048576;
+      TasksMax = 1048576;
       Environment = "RUST_LOG=info";
     };
   };
@@ -103,6 +110,8 @@ in
     # the agent sockets must exist before the worker leases builds
     wants = lib.optionals (!auto) (map agentSocket agentIds);
     after = lib.optionals (!auto) (map agentSocket agentIds);
+    # The agents refuse to start without it, and the worker would wait.
+    unitConfig.AssertControlGroupController = "v2";
     serviceConfig = {
       Type = "notify";
       DynamicUser = true;

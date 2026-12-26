@@ -1,11 +1,12 @@
 //! Per-build cgroups under the agent's delegated subtree.
 //!
-//! The agent unit runs with Delegate=yes, so systemd hands the unit
-//! cgroup to the agent user. Each build gets a `build-<id>` child next
-//! to the agent's own leaf: the sandbox's cgroup namespace is rooted
-//! there and the payload (nspawn, NixOS containers) manages its own
-//! subgroups, which is why the cgroup is chowned to the build's
-//! mapped root uid; that chown is what the agent keeps CAP_CHOWN for.
+//! The agent unit runs with Delegate=yes, and the agent hands the unit
+//! cgroup to its own uid before it drops root. Each build gets a
+//! `build-<id>` child next to the agent's own leaf: the sandbox's cgroup
+//! namespace is rooted there and the payload (nspawn, NixOS containers)
+//! manages its own subgroups, which is why the cgroup is chowned to the
+//! build's mapped root uid; that chown is what the agent keeps CAP_CHOWN
+//! for.
 
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
@@ -37,6 +38,15 @@ pub(super) fn init() -> Option<PathBuf> {
         tracing::warn!("enabling +memory on {}: {e}", base.display());
     }
     Some(base)
+}
+
+/// Let `uid` create build cgroups below the unit cgroup and move
+/// processes into them.
+pub(super) fn hand_over(base: &Path, uid: u32) -> Result<()> {
+    for path in [base.to_path_buf(), base.join("cgroup.procs")] {
+        chown(&path, Some(uid), Some(uid)).map_err(io_ctx("chowning", &path))?;
+    }
+    Ok(())
 }
 
 /// Create the build's cgroup and hand it to the build's mapped root

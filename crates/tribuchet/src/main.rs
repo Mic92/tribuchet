@@ -84,6 +84,13 @@ enum Command {
         /// First uid of the agent's 65536-uid block (Linux).
         #[arg(long)]
         uid_base: Option<u32>,
+        /// The worker's agent-uid-base, for an agent a service manager starts
+        /// as root: it drops to agent `--slot`'s uid and maps its block (Linux).
+        #[arg(long, requires_all = ["slot", "worker_uid"], conflicts_with = "uid_base")]
+        agent_uid_base: Option<u32>,
+        /// This agent's number among the worker's, from 1.
+        #[arg(long, requires = "agent_uid_base")]
+        slot: Option<u32>,
         /// The agent owns its uid even without socket activation.
         #[arg(long)]
         dedicated_uid: bool,
@@ -157,6 +164,8 @@ fn run() -> Result<(), Error> {
             state_dir,
             worker_uid,
             uid_base,
+            agent_uid_base,
+            slot,
             dedicated_uid,
         } => Ok(worker::agent::run(&worker::agent::Options {
             socket,
@@ -164,6 +173,7 @@ fn run() -> Result<(), Error> {
             state_dir,
             worker_uid,
             uid_base,
+            slot: agent_uid_base.zip(slot),
             dedicated_uid,
         })?),
         Command::AgentGenerator {

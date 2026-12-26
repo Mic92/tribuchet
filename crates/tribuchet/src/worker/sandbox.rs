@@ -247,8 +247,8 @@ pub fn prepare(
 #[cfg(target_os = "linux")]
 fn build_command(spec: &SandboxSpec) -> Result<(Command, Option<OwnedFd>), Error> {
     let mut cmd = platform::command(spec)?;
-    // Own process group, so orphaned builder children can be killed
-    // after the builder exits.
+    // Own process group, so the agent can kill the setup stage and the
+    // shim without itself. The builder leaves it but dies with the shim.
     CommandExt::process_group(&mut cmd, 0);
     // The derivation env must not reach the pre-sandbox setup stage
     // (worker binary, worker host credentials): LD_PRELOAD would run
