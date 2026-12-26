@@ -72,12 +72,13 @@ pub fn spawn(state_dir: &Path, count: u32, uid_base: Option<u32>) -> Result<Vec<
         let _ = fs::remove_file(&socket);
         let listener =
             sockpath::bind(&socket).map_err(err_ctx(format!("binding {}", socket.display())))?;
+        let uids = uid_base.map(|b| agent_uids(b, i)).transpose()?;
         let slot = Slot {
             socket,
             listener,
             state_dir: dir.clone(),
-            uid: uid_base.map(|b| b + i - 1),
-            uid_base: uid_base.map(|b| b + i * UID_BLOCK),
+            uid: uids.map(|(uid, _)| uid),
+            uid_base: uids.map(|(_, block)| block),
         };
         if let Some(block) = slot.uid_base {
             chown_path(&dir, Some(getuid().as_raw()), Some(block))
@@ -97,6 +98,22 @@ pub fn spawn(state_dir: &Path, count: u32, uid_base: Option<u32>) -> Result<Vec<
         "spawned build agents"
     );
     Ok(sockets)
+}
+
+/// Agent `slot`'s uid and the first uid of its block: the agents take the
+/// 65536 uids from `base`, their blocks follow. None of them may be a host
+/// user's (below 65536) or 4294967295, which means no uid.
+pub(crate) fn agent_uids(base: u32, slot: u32) -> Result<(u32, u32)> {
+    slot.checked_add(1)
+        .and_then(|n| n.checked_mul(UID_BLOCK))
+        .and_then(|n| n.checked_add(base))
+        .filter(|_| base >= 1 << 16 && (1..UID_BLOCK).contains(&slot))
+        .map(|end| (base + slot - 1, end - UID_BLOCK))
+        .ok_or_else(|| {
+            err_msg(format!(
+                "uids of agent {slot} from {base} leave 65536..4294967295"
+            ))
+        })
 }
 
 /// Restart the agent whenever it exits. Exiting after each build is

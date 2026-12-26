@@ -77,10 +77,10 @@ pub struct Options {
     /// builds run without a pre-mapped user namespace.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub uid_base: Option<u32>,
-    /// Uid to drop to from root, once the unit's cgroup and the state
-    /// dir are handed over (Linux).
+    /// The worker's agent-uid-base and this agent's number: the agent
+    /// starts as root and drops to that agent's uid and block (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub uid: Option<u32>,
+    pub slot: Option<(u32, u32)>,
     /// The agent owns its uid even without socket activation, so it
     /// kill-sweeps the uid and exits after each build.
     pub dedicated_uid: bool,

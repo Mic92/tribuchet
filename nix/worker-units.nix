@@ -18,20 +18,20 @@
   keyFile,
   workerToml,
 }:
-assert lib.assertMsg (agentUidBase >= 98303) "agentUidBase must be at least 98303";
+assert lib.assertMsg (agentUidBase - 65536 >= 65536)
+  "agentUidBase must leave the agents a whole 65536-uid range below it, above the host's 16-bit uids";
 let
   auto = agents == "auto";
   agentIds = map toString (lib.range 1 agents);
   agentSocket = i: "${agentUnit}${i}.socket";
   stateDir = "/var/lib/tribuchet/a%i";
-  # ExecStart cannot do arithmetic or resolve the worker's uid. The
-  # agents' uids start in the middle of the 64K uids below the blocks,
-  # so that a container given those does not find its nobody among them.
+  # ExecStart cannot resolve the worker's uid. agent_uids' base is the
+  # agents' own uids; the option names the first block.
   agentStart = pkgs.writeShellScript "tribuchet-agent" ''
     exec ${lib.getExe' package "tribuchet"} agent \
-      --uid "$(( ${toString agentUidBase} - 32768 + $1 ))" \
+      --slot "$1" \
       --state-dir "/var/lib/tribuchet/a$1" \
-      --uid-base "$(( ${toString agentUidBase} + ($1 - 1) * 65536 ))" \
+      --agent-uid-base ${toString (agentUidBase - 65536)} \
       --worker-uid "$(${lib.getExe' pkgs.coreutils "id"} -u tribuchet)"
   '';
 in

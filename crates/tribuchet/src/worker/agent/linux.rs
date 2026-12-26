@@ -5,7 +5,7 @@
 //! At startup the agent creates a user namespace mapping in-ns
 //! 0..65536 to its uid block. Writing another namespace's uid_map
 //! needs CAP_SETUID in the parent namespace, so the agent unit starts
-//! as root with CAP_SETUID CAP_SETGID CAP_CHOWN and `--uid` keeps those
+//! as root with CAP_SETUID CAP_SETGID CAP_CHOWN and `--slot` keeps those
 //! over the change of uid; the setuid/setgid caps are dropped right
 //! after the write, CAP_CHOWN stays for handing each build cgroup to
 //! its mapped root uid.
@@ -42,7 +42,7 @@ use crate::errors::{Error, Result, chain, err_ctx};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 use crate::sd;
-use crate::worker::agent_spawn::confine_to;
+use crate::worker::agent_spawn::{agent_uids, confine_to};
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
 
@@ -71,20 +71,25 @@ struct Userns {
 
 impl Confinement {
     pub(super) fn init(opts: &Options) -> Result<Self> {
+        let uids = opts
+            .slot
+            .map(|(base, slot)| agent_uids(base, slot))
+            .transpose()?;
         // Vacate the unit cgroup before forking the userns holder;
         // with the holder still in it the leaf cannot be enabled.
         let cgroup_base = cgroup::init();
-        if let (Some(uid), Some(block)) = (opts.uid, opts.uid_base) {
+        if let Some((uid, block)) = uids {
             let base = cgroup_base
                 .as_deref()
-                .ok_or_else(|| msg("--uid needs a delegated cgroup v2 subtree"))?;
+                .ok_or_else(|| msg("--slot needs a delegated cgroup v2 subtree"))?;
             cgroup::hand_over(base, uid)?;
             chown(&opts.state_dir, opts.worker_uid, Some(block))
                 .map_err(io_ctx("chowning", &opts.state_dir))?;
             confine_to(uid, block).map_err(err_ctx(format!("dropping to uid {uid}")))?;
         }
+        let uid_base = uids.map(|(_, block)| block).or(opts.uid_base);
         Ok(Self {
-            userns: opts.uid_base.map(Userns::create).transpose()?,
+            userns: uid_base.map(Userns::create).transpose()?,
             cgroup_base,
         })
     }

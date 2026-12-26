@@ -16,7 +16,7 @@
     agentUidBase = {
       type = types.int;
       default = 1325400064;
-      description = "First uid of the agents' 65536-uid blocks. The agents themselves run as the uids from 32768 below it.";
+      description = "First uid of the agents' 65536-uid blocks: agent i maps the block from base+(i-1)*65536 and runs as uid and gid base-65536+i-1. Nothing registers these uids and gids: the blocks and the 65536 ids below the base must be free on the host.";
     };
     keyFile = {
       type = types.option types.string;
