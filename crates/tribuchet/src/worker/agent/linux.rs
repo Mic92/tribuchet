@@ -203,7 +203,7 @@ fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
     let mut cmsg = RecvAncillaryBuffer::new(&mut space);
     let mut buf = [0u8; 8];
     let mut iov = [IoSliceMut::new(&mut buf)];
-    if recvmsg(sock, &mut iov, &mut cmsg, RecvFlags::empty()).is_err() {
+    if recvmsg(sock, &mut iov, &mut cmsg, RecvFlags::CMSG_CLOEXEC).is_err() {
         return;
     }
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = cmsg.drain().next() else {

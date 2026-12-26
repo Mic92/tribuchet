@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::result;
 
 use prost::Message;
+use rustix::io::retry_on_intr;
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
@@ -65,7 +66,7 @@ fn send_message(sock: &UnixStream, body: &impl Message, fds: &[RawFd]) -> Result
     if !borrowed.is_empty() && !cmsg.push(SendAncillaryMessage::ScmRights(&borrowed)) {
         return Err(Error::TooManyFds);
     }
-    let sent = sendmsg(sock, &iov, &mut cmsg, SendFlags::empty())
+    let sent = retry_on_intr(|| sendmsg(sock, &iov, &mut cmsg, SendFlags::empty()))
         .map_err(io::Error::from)
         .map_err(ioerr("sending message"))?;
     if sent < buf.len() {
@@ -86,7 +87,12 @@ fn recv_message<M: Message + Default>(sock: &UnixStream) -> Result<(M, Vec<Owned
     let (n, fds) = {
         let mut iov = [IoSliceMut::new(&mut len_buf)];
         let mut cmsg = RecvAncillaryBuffer::new(&mut cmsg_buf);
-        let msg = recvmsg(sock, &mut iov, &mut cmsg, RecvFlags::empty())
+        #[cfg(target_os = "linux")]
+        let flags = RecvFlags::CMSG_CLOEXEC;
+        // No such flag: the agent closes them when it starts a builder.
+        #[cfg(target_os = "macos")]
+        let flags = RecvFlags::empty();
+        let msg = retry_on_intr(|| recvmsg(sock, &mut iov, &mut cmsg, flags))
             .map_err(io::Error::from)
             .map_err(ioerr("receiving message"))?;
         let mut fds = Vec::new();

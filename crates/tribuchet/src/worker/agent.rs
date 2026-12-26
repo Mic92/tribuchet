@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::process::{Pid, Signal, getuid, kill_process, kill_process_group};
 use sandbox_proto::agent::{
     AdoptReply, AdoptRequest, CleanupRequest, ERROR_BUSY, ERROR_UNKNOWN_BUILD, Empty, ExitNotice,
@@ -129,8 +130,11 @@ impl Agent {
 }
 
 pub fn run(opts: &Options) -> Result<()> {
-    let confinement = platform::Confinement::init(opts)?;
+    // First, so that nothing the agent spawns inherits the listener.
     let (listener, activated) = listener(opts)?;
+    fcntl_setfd(&listener, FdFlags::CLOEXEC)
+        .map_err(err_ctx("setting close-on-exec on the listener"))?;
+    let confinement = platform::Confinement::init(opts)?;
     fs::create_dir_all(&opts.state_dir).map_err(err_ctx(format!(
         "creating state dir {}",
         opts.state_dir.display()

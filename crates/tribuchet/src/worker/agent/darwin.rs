@@ -93,9 +93,21 @@ pub(super) fn cleanup(_confinement: &Confinement, build: &Build) {
     }
 }
 
-/// Apply the request's seatbelt profile in the forked child right
-/// before exec.
+/// Close the agent's descriptors and apply the request's seatbelt
+/// profile in the forked child right before exec.
 pub(super) fn confine(cmd: &mut Command, req: &StartRequest, build_dir: &str) -> Result<()> {
+    // Here and not where they are made: macOS cannot receive or accept
+    // with close-on-exec set, and another thread may just do that.
+    // SAFETY: plain calls, fcntl is async-signal-safe.
+    unsafe {
+        let end = libc::getdtablesize();
+        cmd.pre_exec(move || {
+            for fd in 3..end {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
     if req.profile.is_empty() {
         return Ok(());
     }
