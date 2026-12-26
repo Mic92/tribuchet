@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tonic::Status;
+use tracing::Instrument as _;
 
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
@@ -359,17 +360,19 @@ impl HubState {
         *queue = kept;
         drop(queue);
         for job in failed {
-            tracing::warn!(
-                id = job.id,
-                "failing queued build: last capable worker left"
-            );
-            job.replay
-                .publish(attach_event::Event::Error(format!(
-                    "no connected worker builds for system {}",
-                    job.req.system
-                )))
-                .await;
-            self.finish(&job).await;
+            let span = job.span(None);
+            async {
+                tracing::warn!("failing queued build: last capable worker left");
+                job.replay
+                    .publish(attach_event::Event::Error(format!(
+                        "no connected worker builds for system {}",
+                        job.req.system
+                    )))
+                    .await;
+                self.finish(&job).await;
+            }
+            .instrument(span)
+            .await;
         }
         due
     }

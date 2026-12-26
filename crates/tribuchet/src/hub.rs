@@ -314,14 +314,7 @@ async fn worker_loop(
                 _ = &mut route => break 'outer,
             }
         };
-        // Names the build in the lines of its task. At error level: a filter
-        // that shows only warnings must not hide the name.
-        let span = tracing::error_span!(
-            "build",
-            id = job.id,
-            out_path = job.req.outputs.values().next(),
-            worker = register.worker_name,
-        );
+        let span = job.span(Some(register.worker_name.as_str()));
         tracing::info!(parent: &span, "dispatching build");
         // Tell the attach client where its build runs.
         job.replay
@@ -353,6 +346,20 @@ async fn worker_loop(
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
+impl Job {
+    /// Names the build in the lines about it. At error level: a filter
+    /// that shows only warnings must not hide the name.
+    fn span(&self, worker: Option<&str>) -> tracing::Span {
+        tracing::error_span!(
+            parent: None,
+            "build",
+            id = self.id,
+            out_path = self.req.outputs.values().next(),
+            worker,
+        )
+    }
+}
+
 /// Run one dispatched job and settle it: finish, requeue or fail.
 async fn supervise_job(
     state: Arc<HubState>,
@@ -380,9 +387,7 @@ async fn supervise_job(
     if (session_dead || !dispatched) && job.attempts < MAX_JOB_ATTEMPTS {
         tracing::warn!("dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
-        // A task of its own, outside the span: a requeue also fails other
-        // queued builds.
-        tokio::spawn(async move { state.requeue(job).await });
+        state.requeue(job).await;
     } else {
         tracing::warn!("build failed: {err}");
         Metrics::inc(&state.metrics.failed);
