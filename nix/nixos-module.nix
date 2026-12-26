@@ -275,9 +275,18 @@ in
         pathConfig.PathModified = toString hub.externalBuilders.nixConfigPath;
       };
       systemd.services.tribuchet-nix-reload = {
+        # The path unit watches again before the new daemon reads the
+        # fragment, so no change falls between the two.
+        before = [ "nix-daemon.service" ];
+        # At its limit the path unit would stop watching for good.
+        startLimitIntervalSec = 0;
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = "${pkgs.systemd}/bin/systemctl try-restart nix-daemon.service";
+          ExecStart = [
+            # At the daemon's limit systemd would close its socket.
+            "${pkgs.systemd}/bin/systemctl reset-failed nix-daemon.service"
+            "${pkgs.systemd}/bin/systemctl --no-block try-restart nix-daemon.service"
+          ];
         };
       };
     })
@@ -301,7 +310,11 @@ in
       environment.etc."tribuchet/hub.toml".source = hubToml;
       systemd.services.tribuchet-hub = {
         wantedBy = [ "multi-user.target" ];
+        requires = [ "tribuchet-hub.socket" ];
+        after = [ "tribuchet-hub.socket" ];
         restartTriggers = [ hubToml ];
+        # Otherwise a switch closes the sockets too, to stop and start.
+        stopIfChanged = false;
         serviceConfig = {
           Type = "notify";
           ExecStart = "${lib.getExe' hub.package "tribuchet"} hub --config /etc/tribuchet/hub.toml";

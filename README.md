@@ -117,6 +117,11 @@ aarch64-linux = "/path/to/static/qemu-aarch64"
 $ tribuchet worker --config /etc/tribuchet/worker.toml
 ```
 
+A client's `timeout` and `max-silent-time` also count the time a build
+waits for a worker and copies its inputs. Leave them at 0 on the client
+and use `build-timeout-secs` and `max-silent-time-secs` in
+`worker.toml`, which count only the build.
+
 Hub and worker each keep a chunk cache under `XDG_CACHE_HOME/tribuchet`,
 10 GiB by default. A warm worker only receives chunks it does not
 hold. Tune with `chunk-cache-bytes` (hub) and `chunk-store-bytes`

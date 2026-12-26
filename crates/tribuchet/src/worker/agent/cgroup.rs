@@ -9,6 +9,7 @@
 
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
+use rustix::process::getuid;
 use std::fs;
 use std::io;
 use std::os::unix::fs::chown;
@@ -92,6 +93,9 @@ pub(super) fn destroy(dir: &Path) -> Result<()> {
     let mut dirs = vec![dir.to_path_buf()];
     let mut i = 0;
     while i < dirs.len() {
+        // The build's own subgroups belong to its uids, and removing a
+        // directory needs write access to its parent.
+        chown(&dirs[i], Some(getuid().as_raw()), None).map_err(io_ctx("chowning", &dirs[i]))?;
         for entry in fs::read_dir(&dirs[i])
             .map_err(io_ctx("listing", &dirs[i]))?
             .flatten()
