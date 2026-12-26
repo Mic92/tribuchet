@@ -317,9 +317,6 @@ in
           ];
           WatchdogSec = "30";
           Restart = "on-failure";
-          # The hub holds a connection per attach client, from submission
-          # to verdict. Match the agents' and nix-daemon's limit.
-          LimitNOFILE = 1048576;
         };
       };
     })
