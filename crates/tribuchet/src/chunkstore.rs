@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
+use std::mem;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -69,19 +70,28 @@ pub struct ChunkStore {
     readers: HashMap<u64, Arc<File>>,
     small: VecDeque<u64>,
     main: VecDeque<u64>,
+    /// Packs not worth evicting until a pin drops.
+    parked: VecDeque<u64>,
     active_small: Option<PackWriter>,
     active_main: Option<PackWriter>,
     small_bytes: u64,
     main_bytes: u64,
     ghost: VecDeque<u64>,
     ghost_set: HashSet<u64>,
-    pins: Arc<Mutex<HashMap<Hash, u32>>>,
+    pins: Arc<Mutex<Pins>>,
     next_id: u64,
+}
+
+#[derive(Default)]
+struct Pins {
+    counts: HashMap<Hash, u32>,
+    /// A hash lost its last pin since the last eviction.
+    released: bool,
 }
 
 /// Keeps a set of hashes exempt from eviction while alive.
 pub struct PinGuard {
-    pins: Arc<Mutex<HashMap<Hash, u32>>>,
+    pins: Arc<Mutex<Pins>>,
     hashes: Vec<Hash>,
 }
 
@@ -89,10 +99,11 @@ impl Drop for PinGuard {
     fn drop(&mut self) {
         let mut pins = self.pins.lock().unwrap();
         for h in &self.hashes {
-            if let Some(n) = pins.get_mut(h) {
+            if let Some(n) = pins.counts.get_mut(h) {
                 *n -= 1;
                 if *n == 0 {
-                    pins.remove(h);
+                    pins.counts.remove(h);
+                    pins.released = true;
                 }
             }
         }
@@ -113,6 +124,7 @@ impl ChunkStore {
             readers: HashMap::new(),
             small: VecDeque::new(),
             main: VecDeque::new(),
+            parked: VecDeque::new(),
             active_small: None,
             active_main: None,
             small_bytes: 0,
@@ -131,10 +143,21 @@ impl ChunkStore {
         let mut ids: Vec<u64> = Vec::new();
         for e in fs::read_dir(&self.dir)? {
             let name = e?.file_name();
-            if let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".pack"))
+            // Only names the store itself writes.
+            if let Some(name) = name.to_str()
+                && let Some((hex, ext)) = name.split_once('.')
                 && let Ok(id) = u64::from_str_radix(hex, 16)
+                && name == format!("{id:016x}.{ext}")
+                && matches!(ext, "pack" | "idx" | "idx.tmp")
             {
-                ids.push(id);
+                // A crash can leave an index without its pack. A new
+                // pack of that id would be read through it.
+                self.next_id = self.next_id.max(id + 1);
+                if ext == "pack" {
+                    ids.push(id);
+                } else if !pack::pack_path(&self.dir, id).exists() {
+                    let _ = fs::remove_file(self.dir.join(name));
+                }
             }
         }
         ids.sort_unstable();
@@ -159,7 +182,6 @@ impl ChunkStore {
             self.packs.insert(id, size);
             self.main.push_back(id);
             self.main_bytes += size;
-            self.next_id = self.next_id.max(id + 1);
         }
         Ok(())
     }
@@ -198,7 +220,7 @@ impl ChunkStore {
         let hashes: Vec<Hash> = hashes.into_iter().collect();
         let mut pins = self.pins.lock().unwrap();
         for h in &hashes {
-            *pins.entry(*h).or_default() += 1;
+            *pins.counts.entry(*h).or_default() += 1;
         }
         drop(pins);
         PinGuard {
@@ -217,13 +239,17 @@ impl ChunkStore {
         } else {
             Queue::Small
         };
-        self.append(queue, &hash, frame, 0)?;
-        self.evict()?;
+        let entry = self.append(queue, &hash, frame, 0)?;
+        self.map.insert(hash, entry);
+        // The chunk is stored, whatever becomes of the rest.
+        if let Err(e) = self.seal_full(queue).and_then(|()| self.evict()) {
+            tracing::warn!(error = %e, "chunk store cannot seal or evict a pack");
+        }
         self.trim_ghost();
         Ok(())
     }
 
-    fn append(&mut self, queue: Queue, hash: &Hash, frame: &[u8], freq: u8) -> io::Result<()> {
+    fn append(&mut self, queue: Queue, hash: &Hash, frame: &[u8], freq: u8) -> io::Result<Entry> {
         let (dir, next_id) = (&self.dir, &mut self.next_id);
         let writer = match queue {
             Queue::Small => &mut self.active_small,
@@ -237,26 +263,32 @@ impl ChunkStore {
         let w = writer.as_mut().unwrap();
         let before = w.len;
         let offset = w.append(hash, frame)?;
-        let (pack, grown, full) = (w.id, w.len - before, w.len >= self.seal_bytes);
-        self.map.insert(
-            *hash,
-            Entry {
-                pack,
-                offset,
-                len: u32::try_from(frame.len()).expect("append checked the frame size"),
-                freq,
-            },
-        );
+        let (pack, grown) = (w.id, w.len - before);
         match queue {
             Queue::Small => self.small_bytes += grown,
             Queue::Main => self.main_bytes += grown,
         }
-        if full {
-            self.seal(queue)?;
-        }
-        Ok(())
+        Ok(Entry {
+            pack,
+            offset,
+            len: u32::try_from(frame.len()).expect("append checked the frame size"),
+            freq,
+        })
     }
 
+    fn seal_full(&mut self, queue: Queue) -> io::Result<()> {
+        let writer = match queue {
+            Queue::Small => &self.active_small,
+            Queue::Main => &self.active_main,
+        };
+        match writer {
+            Some(w) if w.len >= self.seal_bytes => self.seal(queue),
+            _ => Ok(()),
+        }
+    }
+
+    /// A pack that fails here goes on without an index, so a restart
+    /// checks each of its frames.
     fn seal(&mut self, queue: Queue) -> io::Result<()> {
         let writer = match queue {
             Queue::Small => &mut self.active_small,
@@ -266,67 +298,117 @@ impl ChunkStore {
             return Ok(());
         };
         let (id, size) = (w.id, w.len);
-        w.seal(&self.dir)?;
+        let sealed = w.seal(&self.dir);
+        self.enqueue(queue, id, size);
+        sealed
+    }
+
+    fn enqueue(&mut self, queue: Queue, id: u64, size: u64) {
         self.packs.insert(id, size);
         match queue {
             Queue::Small => self.small.push_back(id),
             Queue::Main => self.main.push_back(id),
         }
-        Ok(())
     }
 
-    /// Stops once a full round over main freed nothing (all pinned or
-    /// hot).
+    /// Down to the budget, or until pinned chunks fill at least half
+    /// of every sealed pack in main.
     fn evict(&mut self) -> io::Result<()> {
-        let mut unfreed_round = 0;
+        if mem::take(&mut self.pins.lock().unwrap().released) {
+            self.main.append(&mut self.parked);
+        }
         while self.small_bytes + self.main_bytes > self.budget {
             if self.small_bytes > self.budget / SMALL_FRACTION {
                 if self.small.is_empty() {
                     self.seal(Queue::Small)?;
                 }
                 if let Some(id) = self.small.pop_front() {
-                    self.retire(id, Queue::Small)?;
+                    self.retire(id, Queue::Small)
+                        .inspect_err(|_| self.small.push_back(id))?;
                     continue;
                 }
             }
-            if self.main.is_empty() {
+            // With packs parked the active one fills up first, or each
+            // chunk would get a pack of its own.
+            if self.main.is_empty() && self.parked.is_empty() {
                 self.seal(Queue::Main)?;
             }
             let Some(id) = self.main.pop_front() else {
-                // Only unsealed small data left. Nothing to evict.
+                // Only parked packs, a little small data and the
+                // active pack left.
                 break;
             };
-            let before = self.small_bytes + self.main_bytes;
-            self.retire(id, Queue::Main)?;
-            if self.small_bytes + self.main_bytes < before {
-                unfreed_round = 0;
-            } else {
-                unfreed_round += 1;
-                if unfreed_round > self.main.len() {
-                    break;
-                }
-            }
+            self.retire(id, Queue::Main)
+                .inspect_err(|_| self.main.push_back(id))?;
         }
         Ok(())
     }
 
+    /// Bytes of a pack's chunks that are pinned, and that are only hot.
+    fn weigh(&self, id: u64, entries: &[(Hash, u64, u32)]) -> (u64, u64) {
+        let pins = self.pins.lock().unwrap();
+        let (mut pinned, mut hot) = (0, 0);
+        for (hash, offset, len) in entries {
+            if let Some(e) = self.map.get(hash)
+                && (e.pack, e.offset) == (id, *offset)
+            {
+                let bytes = pack::HEADER + u64::from(*len);
+                if pins.counts.contains_key(hash) {
+                    pinned += bytes;
+                } else if e.freq > 0 {
+                    hot += bytes;
+                }
+            }
+        }
+        (pinned, hot)
+    }
+
     /// Evict one pack: small survivors (freq > 0) promote to main,
     /// the rest leave a ghost. Main survivors are copied forward with
-    /// freq - 1 (S3-FIFO reinsertion as log compaction).
+    /// freq - 1 (S3-FIFO reinsertion as log compaction). A pack moves
+    /// as it is if a copy would free nothing, or less than its pinned
+    /// chunks weigh. After an error the pack holds what was not copied,
+    /// and can be tried again.
     fn retire(&mut self, id: u64, queue: Queue) -> io::Result<()> {
-        let entries = pack::load_index(&self.dir, id)?;
-        let mut promoted = false;
-        let pins = self.pins.clone();
-        let pins = pins.lock().unwrap();
-        for (hash, ..) in entries {
+        let entries = pack::load_index(&self.dir, id).unwrap_or_else(|_| {
+            let owned = self.map.iter().filter(|(_, e)| e.pack == id);
+            owned.map(|(h, e)| (*h, e.offset, e.len)).collect()
+        });
+        let size = self.packs[&id];
+        let (pinned, hot) = self.weigh(id, &entries);
+        let freed = size.saturating_sub(pinned + hot);
+        if freed < pinned || (freed == 0 && hot > 0) {
+            if queue == Queue::Small {
+                self.small_bytes -= size;
+                self.main_bytes += size;
+            } else if hot == 0 {
+                self.parked.push_back(id);
+                return Ok(());
+            } else {
+                for (hash, ..) in &entries {
+                    if let Some(e) = self.map.get_mut(hash)
+                        && e.pack == id
+                    {
+                        e.freq = e.freq.saturating_sub(1);
+                    }
+                }
+            }
+            self.main.push_back(id);
+            return Ok(());
+        }
+        let mut copies = Vec::new();
+        let mut copied = Ok(());
+        for (hash, offset, len) in entries {
             // Promotion rewrites entry.pack. Only current owners count.
             let Some(entry) = self.map.get(&hash) else {
                 continue;
             };
-            if entry.pack != id {
+            if (entry.pack, entry.offset) != (id, offset) {
                 continue;
             }
-            if entry.freq == 0 && !pins.contains_key(&hash) {
+            // PinGuard::drop waits for this lock, so no I/O under it.
+            let pinned = self.pins.lock().unwrap().counts.contains_key(&hash);
+            if entry.freq == 0 && !pinned {
                 self.map.remove(&hash);
                 if queue == Queue::Small {
                     self.ghost_push(hash);
@@ -337,25 +419,47 @@ impl ChunkStore {
                 Queue::Small => entry.freq,
                 Queue::Main => entry.freq.saturating_sub(1),
             };
-            let (pack, offset, len) = (entry.pack, entry.offset, entry.len);
-            let frame = self.frame(pack, offset, len)?;
-            self.map.remove(&hash);
-            self.append(Queue::Main, &hash, &frame, freq)?;
-            promoted = true;
+            let frame = self.frame(id, offset, len);
+            if !pinned && frame.as_ref().is_err_and(pack::is_lost) {
+                self.map.remove(&hash);
+                continue;
+            }
+            match frame.and_then(|f| self.append(Queue::Main, &hash, &f, freq)) {
+                Ok(copy) => copies.push((hash, copy)),
+                Err(e) => {
+                    copied = Err(e);
+                    break;
+                }
+            }
         }
-        let size = self.packs.remove(&id).expect("retiring an unknown pack");
+        // Fsync survivors before the map gives up their source, so a
+        // crash never loses a chunk the map claims to have.
+        if !copies.is_empty() {
+            self.seal_full(Queue::Main)?;
+            if let Some(w) = &self.active_main
+                && let Err(e) = w.sync()
+            {
+                // Another fsync would pass and prove nothing.
+                let (id, size) = (w.id, w.len);
+                self.active_main = None;
+                self.enqueue(Queue::Main, id, size);
+                return Err(e);
+            }
+            self.map.extend(copies);
+        }
+        copied?;
+        if let Err(e) = fs::remove_file(pack::pack_path(&self.dir, id))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+        let _ = fs::remove_file(pack::index_path(&self.dir, id));
+        self.readers.remove(&id);
+        self.packs.remove(&id);
         match queue {
             Queue::Small => self.small_bytes -= size,
             Queue::Main => self.main_bytes -= size,
         }
-        // Fsync survivors before unlinking their source, so a crash
-        // never loses a chunk the map claims to have.
-        if promoted && let Some(w) = &self.active_main {
-            w.sync()?;
-        }
-        self.readers.remove(&id);
-        fs::remove_file(pack::pack_path(&self.dir, id))?;
-        let _ = fs::remove_file(pack::index_path(&self.dir, id));
         Ok(())
     }
 
@@ -396,190 +500,4 @@ impl ChunkStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    use super::*;
-
-    fn h(n: u8) -> Hash {
-        let mut hash = [0u8; 32];
-        hash[0] = n;
-        hash
-    }
-
-    fn store(dir: &Path, budget: u64) -> ChunkStore {
-        ChunkStore::open(dir.to_path_buf(), budget).unwrap()
-    }
-
-    fn get(s: &mut ChunkStore, hash: &Hash) -> Option<Vec<u8>> {
-        s.locate(hash)?.read().ok()
-    }
-
-    #[test]
-    fn roundtrip_and_contains() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = store(dir.path(), 1 << 20);
-        s.insert(h(1), b"frame-one").unwrap();
-        assert!(get(&mut s, &h(2)).is_none());
-        assert_eq!(get(&mut s, &h(1)).unwrap(), b"frame-one");
-    }
-
-    /// blake3 hash and zstd frame of `data`, as production inserts
-    /// store them. Recovery verifies both.
-    fn frame(data: &[u8]) -> (Hash, Vec<u8>) {
-        let hash = *blake3::hash(data).as_bytes();
-        (hash, zstd::stream::encode_all(data, 3).unwrap())
-    }
-
-    fn pack_file(dir: &Path) -> PathBuf {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|e| e == "pack"))
-            .unwrap()
-    }
-
-    #[test]
-    fn survives_reopen_via_recovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ha, fa) = frame(b"aaa");
-        let (hb, fb) = frame(b"bbb");
-        let mut s = store(dir.path(), 1 << 20);
-        s.insert(ha, &fa).unwrap();
-        s.insert(hb, &fb).unwrap();
-        drop(s);
-        let mut s = store(dir.path(), 1 << 20);
-        assert_eq!(get(&mut s, &ha).unwrap(), fa);
-        assert_eq!(get(&mut s, &hb).unwrap(), fb);
-    }
-
-    #[test]
-    fn reopen_truncates_torn_tail() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ha, fa) = frame(b"aaa");
-        let mut s = store(dir.path(), 1 << 20);
-        s.insert(ha, &fa).unwrap();
-        drop(s);
-        let pack = pack_file(dir.path());
-        let mut data = fs::read(&pack).unwrap();
-        data.extend_from_slice(&[7, 0, 0, 0, 9]); // half a record
-        fs::write(&pack, data).unwrap();
-        let mut s = store(dir.path(), 1 << 20);
-        assert_eq!(get(&mut s, &ha).unwrap(), fa);
-    }
-
-    /// A torn write can leave a record with intact framing but a
-    /// corrupt payload. Recovery must drop it, not just short tails.
-    #[test]
-    fn reopen_drops_corrupt_payload() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ha, fa) = frame(b"aaa");
-        let (hb, fb) = frame(b"bbb");
-        let mut s = store(dir.path(), 1 << 20);
-        s.insert(ha, &fa).unwrap();
-        s.insert(hb, &fb).unwrap();
-        drop(s);
-        let pack = pack_file(dir.path());
-        let mut data = fs::read(&pack).unwrap();
-        let tail = data.len() - fb.len();
-        for b in &mut data[tail..] {
-            *b = 0;
-        }
-        fs::write(&pack, data).unwrap();
-        let mut s = store(dir.path(), 1 << 20);
-        assert_eq!(get(&mut s, &ha).unwrap(), fa);
-        assert!(get(&mut s, &hb).is_none());
-    }
-
-    #[test]
-    fn pinned_survives_eviction() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = store(dir.path(), 64 << 20);
-        s.seal_bytes = 64 << 10;
-        let frame = vec![0u8; 8 << 10];
-        let pinned: Vec<Hash> = (0..20u8).map(h).collect();
-        for p in &pinned {
-            s.insert(*p, &frame).unwrap();
-        }
-        let guard = s.pin(pinned.clone());
-        s.budget = 128 << 10;
-        for n in 20..200u8 {
-            s.insert(h(n), &frame).unwrap();
-        }
-        assert!(
-            pinned.iter().all(|p| s.peek(p).is_some()),
-            "pinned chunk evicted"
-        );
-        assert!(s.peek(&h(20)).is_none());
-        drop(guard);
-        for n in 200..255u8 {
-            s.insert(h(n), &frame).unwrap();
-        }
-        assert!(
-            pinned.iter().any(|p| s.peek(p).is_none()),
-            "unpinned chunks never evicted"
-        );
-    }
-
-    /// One-hit wonders age out with zero copies while a re-hit chunk
-    /// is promoted and survives the same eviction wave.
-    #[test]
-    fn scan_resistance() {
-        let dir = tempfile::tempdir().unwrap();
-        let budget = 64 << 20;
-        let mut s = store(dir.path(), budget);
-        s.seal_bytes = 64 << 10;
-        let frame = vec![0u8; 8 << 10];
-        s.insert(h(255), &frame).unwrap();
-        get(&mut s, &h(255)).unwrap(); // freq bump: hot
-        // scan: enough one-hit chunks to overflow the small queue
-        for n in 0..200u8 {
-            let mut hash = h(n);
-            hash[1] = 1;
-            s.insert(hash, &frame).unwrap();
-        }
-        // force eviction pressure well past the budget
-        s.budget = 128 << 10;
-        s.insert(h(254), &frame).unwrap();
-        assert!(
-            get(&mut s, &h(255)).is_some(),
-            "hot chunk evicted by the scan"
-        );
-        let survivors = (0..200u8)
-            .filter(|n| {
-                let mut hash = h(*n);
-                hash[1] = 1;
-                get(&mut s, &hash).is_some()
-            })
-            .count();
-        assert!(survivors < 200, "scan chunks were never evicted");
-    }
-
-    /// A ghost hit admits straight to main and survives small-queue
-    /// pressure afterwards.
-    #[test]
-    fn ghost_readmission_goes_to_main() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = store(dir.path(), 256 << 10);
-        s.seal_bytes = 32 << 10;
-        let frame = vec![0u8; 8 << 10];
-        s.insert(h(1), &frame).unwrap();
-        // push it out of small without a hit -> ghost
-        for n in 10..80u8 {
-            s.insert(h(n), &frame).unwrap();
-        }
-        assert!(
-            get(&mut s, &h(1)).is_none(),
-            "expected h(1) evicted to ghost"
-        );
-        s.insert(h(1), &frame).unwrap();
-        // another scan. A small-queue resident would be evicted again
-        for n in 100..170u8 {
-            s.insert(h(n), &frame).unwrap();
-        }
-        assert!(
-            get(&mut s, &h(1)).is_some(),
-            "ghost readmission did not stick"
-        );
-    }
-}
+mod tests;

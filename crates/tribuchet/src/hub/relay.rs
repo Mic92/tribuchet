@@ -135,7 +135,7 @@ pub(super) async fn run_job(
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
-                deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
+                deliver_outputs(state, job, out_tx, in_rx, outputs, extras).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;
                 return Ok(());
             }

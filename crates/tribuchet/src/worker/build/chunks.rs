@@ -344,7 +344,9 @@ pub(super) fn feed_import(
 }
 
 fn read_verified(store: &Mutex<ChunkStore>, hash: &Hash, size: usize) -> Option<Vec<u8>> {
-    let frame = store.lock().unwrap().peek(hash)?.read().ok()?;
+    // Two statements: the lock guard lives to the end of the first.
+    let frame = store.lock().unwrap().peek(hash)?;
+    let frame = frame.read().ok()?;
     decode_chunk(&frame, hash, size).ok()
 }
 

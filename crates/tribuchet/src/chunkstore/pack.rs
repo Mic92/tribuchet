@@ -11,7 +11,7 @@ use super::Hash;
 
 /// bytes preceding the frame payload: u32 len + 32 B hash
 const HEADER_LEN: usize = 4 + 32;
-const HEADER: u64 = HEADER_LEN as u64;
+pub(super) const HEADER: u64 = HEADER_LEN as u64;
 
 pub(super) fn pack_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{id:016x}.pack"))
@@ -71,16 +71,21 @@ impl PackWriter {
 
 fn write_index(dir: &Path, id: u64, entries: &[(Hash, u64, u32)]) -> io::Result<()> {
     let tmp = dir.join(format!("{id:016x}.idx.tmp"));
-    let mut f = File::create(&tmp)?;
     let mut buf = Vec::with_capacity(entries.len() * 44);
     for (hash, offset, len) in entries {
         buf.extend_from_slice(hash);
         buf.extend_from_slice(&offset.to_le_bytes());
         buf.extend_from_slice(&len.to_le_bytes());
     }
-    f.write_all(&buf)?;
-    f.sync_data()?;
-    fs::rename(tmp, index_path(dir, id))
+    let write = || {
+        let mut f = File::create(&tmp)?;
+        f.write_all(&buf)?;
+        f.sync_data()?;
+        fs::rename(&tmp, index_path(dir, id))
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 pub(super) fn load_index(dir: &Path, id: u64) -> io::Result<Vec<(Hash, u64, u32)>> {
@@ -140,6 +145,14 @@ pub(super) fn read_frame(file: &File, offset: u64, len: u32) -> io::Result<Vec<u
     let mut buf = vec![0u8; len as usize];
     file.read_exact_at(&mut buf, offset)?;
     Ok(buf)
+}
+
+/// Whether the data itself is gone, not just out of reach for now.
+pub(super) fn is_lost(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
+    ) || e.raw_os_error() == Some(libc::EIO)
 }
 
 impl PackWriter {
