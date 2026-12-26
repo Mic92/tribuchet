@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use harmonia_store_path_info::ValidPathInfo;
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -17,6 +18,7 @@ use crate::hub::state::{HubState, Job};
 use crate::proto::{
     HubMessage, Manifest, Need, OutputNar, attach_event, hub_message, worker_message,
 };
+use crate::store::parse_path_info;
 
 pub(super) struct Announced {
     store_path: String,
@@ -56,14 +58,22 @@ pub(super) fn verify_set(
     Ok(out)
 }
 
-pub(super) fn parse_extras(reported: Vec<Manifest>) -> Result<Vec<(Announced, Manifest)>> {
+pub(super) fn parse_extras(reported: Vec<Manifest>) -> Result<Vec<(Announced, ValidPathInfo)>> {
     reported
         .into_iter()
         .map(|e| {
-            Ok((
-                Announced::new(e.store_path.clone(), &e.hashes, &e.sizes)?,
-                e,
-            ))
+            let announced = Announced::new(e.store_path.clone(), &e.hashes, &e.sizes)?;
+            let msg = e.info.ok_or_else(|| err_msg("extra without PathInfo"))?;
+            let info =
+                parse_path_info(&e.store_path, &msg).map_err(err_ctx("parsing extra PathInfo"))?;
+            // The import reads the NAR size; chunks past it would go unread.
+            if e.sizes.iter().sum::<u64>() != info.info.nar_size {
+                return Err(err_msg(format!(
+                    "recipe of extra {} does not add up to its NAR size",
+                    e.store_path
+                )));
+            }
+            Ok((announced, info))
         })
         .collect()
 }
@@ -149,7 +159,7 @@ pub(super) async fn deliver_outputs(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<worker_message::Msg>,
     outputs: Vec<Announced>,
-    extras: Vec<(Announced, Manifest)>,
+    extras: Vec<(Announced, ValidPathInfo)>,
 ) -> Result<()> {
     let cache = &*state.chunks;
     let all: Recipe = outputs
@@ -179,7 +189,7 @@ pub(super) async fn deliver_outputs(
         _pin: pin,
         in_rx,
     };
-    let (tx, mut frames) = mpsc::channel(8);
+    let (tx, mut frames) = mpsc::channel(1);
     let relay = cache.on_thread("trib-deliver", move |chunks| src.relay(chunks, &all, &tx))?;
     for a in &outputs {
         for _ in &a.recipe {
@@ -202,8 +212,8 @@ pub(super) async fn deliver_outputs(
             }))
             .await;
     }
-    for (a, e) in extras {
-        let ExtraImport { tx, task } = start_extra(state, e)?;
+    for (a, info) in extras {
+        let ExtraImport { tx, task } = start_extra(state, info);
         for _ in &a.recipe {
             let Some(frame) = frames.recv().await else {
                 return relay.await?;

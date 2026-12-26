@@ -35,7 +35,7 @@ pub type Recipe = Vec<(Hash, usize)>;
 
 /// Validate a peer-announced recipe.
 pub fn parse_recipe(path: &str, hashes: &[u8], sizes: &[u64]) -> Result<Recipe> {
-    if !hashes.len().is_multiple_of(32) || hashes.len() / 32 != sizes.len() {
+    if !hashes.len().is_multiple_of(32) || hashes.len() / 32 != sizes.len() || sizes.contains(&0) {
         return Err(err_msg(format!("malformed recipe for {path}")));
     }
     let mut total = 0u64;

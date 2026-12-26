@@ -15,8 +15,6 @@ use tokio_util::io::StreamReader;
 
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::hub::state::HubState;
-use crate::proto::Manifest;
-use crate::store::parse_path_info;
 
 /// In-flight AddToStoreNar of one extra. Chunk frames stream through
 /// `tx` into a daemon-pool connection held by `task`.
@@ -25,16 +23,11 @@ pub(super) struct ExtraImport {
     pub(super) task: JoinHandle<Result<()>>,
 }
 
-pub(super) fn start_extra(state: &HubState, extra: Manifest) -> Result<ExtraImport> {
-    let info = extra
-        .info
-        .ok_or_else(|| err_msg("extra without PathInfo"))?;
-    let parsed =
-        parse_path_info(&extra.store_path, &info).map_err(err_ctx("parsing extra PathInfo"))?;
+pub(super) fn start_extra(state: &HubState, info: ValidPathInfo) -> ExtraImport {
     let (tx, rx) = mpsc::channel::<bytes::Bytes>(8);
     let pool = state.daemon_pool.clone();
-    let task = tokio::spawn(async move { import_extra(&pool, parsed, rx).await });
-    Ok(ExtraImport { tx, task })
+    let task = tokio::spawn(async move { import_extra(&pool, info, rx).await });
+    ExtraImport { tx, task }
 }
 
 async fn import_extra(
