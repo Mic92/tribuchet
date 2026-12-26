@@ -44,17 +44,12 @@ use logtail::spawn_log_tail;
 use resume::{ResumableBuild, adopt_builds, spawn_resumable_reaper, sweep_orphaned_agent_builds};
 
 use crate::chunkstore::ChunkStore;
-use crate::config::{WorkerConfig, default_worker_grace_secs};
+use crate::config::WorkerConfig;
 use crate::errors::{Result, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
-
-/// The longest pause before a try to reach the hub, and the longest wait for
-/// TCP in one. A worker back later than the hub's grace finds the builds only
-/// it can run declined or failed.
-const HUB_RETRY: Duration = Duration::from_secs(default_worker_grace_secs() / 2);
 
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
@@ -410,7 +405,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         }
         tracing::info!("reconnecting to hub in {}s", backoff.as_secs());
         tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(HUB_RETRY);
+        backoff = (backoff * 2).min(Duration::from_mins(1));
     }
 }
 
